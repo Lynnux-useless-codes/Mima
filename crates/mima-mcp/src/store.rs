@@ -51,8 +51,7 @@ pub struct ProjectEntry {
 // ─── Paths ───────────────────────────────────────────────────────────────
 
 pub fn config_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".config/Lynnux/Mima"))
+    mima_core::config_dir()
 }
 
 pub fn projects_file() -> Option<PathBuf> {
@@ -213,7 +212,7 @@ fn cache_candidates(project: &ProjectEntry) -> Vec<PathBuf> {
 
 pub fn projects() -> Result<Vec<ProjectEntry>, String> {
     let file = projects_file()
-        .ok_or_else(|| "HOME is not set; cannot locate ~/.config/Lynnux/Mima".to_string())?;
+        .ok_or_else(|| "HOME is not set; cannot locate ~/.config/Mima".to_string())?;
     match std::fs::read_to_string(&file) {
         Ok(text) => serde_json::from_str(&text)
             .map_err(|e| format!("invalid project index {}: {e}", file.display())),
@@ -267,7 +266,7 @@ pub fn resolve_game_root(path: &Path) -> PathBuf {
 /// matched by resolved path and keep their id and counts.
 pub fn save_project(entry: &ProjectEntry) -> Result<(), String> {
     let file = projects_file()
-        .ok_or_else(|| "HOME is not set; cannot locate ~/.config/Lynnux/Mima".to_string())?;
+        .ok_or_else(|| "HOME is not set; cannot locate ~/.config/Mima".to_string())?;
     let mut list = projects()?;
     match list
         .iter_mut()
@@ -290,7 +289,7 @@ pub fn save_project(entry: &ProjectEntry) -> Result<(), String> {
 /// Update only the counts of a project (used by the extraction worker).
 pub fn update_project_counts(path: &str, strings: usize, translated: usize) -> Result<(), String> {
     let Some(file) = projects_file() else {
-        return Err("HOME is not set; cannot locate ~/.config/Lynnux/Mima".into());
+        return Err("HOME is not set; cannot locate ~/.config/Mima".into());
     };
     let mut list = projects()?;
     let Some(entry) = list.iter_mut().find(|p| p.path == path || same_path(&p.path, path)) else {
@@ -452,7 +451,7 @@ pub fn resolve_project(query: Option<&str>) -> Result<ProjectEntry, String> {
     let Some(raw) = query.map(str::trim).filter(|q| !q.is_empty()) else {
         return match list.as_slice() {
             [] => Err("No Mima projects found. Create one with the create_project tool \
-                 or in the Mima app (~/.config/Lynnux/Mima/projects.json is missing or empty)."
+                 or in the Mima app (~/.config/Mima/projects.json is missing or empty)."
                 .into()),
             [one] => Ok(one.clone()),
             _ => Err(format!(

@@ -32,6 +32,17 @@ Workflow:
 Extraction runs in the background. If create_project returns `extracting`, poll
 list_projects or get_project until `extracting` is false before translating.
 
+Save Editor tools (direct save files only; folders are rejected, never scanned):
+  load_save — load one save file path into the session (JSON/SAV, KiriKiri, RPG
+    Maker MV, Ren'Py, OpenBOR, Unity .NET, Easy Save 3). Returns format/counts.
+  get_save_info — format, field counts, top-level keys, staged pending changes.
+  list_save_fields — paginated/searchable editable fields (path, kind, value).
+  get_save_field — one field's value/context and saved notes from saves.jsonl.
+  set_save_values — stage edits in memory only; does NOT write the file.
+  write_save — write staged edits to disk; requires confirm=true and keeps a
+    .bak backup. Review pending_changes and get the user's confirmation first.
+  discard_save_changes — reload from disk and drop staged edits.
+
 A `project` argument may be an id, an exact name/path, or a unique substring;
 it can be omitted when only one project exists. Large lists are paginated with
 offset/limit. Translation tools write the project's strings cache after each

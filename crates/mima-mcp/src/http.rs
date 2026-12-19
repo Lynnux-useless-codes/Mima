@@ -161,15 +161,18 @@ fn handle_connection(stream: TcpStream) -> io::Result<()> {
             let info = serde_json::json!({
                 "name": "mima-mcp",
                 "version": env!("CARGO_PKG_VERSION"),
-                "description": "Local MCP server for Mima translation projects",
+                "description": "Local MCP server for Mima translation projects and save files",
                 "transport": "streamable-http",
                 "endpoint": "/mcp",
                 "health": "/health",
                 "tools": [
-                    "list_projects", "get_project", "list_files",
+                    "list_projects", "create_project", "get_project", "list_files",
                     "get_file", "search_strings", "get_glossary",
                     "translate_project", "translate_files", "translate_strings",
-                    "translation_status", "translation_cancel"
+                    "translation_status", "translation_cancel",
+                    "load_save", "get_save_info", "list_save_fields",
+                    "get_save_field", "set_save_values", "write_save",
+                    "discard_save_changes"
                 ],
             });
             respond_json(&mut writer, "200 OK", &info)

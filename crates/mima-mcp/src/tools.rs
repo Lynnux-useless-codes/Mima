@@ -11,7 +11,7 @@ const PROJECT_ARG: &str = "Project id, exact name, exact path, or a unique subst
      Optional when Mima knows exactly one project.";
 
 pub fn definitions() -> Value {
-    json!([
+    let mut defs = json!([
         {
             "name": "list_projects",
             "title": "List translation projects",
@@ -485,7 +485,11 @@ pub fn definitions() -> Value {
                 "openWorldHint": false
             }
         }
-    ])
+    ]);
+    if let Some(items) = defs.as_array_mut() {
+        items.extend(crate::saves::definitions());
+    }
+    defs
 }
 
 // ─── Dispatch ────────────────────────────────────────────────────────────
@@ -510,12 +514,19 @@ pub fn call(name: &str, args: &Value) -> Result<Value, String> {
         "translate_strings" => translate_strings(args),
         "translation_status" => translation_status(args),
         "translation_cancel" => translation_cancel(args),
-        other => Err(format!(
-            "unknown tool `{other}`; available tools: list_projects, create_project, \
-             get_project, list_files, get_file, search_strings, get_glossary, \
-             translate_project, translate_files, translate_strings, translation_status, \
-             translation_cancel"
-        )),
+        other => {
+            if let Some(result) = crate::saves::call(other, args) {
+                result
+            } else {
+                Err(format!(
+                    "unknown tool `{other}`; available tools: list_projects, create_project, \
+                     get_project, list_files, get_file, search_strings, get_glossary, \
+                     translate_project, translate_files, translate_strings, translation_status, \
+                     translation_cancel, load_save, get_save_info, list_save_fields, \
+                     get_save_field, set_save_values, write_save, discard_save_changes"
+                ))
+            }
+        }
     }
 }
 
@@ -1432,7 +1443,7 @@ mod tests {
         assert_eq!(second["project"]["target_language"], "French");
         assert_eq!(second["string_count"], first["string_count"]);
 
-        let index = home.join(".config/Lynnux/Mima/projects.json");
+        let index = home.join(".config/Mima/projects.json");
         let entries: Vec<store::ProjectEntry> =
             serde_json::from_str(&std::fs::read_to_string(index).unwrap()).unwrap();
         assert_eq!(entries.len(), 1);

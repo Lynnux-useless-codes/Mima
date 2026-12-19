@@ -1,9 +1,9 @@
 //! `mima-mcp`: an MCP server over Mima's on-disk state.
 //!
 //! It reads the same files the desktop app writes:
-//!   ~/.config/Lynnux/Mima/projects.json
-//!   ~/.config/Lynnux/Mima/cache/projects/<id>/strings.jsonl
-//!   ~/.config/Lynnux/Mima/cache/projects/<id>/glossary.json
+//!   ~/.config/Mima/projects.json
+//!   ~/.config/Mima/cache/projects/<id>/strings.jsonl
+//!   ~/.config/Mima/cache/projects/<id>/glossary.json
 //!
 //! Transport is MCP Streamable HTTP on `127.0.0.1:11205` (endpoint `/mcp`).
 //! `--stdio` is also supported for clients that prefer to spawn the server.

@@ -3168,12 +3168,19 @@ dependencies = [
 name = "mima-core"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "anyhow",
  "base64 0.22.1",
+ "cbc",
+ "crc32fast",
  "encoding_rs",
  "flate2",
  "image",
+ "libc",
+ "num-bigint",
+ "num-traits",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tiny-skia",

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" role="img" aria-label="Floppy disk with save arrow">
+  <title>Floppy disk with save arrow badge</title>
+  <!-- floppy body -->
+  <rect x="8" y="8" width="32" height="32" rx="4" fill="#2563EB"/>
+  <!-- shutter -->
+  <rect x="18" y="9" width="12" height="10" rx="1" fill="#CBD5E1"/>
+  <rect x="26.5" y="12" width="4" height="4" rx="1" fill="#2563EB"/>
+  <!-- label -->
+  <rect x="14" y="24" width="20" height="11" rx="1.5" fill="#FFFFFF"/>
+  <rect x="17" y="27.5" width="14" height="2" rx="1" fill="#94A3B8"/>
+  <rect x="17" y="31" width="10" height="2" rx="1" fill="#94A3B8"/>
+  <!-- save arrow badge -->
+  <circle cx="37" cy="37" r="9" fill="#16A34A"/>
+  <path d="M35.9 32.5h2.2v4.4h2.1L37 41.2l-3.2-4.3h2.1z" fill="#FFFFFF"/>
+</svg>

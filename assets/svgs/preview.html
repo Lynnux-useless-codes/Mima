@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mima — Projects icon options</title>
+<style>
+  body { margin: 0; padding: 32px; background: #0f0f10; color: #f4f4f5;
+         font-family: system-ui, sans-serif; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p.sub { color: #a1a1aa; margin: 0 0 16px; font-size: 14px; }
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 20px; }
+  .filters button { background: #27272a; color: #d4d4d8; border: 1px solid #3f3f46; border-radius: 999px; padding: 6px 14px; font-size: 13px; cursor: pointer; }
+  .filters button:hover { border-color: #3b82f6; }
+  .filters button.active { background: #2563eb; border-color: #2563eb; color: #ffffff; font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
+  .card { background: #18181b; border: 1px solid #2e2e33; border-radius: 12px; padding: 16px; }
+  .card:hover { border-color: #3b82f6; }
+  .card h2 { font-size: 14px; margin: 0 0 12px; font-weight: 600; }
+  .card h2 span { color: #71717a; font-weight: 400; }
+  .row { display: flex; align-items: flex-end; gap: 20px; }
+  .sample { text-align: center; }
+  .sample small { display: block; color: #71717a; font-size: 11px; margin-top: 6px; }
+  .dark-chip { background: #18181b; border: 1px solid #2e2e33; border-radius: 8px; padding: 6px; }
+  .light-chip { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 6px; }
+  .card-title { display: flex; align-items: center; gap: 8px; margin-top: 14px; font-size: 14px; }
+  .tag { background: #27272a; color: #a1a1aa; border-radius: 4px; padding: 1px 6px; font-size: 12px; }
+  .bar { height: 4px; background: #27272a; border-radius: 999px; margin-top: 10px; }
+  .bar i { display: block; height: 100%; width: 72%; background: #3b82f6; border-radius: 999px; }
+</style>
+</head>
+<body>
+<h1>Mima — icon options</h1>
+<p class="sub">Browse by category. Folder icons: blue = normal, grey = hidden. Each card shows the icon large, at card size (24px), on dark + light, and in a mock in context (project card for folders/projects, save slot for saves).</p>
+<div class="filters" id="filters">
+  <button data-cat="all" class="active">All</button>
+  <button data-cat="folders">Folders</button>
+  <button data-cat="projects">Projects</button>
+  <button data-cat="saves">Saves</button>
+</div>
+<div class="grid" id="grid"></div>
+<script>
+const items = [
+  ["projects-grid.svg", "Projects grid — top bar", "2×2 tiles for the top bar", "projects"],
+  ["folder-base.svg", "Folder base — normal", "plain two-tone blue folder, base for badge derivatives", "folders"],
+  ["folder-open.svg", "Folder open", "folder with a paper poking out", "folders"],
+  ["folders-stack.svg", "Folders stack", "two overlapping folders", "folders"],
+  ["folder-plus.svg", "Plus", "blue + badge (blue folder = normal)", "folders"],
+  ["folder-check.svg", "Check", "green ✓ badge (done/organised)", "folders"],
+  ["folder-minus.svg", "Minus", "blue − badge (pair with plus)", "folders"],
+  ["folder-delete.svg", "Delete", "red trash badge", "folders"],
+  ["folder-close.svg", "Close", "grey ✕ badge (remove/close)", "folders"],
+  ["folder-hidden.svg", "Hidden", "purple eye-off badge, grey folder = hidden", "folders"],
+  ["folder-visible.svg", "Visible", "purple eye badge (show counterpart)", "folders"],
+  ["folder-locked.svg", "Locked", "dark padlock badge", "folders"],
+  ["folder-favorite.svg", "Favorite", "amber star badge", "folders"],
+  ["folder-warning.svg", "Warning", "orange ! badge", "folders"],
+  ["folder-question.svg", "Question", "blue ? badge (unknown/missing)", "folders"],
+  ["folder-import.svg", "Import", "blue ↓ badge", "folders"],
+  ["folder-cloud.svg", "Cloud — remote", "sky-blue cloud badge (remote folder, e.g. SSHFS)", "folders"],
+  ["trash-bin.svg", "Trash bin — delete project data", "standalone red bin for Delete project data (destructive, wipes cache)", "projects"],
+  ["project-remove.svg", "Remove from dashboard", "dashboard grid + minus badge; removes entry only, keeps project data", "projects"],
+  ["floppy-base.svg", "Floppy base — plain", "plain floppy, no badge (base for badge variations)", "saves"],
+  ["floppy-pencil.svg", "Floppy pencil — edit", "amber pencil badge — edit save (Save Editor favourite)", "saves"],
+  ["floppy-save-arrow.svg", "Floppy save arrow", "green ↓ badge — write/save action", "saves"],
+  ["floppy-heart.svg", "Floppy heart", "red heart on label, no badge", "saves"],
+  ["floppy-check.svg", "Floppy check", "green ✓ badge — valid/verified save", "saves"],
+  ["floppy-gear.svg", "Floppy gear", "slate gear badge — save settings/config", "saves"],
+  ["floppy-star.svg", "Floppy star", "amber star badge — favourite save", "saves"],
+  ["floppy-warning.svg", "Floppy warning", "orange ! badge — corrupt/problem save", "saves"],
+];
+const grid = document.getElementById("grid");
+for (const [file, name, desc, cat] of items) {
+  const card = document.createElement("div");
+  card.className = "card";
+  card.dataset.cat = cat;
+  const mock = cat === "saves" ? `
+    <div class="card-title"><img src="${file}" width="18" height="18" alt=""> Save Slot 1 — Chapter 3</div>
+    <div style="color:#71717a;font-size:12px;margin-top:4px">/home/player/Games/ExampleGame/Save01.dat</div>
+    <div style="margin-top:6px;font-size:12px;color:#71717a"><span class="tag">SAVE</span> Lv 24 · 42h 10m · 148 KB</div>` : `
+    <div class="card-title"><img src="${file}" width="18" height="18" alt=""> Example Game Title</div>
+    <div style="color:#71717a;font-size:12px;margin-top:4px">/home/player/Games/ExampleGame</div>
+    <div style="margin-top:6px;font-size:12px;color:#71717a"><span class="tag">MZ</span> 7056 / 7056 strings</div>
+    <div class="bar"><i></i></div>`;
+  card.innerHTML = `
+    <h2>${file} <span>— ${name}</span></h2>
+    <div class="row">
+      <div class="sample"><img src="${file}" width="48" height="48" alt=""><small>48px</small></div>
+      <div class="sample"><span class="dark-chip" style="display:inline-block"><img src="${file}" width="24" height="24" alt=""></span><small>24px dark</small></div>
+      <div class="sample"><span class="light-chip" style="display:inline-block"><img src="${file}" width="24" height="24" alt=""></span><small>24px light</small></div>
+    </div>
+    <p style="color:#a1a1aa;font-size:13px;margin:12px 0 0">${desc}</p>${mock}`;
+  grid.appendChild(card);
+}
+// Category filter buttons (with live counts)
+const filterBtns = document.querySelectorAll("#filters button");
+const counts = {};
+for (const item of items) counts[item[3]] = (counts[item[3]] || 0) + 1;
+for (const btn of filterBtns) {
+  const cat = btn.dataset.cat;
+  btn.textContent += ` (${cat === "all" ? items.length : counts[cat] || 0})`;
+  btn.addEventListener("click", () => {
+    filterBtns.forEach(b => b.classList.toggle("active", b === btn));
+    document.querySelectorAll("#grid .card").forEach(card => {
+      card.style.display = (cat === "all" || card.dataset.cat === cat) ? "" : "none";
+    });
+  });
+}
+</script>
+</body>
+</html>

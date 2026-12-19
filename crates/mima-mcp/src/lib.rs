@@ -7,6 +7,7 @@
 pub mod http;
 pub mod jobs;
 pub mod rpc;
+pub mod saves;
 pub mod store;
 pub mod tools;
 

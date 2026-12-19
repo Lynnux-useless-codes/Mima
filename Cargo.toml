@@ -8,7 +8,7 @@ edition = "2021"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 anyhow = "1"
 libc = "0.2.152"
 tlg-rs = { version = "1.1.0", default-features = false, features = ["image"] }

@@ -18,6 +18,9 @@ use mima_core::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use serde_json::{Map, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 // ─── Light Theme ──────────────────────────────────────────────────────────
 
@@ -408,7 +411,7 @@ impl<T: gpui::Styled> CjkFontExt for T {
 
 // ─── App State ────────────────────────────────────────────────────────────
 
-/// A remembered project on the dashboard. Persisted to ~/.config/Lynnux/Mima/projects.json.
+/// A remembered project on the dashboard. Persisted to ~/.config/Mima/projects.json.
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 struct ProjectEntry {
     /// Stable project id (CUID-like). Owns the project's cache folder.
@@ -435,7 +438,7 @@ struct ProjectEntry {
 /// Where per-project cache files (strings, glossary, backups) live.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum CacheLocation {
-    /// ~/.config/Lynnux/Mima/cache/projects/<id>
+    /// ~/.config/Mima/cache/projects/<id>
     #[default]
     Config,
     /// <game root>/.mima
@@ -496,7 +499,7 @@ struct ProjectSettingsDraft {
     name_focus: Option<gpui::FocusHandle>,
 }
 
-/// Persisted application settings (~/.config/Lynnux/Mima/settings.json).
+/// Persisted application settings (~/.config/Mima/settings.json).
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(default)]
 struct Settings {
@@ -524,6 +527,8 @@ struct Settings {
     style: String,
     /// Wrap translated dialogue to the message window width.
     wrap_dialogue: bool,
+    /// Default Wine/Proton prefix path for launching games.
+    games_prefix: String,
 }
 
 impl Settings {
@@ -551,9 +556,14 @@ impl Default for Settings {
             cache_location: "config".into(),
             style: "default".into(),
             wrap_dialogue: true,
+            games_prefix: "~/Games/Prefix/Mima/default".into(),
         }
     }
 }
+
+/// Default save file opened in the Save Editor while the feature is being
+/// debugged. A file picker can still load any other supported save.
+const DEFAULT_SAVE_PATH: &str = "/home/lynnux/Games/Prefix/Unity/drive_c/users/steamuser/AppData/LocalLow/DefaultCompany/Haramase!semen transport project/SaveData/savedata1.json";
 
 /// Which top-level page the app is on.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -572,6 +582,7 @@ enum SettingsTab {
     Translation,
     Appearance,
     Storage,
+    Games,
     Mcp,
 }
 
@@ -618,6 +629,2507 @@ struct EditState {
     anchor: Option<usize>,
     /// Mouse drag in progress.
     dragging: bool,
+}
+
+/// One editable row in the Save Editor (a JSON save value).
+struct SaveRowState {
+    entry: mima_core::SaveEntry,
+    /// Editable text for int/float/string rows.
+    text: String,
+    /// Caret/selection/undo state for the value field.
+    edit: LineEditState,
+    /// Current toggle state for bool rows.
+    bool_value: bool,
+    /// Edited since load/last save.
+    dirty: bool,
+    focus: gpui::FocusHandle,
+}
+
+/// Type filter for the Save Editor list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveKindFilter {
+    All,
+    Bool,
+    Int,
+    Float,
+    Str,
+}
+
+impl SaveKindFilter {
+    fn matches(self, kind: mima_core::SaveKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Bool => kind == mima_core::SaveKind::Bool,
+            Self::Int => kind == mima_core::SaveKind::Int,
+            Self::Float => kind == mima_core::SaveKind::Float,
+            Self::Str => kind == mima_core::SaveKind::Str,
+        }
+    }
+}
+
+fn save_row_matches(
+    row: &SaveRowState,
+    kind_filter: SaveKindFilter,
+    name_lc: &str,
+    value_lc: &str,
+) -> bool {
+    if !kind_filter.matches(row.entry.kind) {
+        return false;
+    }
+    if !name_lc.is_empty() && !row.entry.display.to_lowercase().contains(name_lc) {
+        return false;
+    }
+    if !value_lc.is_empty() {
+        let value: String = match row.entry.kind {
+            mima_core::SaveKind::Bool => {
+                if row.bool_value { "true" } else { "false" }.to_string()
+            }
+            _ => row.text.clone(),
+        };
+        if !value.to_lowercase().contains(value_lc) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Which Save Editor filter string a search field edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveFilterField {
+    Name,
+    Value,
+    Browser,
+    Path,
+    Note,
+    AddKey,
+}
+
+/// One JSON save file discovered when browsing a folder.
+#[derive(Clone, Debug)]
+struct SaveFileEntry {
+    path: String,
+    file_name: String,
+    rel_path: String,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    /// Human-readable format label computed while scanning.
+    format_label: &'static str,
+}
+
+/// Folder + file list shown in the Save Editor's save chooser modal.
+#[derive(Clone)]
+struct SaveBrowserState {
+    root: Option<String>,
+    entries: Vec<SaveFileEntry>,
+    filter: String,
+    filter_edit: LineEditState,
+    filter_focus: gpui::FocusHandle,
+    /// Raw file or folder path typed/pasted by the user.
+    path_input: String,
+    path_edit: LineEditState,
+    path_focus: gpui::FocusHandle,
+    scanning: bool,
+    error: Option<String>,
+    scan_seq: u64,
+}
+
+/// A folder pinned in the Save Editor sidebar for quickly swapping between
+/// its save files.
+#[derive(Clone)]
+struct SaveTreeState {
+    root: String,
+    entries: Vec<SaveFileEntry>,
+    collapsed: HashSet<String>,
+    scanning: bool,
+    error: Option<String>,
+    scan_seq: u64,
+}
+
+/// Nested directory tree built from the flattened folder scan.
+#[derive(Default)]
+struct SaveTreeDir {
+    dirs: BTreeMap<String, SaveTreeDir>,
+    files: Vec<SaveFileEntry>,
+}
+
+impl SaveTreeDir {
+    fn file_count(&self) -> usize {
+        self.files.len()
+            + self
+                .dirs
+                .values()
+                .map(|d| d.file_count())
+                .sum::<usize>()
+    }
+}
+
+fn save_tree_message(text: &str, color: u32) -> gpui::Div {
+    gpui::div()
+        .px_2()
+        .py_2()
+        .text_xs()
+        .text_color(rgb(color))
+        .cjk_font_for(text)
+        .child(text.to_string())
+}
+
+fn build_save_tree(entries: &[SaveFileEntry]) -> SaveTreeDir {
+    let mut root = SaveTreeDir::default();
+    for entry in entries {
+        let parts: Vec<&str> = entry.rel_path.split('/').collect();
+        if parts.len() <= 1 {
+            root.files.push(entry.clone());
+            continue;
+        }
+        let mut node = &mut root;
+        for part in &parts[..parts.len() - 1] {
+            node = node.dirs.entry((*part).to_string()).or_default();
+        }
+        node.files.push(entry.clone());
+    }
+    fn sort_files(dir: &mut SaveTreeDir) {
+        dir.files.sort_by(|a, b| {
+            a.file_name
+                .to_lowercase()
+                .cmp(&b.file_name.to_lowercase())
+                .then_with(|| a.file_name.cmp(&b.file_name))
+        });
+        for child in dir.dirs.values_mut() {
+            sort_files(child);
+        }
+    }
+    sort_files(&mut root);
+    root
+}
+
+/// Field info modal state (deterministic facts + note + AI guesses).
+struct SaveFieldModalState {
+    key: String,
+    facts: Option<mima_core::SaveFieldFacts>,
+    loading: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct SaveFieldsModalRow {
+    key: String,
+    type_label: String,
+    count: usize,
+}
+
+/// Whole-save field explanations list modal.
+struct SaveFieldsModalState {
+    rows: Vec<SaveFieldsModalRow>,
+    scroll: gpui::UniformListScrollHandle,
+}
+
+/// Inline note editor modal state for one field template.
+struct SaveNoteEditState {
+    key: String,
+    text: String,
+    edit: LineEditState,
+    focus: gpui::FocusHandle,
+}
+
+/// One object/array container shown in the nested Save Editor browser.
+#[derive(Clone)]
+struct SaveScopeContainer {
+    path: Vec<mima_core::SaveKey>,
+    title: String,
+    subline: String,
+    kind_label: &'static str,
+    count_text: String,
+}
+
+/// One row of the Save Editor list: either a navigable nested container or an
+/// editable scalar leaf.
+#[derive(Clone)]
+enum SaveListRow {
+    Container(SaveScopeContainer),
+    Leaf { idx: usize, label: String },
+}
+
+struct SaveScopeView {
+    rows: Vec<SaveListRow>,
+    leaf_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveAddType {
+    Text,
+    Int,
+    Float,
+    Bool,
+    Object,
+    Array,
+}
+
+impl SaveAddType {
+    const ALL: [SaveAddType; 6] = [
+        Self::Text,
+        Self::Int,
+        Self::Float,
+        Self::Bool,
+        Self::Object,
+        Self::Array,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Text => "string",
+            Self::Int => "int",
+            Self::Float => "float",
+            Self::Bool => "bool",
+            Self::Object => "object",
+            Self::Array => "array",
+        }
+    }
+
+    fn _short_label(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Int => "Int",
+            Self::Float => "Float",
+            Self::Bool => "Bool",
+            Self::Object => "Object",
+            Self::Array => "Array",
+        }
+    }
+
+    fn default_value(self) -> Value {
+        match self {
+            Self::Text => Value::String(String::new()),
+            Self::Int => Value::Number(0.into()),
+            Self::Float => serde_json::Number::from_f64(0.0)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
+            Self::Bool => Value::Bool(false),
+            Self::Object => Value::Object(Map::new()),
+            Self::Array => Value::Array(Vec::new()),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct InferredField {
+    key: String,
+    value: Value,
+    summary: String,
+    unique: bool,
+    occurrences: usize,
+    total: usize,
+}
+
+#[derive(Clone)]
+struct InferredTemplate {
+    value: Value,
+    fields: Vec<InferredField>,
+    summary: String,
+    source_count: usize,
+}
+
+struct SaveAddModalState {
+    scope: Vec<mima_core::SaveKey>,
+    is_array: bool,
+    template: Option<InferredTemplate>,
+    suggestions: Vec<InferredField>,
+    field_key: String,
+    field_key_edit: LineEditState,
+    field_key_focus: gpui::FocusHandle,
+    selected_kind: SaveAddType,
+    error: Option<String>,
+}
+
+fn scope_segment_label(seg: &mima_core::SaveKey) -> String {
+    match seg {
+        mima_core::SaveKey::Key(k) => k.clone(),
+        mima_core::SaveKey::Index(i) => format!("[{i}]"),
+    }
+}
+
+fn scope_segment_id(seg: &mima_core::SaveKey) -> String {
+    match seg {
+        mima_core::SaveKey::Key(k) => format!("k:{k}"),
+        mima_core::SaveKey::Index(i) => format!("i:{i}"),
+    }
+}
+
+fn save_path_display(path: &[mima_core::SaveKey]) -> String {
+    let mut out = String::new();
+    for seg in path {
+        match seg {
+            mima_core::SaveKey::Key(k) => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(k);
+            }
+            mima_core::SaveKey::Index(i) => out.push_str(&format!("[{i}]")),
+        }
+    }
+    out
+}
+
+fn clip_ui_text(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        s.to_string()
+    } else if max == 0 {
+        String::new()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn json_scalar_text(v: &Value) -> Option<String> {
+    let raw = match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => return None,
+    };
+    let cleaned: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn json_object_identifier(map: &Map<String, Value>) -> Option<String> {
+    for preferred in ["id", "name", "title", "label", "key"] {
+        if let Some(v) = map.get(preferred) {
+            if let Some(s) = json_scalar_text(v) {
+                return Some(s);
+            }
+        }
+    }
+    for (k, v) in map {
+        let kl = k.to_ascii_lowercase();
+        if matches!(kl.as_str(), "id" | "name" | "title" | "label") {
+            if let Some(s) = json_scalar_text(v) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn json_object_description(map: &Map<String, Value>) -> Option<String> {
+    for preferred in ["description", "desc", "summary"] {
+        if let Some(v) = map.get(preferred) {
+            if let Some(s) = json_scalar_text(v) {
+                return Some(clip_ui_text(&s, 200));
+            }
+        }
+    }
+    None
+}
+
+/// RPG Maker JsonEx wraps arrays as `{"@c": id, "@a": [...]}`. When browsing
+/// an RPG Maker save, expose the wrapped array transparently.
+fn rpgmaker_array_items(value: &Value, rpg_maker: bool) -> Option<&[Value]> {
+    if !rpg_maker {
+        return None;
+    }
+    let map = value.as_object()?;
+    if !map.contains_key("@c") {
+        return None;
+    }
+    match map.get("@a") {
+        Some(Value::Array(items)) => Some(items.as_slice()),
+        _ => None,
+    }
+}
+
+/// JsonEx circular/repeated references are stored as `{"@r": id}` pointers.
+/// They have no editable children and must not be navigated into.
+fn is_rpgmaker_reference(value: &Value, rpg_maker: bool) -> bool {
+    if !rpg_maker {
+        return false;
+    }
+    value
+        .as_object()
+        .map(|map| map.len() == 1 && map.contains_key("@r"))
+        .unwrap_or(false)
+}
+
+fn push_save_scope_child(
+    out: &mut Vec<SaveListRow>,
+    leaf_index: &HashMap<String, usize>,
+    scope: &[mima_core::SaveKey],
+    segment: mima_core::SaveKey,
+    value: &Value,
+    rpg_maker: bool,
+    es3: bool,
+) {
+    if value.is_null() || is_rpgmaker_reference(value, rpg_maker) {
+        return;
+    }
+    let wrapper_items = rpgmaker_array_items(value, rpg_maker);
+    let is_container = wrapper_items.is_some() || value.is_object() || value.is_array();
+    if is_container {
+        if rpg_maker && wrapper_items.is_none() {
+            if let Some(map) = value.as_object() {
+                if !map.is_empty() && map.keys().all(|k| k.starts_with('@')) {
+                    return;
+                }
+            }
+        }
+        let is_array = wrapper_items.is_some() || value.is_array();
+        let count = if let Some(items) = wrapper_items {
+            items.len()
+        } else if let Some(a) = value.as_array() {
+            a.len()
+        } else if let Some(m) = value.as_object() {
+            if rpg_maker || es3 {
+                m.keys()
+                    .filter(|k| !((rpg_maker && k.starts_with('@')) || (es3 && k.as_str() == "__type")))
+                    .count()
+            } else {
+                m.len()
+            }
+        } else {
+            0
+        };
+        let base = scope_segment_label(&segment);
+        let (title, subline) = if is_array {
+            (base, String::new())
+        } else {
+            match value {
+                Value::Object(obj) => {
+                    let ident = json_object_identifier(obj);
+                    let title = if matches!(segment, mima_core::SaveKey::Index(_)) {
+                        match ident {
+                            Some(id) => format!("{base}  {}", clip_ui_text(&id, 70)),
+                            None => base,
+                        }
+                    } else {
+                        base
+                    };
+                    (title, json_object_description(obj).unwrap_or_default())
+                }
+                _ => (base, String::new()),
+            }
+        };
+        let kind_label = if is_array { "array" } else { "object" };
+        let count_text = format!(
+            "{} {}{}  →",
+            count,
+            if is_array { "item" } else { "field" },
+            if count == 1 { "" } else { "s" }
+        );
+        let mut path = scope.to_vec();
+        path.push(segment);
+        out.push(SaveListRow::Container(SaveScopeContainer {
+            path,
+            title,
+            subline,
+            kind_label,
+            count_text,
+        }));
+    } else {
+        let seg_id = scope_segment_id(&segment);
+        if let Some(idx) = leaf_index.get(&seg_id) {
+            out.push(SaveListRow::Leaf {
+                idx: *idx,
+                label: scope_segment_label(&segment),
+            });
+        }
+    }
+}
+
+fn build_save_scope_view(
+    root: &Value,
+    rows: &[SaveRowState],
+    scope: &[mima_core::SaveKey],
+    format: &mima_core::SaveFormat,
+) -> SaveScopeView {
+    let rpg_maker = matches!(format, mima_core::SaveFormat::RpgMakerMv);
+    let es3 = matches!(format, mima_core::SaveFormat::Es3(_));
+    let mut leaf_index: HashMap<String, usize> = HashMap::new();
+    let mut leaf_count = 0usize;
+    for (idx, row) in rows.iter().enumerate() {
+        let path = &row.entry.path;
+        if path.len() <= scope.len() || &path[..scope.len()] != scope {
+            continue;
+        }
+        leaf_count += 1;
+        if path.len() == scope.len() + 1 {
+            if let Some(last) = path.last() {
+                leaf_index.entry(scope_segment_id(last)).or_insert(idx);
+            }
+        }
+    }
+    let Some(scope_val) = mima_core::save_value_at(root, scope) else {
+        return SaveScopeView {
+            rows: Vec::new(),
+            leaf_count: 0,
+        };
+    };
+    let mut out = Vec::new();
+    match scope_val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if (rpg_maker && k.starts_with('@')) || (es3 && k == "__type") {
+                    continue;
+                }
+                push_save_scope_child(
+                    &mut out,
+                    &leaf_index,
+                    scope,
+                    mima_core::SaveKey::Key(k.clone()),
+                    v,
+                    rpg_maker,
+                    es3,
+                );
+            }
+        }
+        Value::Array(arr) => {
+            for (i, v) in arr.iter().enumerate() {
+                push_save_scope_child(
+                    &mut out,
+                    &leaf_index,
+                    scope,
+                    mima_core::SaveKey::Index(i),
+                    v,
+                    rpg_maker,
+                    es3,
+                );
+            }
+        }
+        _ => {}
+    }
+    SaveScopeView {
+        rows: out,
+        leaf_count,
+    }
+}
+
+fn save_add_type_of(v: &Value) -> SaveAddType {
+    match v {
+        Value::Bool(_) => SaveAddType::Bool,
+        Value::Number(n) => {
+            if n.is_f64() {
+                SaveAddType::Float
+            } else {
+                SaveAddType::Int
+            }
+        }
+        Value::String(_) => SaveAddType::Text,
+        Value::Array(_) => SaveAddType::Array,
+        Value::Object(_) => SaveAddType::Object,
+        Value::Null => SaveAddType::Text,
+    }
+}
+
+fn save_key_looks_unique(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k == "id"
+        || k == "guid"
+        || k == "uuid"
+        || k.ends_with("_id")
+        || k.ends_with("guid")
+        || k.ends_with("uuid")
+        || (k.len() > 2
+            && k.ends_with("id")
+            && !matches!(k.as_str(), "grid" | "void" | "valid" | "invalid" | "solid" | "liquid")
+            && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
+}
+
+/// Convert RPG Maker JsonEx values into plain JSON for template/field
+/// inference: unwrap `@a` arrays and drop `@c`/`@`/`@r` metadata.
+fn inference_logical_value(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            if map.contains_key("@c") {
+                if let Some(Value::Array(items)) = map.get("@a") {
+                    return Value::Array(
+                        items.iter().map(inference_logical_value).collect(),
+                    );
+                }
+            }
+            let mut out = Map::new();
+            for (k, value) in map {
+                if k.starts_with('@') {
+                    continue;
+                }
+                out.insert(k.clone(), inference_logical_value(value));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => {
+            Value::Array(items.iter().map(inference_logical_value).collect())
+        }
+        _ => v.clone(),
+    }
+}
+
+fn save_json_summary(v: &Value, max: usize) -> String {
+    match v {
+        Value::Null => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => {
+            let cleaned: String = s
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            format!("\"{}\"", clip_ui_text(&cleaned, max))
+        }
+        Value::Array(a) => format!(
+            "[{} item{}]",
+            a.len(),
+            if a.len() == 1 { "" } else { "s" }
+        ),
+        Value::Object(o) => format!(
+            "{{{} field{}}}",
+            o.len(),
+            if o.len() == 1 { "" } else { "s" }
+        ),
+    }
+}
+
+fn inferred_summary_for_value(v: &Value) -> String {
+    format!(
+        "{} = {}",
+        save_add_type_of(v).label(),
+        save_json_summary(v, 40)
+    )
+}
+
+fn majority_save_add_type(vals: &[&Value]) -> SaveAddType {
+    let mut best = SaveAddType::Text;
+    let mut best_count = 0usize;
+    for ty in SaveAddType::ALL {
+        let count = vals
+            .iter()
+            .filter(|v| save_add_type_of(v) == ty)
+            .count();
+        if count > best_count {
+            best_count = count;
+            best = ty;
+        }
+    }
+    best
+}
+
+fn all_distinct_values(vals: &[&Value]) -> bool {
+    for i in 0..vals.len() {
+        for j in (i + 1)..vals.len() {
+            if vals[i] == vals[j] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn infer_value_from_values(vals: &[&Value], key_looks_unique: bool) -> (Value, bool) {
+    if vals.is_empty() {
+        return (Value::Object(Map::new()), false);
+    }
+    let all_equal = vals.iter().all(|v| *v == vals[0]);
+    let key_unique = key_looks_unique
+        && vals
+            .iter()
+            .all(|v| matches!(v, Value::String(_) | Value::Number(_)))
+        && (vals.len() <= 1 || !all_equal);
+    if key_unique {
+        return (majority_save_add_type(vals).default_value(), true);
+    }
+    if vals.len() >= 2
+        && all_distinct_values(vals)
+        && !vals.iter().all(|v| v.is_object())
+    {
+        return (majority_save_add_type(vals).default_value(), false);
+    }
+    if vals.iter().all(|v| v.is_object()) {
+        let maps: Vec<&Map<String, Value>> =
+            vals.iter().filter_map(|v| v.as_object()).collect();
+        let fields = infer_fields_from_objects(&maps);
+        let mut map = Map::new();
+        for f in fields {
+            map.insert(f.key, f.value);
+        }
+        return (Value::Object(map), false);
+    }
+    if vals.iter().all(|v| v.is_array()) {
+        if vals.iter().all(|v| *v == vals[0]) {
+            return (vals[0].clone(), false);
+        }
+        return (Value::Array(Vec::new()), false);
+    }
+    if vals.iter().all(|v| *v == vals[0]) {
+        return (vals[0].clone(), false);
+    }
+    // Most common value when there is an actual repeat; otherwise a safe
+    // default of the majority type.
+    let mut best: Option<(&Value, usize)> = None;
+    for v in vals {
+        let count = vals.iter().filter(|w| **w == *v).count();
+        if count < 2 {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some((_, bc)) => count > bc,
+        };
+        if replace {
+            best = Some((*v, count));
+        }
+    }
+    if let Some((v, _)) = best {
+        (v.clone(), false)
+    } else {
+        (majority_save_add_type(vals).default_value(), false)
+    }
+}
+
+fn infer_fields_from_objects(objects: &[&Map<String, Value>]) -> Vec<InferredField> {
+    if objects.is_empty() {
+        return Vec::new();
+    }
+    let total = objects.len();
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for obj in objects {
+        for k in obj.keys() {
+            if k.starts_with('@') {
+                continue;
+            }
+            if seen.insert(k.clone()) {
+                keys.push(k.clone());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for key in keys {
+        let raw_vals: Vec<&Value> = objects.iter().filter_map(|o| o.get(&key)).collect();
+        if raw_vals.is_empty() {
+            continue;
+        }
+        if total > 1 && raw_vals.len() * 2 < total {
+            continue;
+        }
+        let normalized: Vec<Value> =
+            raw_vals.iter().map(|v| inference_logical_value(v)).collect();
+        let vals: Vec<&Value> = normalized.iter().collect();
+        let (value, unique) =
+            infer_value_from_values(&vals, save_key_looks_unique(&key));
+        let summary = inferred_summary_for_value(&value);
+        out.push(InferredField {
+            key,
+            value,
+            summary,
+            unique,
+            occurrences: raw_vals.len(),
+            total,
+        });
+    }
+    out
+}
+
+fn infer_array_item_template(items: &[Value]) -> Option<InferredTemplate> {
+    if items.is_empty() {
+        return None;
+    }
+    let logical_items: Vec<Value> =
+        items.iter().map(inference_logical_value).collect();
+    let items = logical_items.as_slice();
+    let obj_items: Vec<&Map<String, Value>> =
+        items.iter().filter_map(|v| v.as_object()).collect();
+    if !obj_items.is_empty() && obj_items.len() * 2 >= items.len() {
+        let fields = infer_fields_from_objects(&obj_items);
+        let mut map = Map::new();
+        for f in &fields {
+            map.insert(f.key.clone(), f.value.clone());
+        }
+        let summary = format!(
+            "object · {} field{}",
+            fields.len(),
+            if fields.len() == 1 { "" } else { "s" }
+        );
+        return Some(InferredTemplate {
+            value: Value::Object(map),
+            fields,
+            summary,
+            source_count: items.len(),
+        });
+    }
+    let vals: Vec<&Value> = items.iter().collect();
+    let (value, _unique) = infer_value_from_values(&vals, false);
+    let summary = inferred_summary_for_value(&value);
+    Some(InferredTemplate {
+        value,
+        fields: Vec::new(),
+        summary,
+        source_count: items.len(),
+    })
+}
+
+fn infer_object_field_suggestions(
+    root: &Value,
+    scope: &[mima_core::SaveKey],
+    current_map: &Map<String, Value>,
+) -> Vec<InferredField> {
+    let Some((last, parent_path)) = scope.split_last() else {
+        return Vec::new();
+    };
+    let Some(parent_val) = mima_core::save_value_at(root, parent_path) else {
+        return Vec::new();
+    };
+    let siblings: Vec<&Map<String, Value>> = match (parent_val, last) {
+        (Value::Array(arr), mima_core::SaveKey::Index(ci)) => arr
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i != ci)
+            .filter_map(|(_, v)| v.as_object())
+            .collect(),
+        (Value::Object(map), mima_core::SaveKey::Key(ck)) => map
+            .iter()
+            .filter(|(k, _)| k.as_str() != ck.as_str() && !k.starts_with('@'))
+            .filter_map(|(_, v)| v.as_object())
+            .collect(),
+        _ => Vec::new(),
+    };
+    if siblings.is_empty() {
+        return Vec::new();
+    }
+    let mut out = infer_fields_from_objects(&siblings);
+    out.retain(|f| !current_map.contains_key(&f.key));
+    out.sort_by(|a, b| b.occurrences.cmp(&a.occurrences));
+    out.truncate(16);
+    out
+}
+
+#[derive(Clone)]
+enum SaveExplainMode {
+    WholeSave,
+    Key(String),
+}
+
+struct SaveExplainJobState {
+    id: u64,
+    mode: SaveExplainMode,
+    save_path: String,
+    cancel: Arc<AtomicBool>,
+    total: usize,
+    done: usize,
+}
+
+/// Resolve a typed/pasted path into an existing file or folder. Accepts
+/// whitespace, surrounding quotes, and `~/` home paths.
+fn resolve_save_path_input(raw: &str) -> Result<std::path::PathBuf, String> {
+    let mut trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed = &trimmed[1..trimmed.len() - 1];
+    }
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a file or folder path".into());
+    }
+    let expanded = if trimmed == "~" {
+        std::env::var_os("HOME").map(std::path::PathBuf::from)
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(rest))
+    } else {
+        Some(std::path::PathBuf::from(trimmed))
+    };
+    let path = expanded.ok_or_else(|| "Could not resolve home directory".to_string())?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("Path not found: {e}"))?;
+    if meta.is_dir() {
+        Ok(path)
+    } else if meta.is_file() {
+        Ok(path)
+    } else {
+        Err("Path is not a file or folder".into())
+    }
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn format_modified_ago(modified: Option<std::time::SystemTime>) -> String {
+    let Some(modified) = modified else {
+        return "—".into();
+    };
+    let Ok(elapsed) = std::time::SystemTime::now().duration_since(modified) else {
+        return "just now".into();
+    };
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        "just now".into()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86400)
+    }
+}
+
+/// Save Editor files: JSON saves (`.json`/`.sav`), .NET BinaryFormatter saves
+/// (`.sav`), KiriKiri save data (`.ksd`/`.kdt`), RPG Maker MV saves
+/// (`.rpgsave`), Ren'Py saves (`.save`), and Ren'Py `persistent` data.
+fn is_openbor_script_extension(ext: &str) -> bool {
+    let b = ext.as_bytes();
+    b.len() == 3 && b[0].eq_ignore_ascii_case(&b's') && b[1].is_ascii_digit() && b[2].is_ascii_digit()
+}
+
+fn is_openbor_aux_path(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    use std::io::Read as _;
+    let mut head = [0u8; 4];
+    if f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    let ver = u32::from_le_bytes(head);
+    (ext.eq_ignore_ascii_case("hi") && meta.len() == 544 && ver == 0x0003_3747)
+        || (ext.eq_ignore_ascii_case("cfg") && meta.len() == 324 && ver == 0x0003_3748)
+}
+
+/// Content sniff for Easy Save 3 plaintext JSON stored with a generic name
+/// such as `Save/Save1.txt` or an extensionless save file.
+fn file_looks_like_es3_text(path: &std::path::Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    use std::io::Read as _;
+    let mut head = [0u8; 8192];
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&head[..n]);
+    mima_core::es3_save::looks_like_es3_bytes(text.as_bytes())
+}
+
+fn is_save_file_path(path: &std::path::Path) -> bool {
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if file_name.eq_ignore_ascii_case("persistent") || is_openbor_aux_path(path) {
+        return true;
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if ext.is_empty() || ext.eq_ignore_ascii_case("txt") {
+        return file_looks_like_es3_text(path);
+    }
+    ext.eq_ignore_ascii_case("json")
+        || ext.eq_ignore_ascii_case("sav")
+        || ext.eq_ignore_ascii_case("ksd")
+        || ext.eq_ignore_ascii_case("kdt")
+        || ext.eq_ignore_ascii_case("rpgsave")
+        || ext.eq_ignore_ascii_case("save")
+        || ext.eq_ignore_ascii_case("es3")
+        || is_openbor_script_extension(ext)
+}
+
+/// True when a `.sav` file starts with a .NET BinaryFormatter (NRBF) header.
+fn save_file_is_nrbf(path: &str) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    use std::io::Read as _;
+    let mut head = [0u8; 17];
+    f.read_exact(&mut head).is_ok() && mima_core::nrbf::looks_like_nrbf_save(&head)
+}
+
+/// Short format label shown under a save file name in the chooser.
+fn save_file_format_label(path: &str) -> &'static str {
+    let file_name = std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if file_name.eq_ignore_ascii_case("persistent") {
+        return "Ren'Py persistent";
+    }
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if is_openbor_script_extension(&ext) {
+        return "OpenBOR script save";
+    }
+    match ext.as_str() {
+        "ksd" | "kdt" => "KiriKiri save",
+        "rpgsave" => "RPG Maker MV save",
+        "save" => "Ren'Py save",
+        "es3" => "Easy Save 3 save",
+        "hi" => "OpenBOR high scores",
+        "cfg" => "OpenBOR settings",
+        "sav" => {
+            if save_file_is_nrbf(path) {
+                ".NET BinaryFormatter save"
+            } else {
+                "SAV save"
+            }
+        }
+        "txt" | "" => {
+            if file_looks_like_es3_text(std::path::Path::new(path)) {
+                "Easy Save 3 save"
+            } else {
+                "JSON save"
+            }
+        }
+        _ => "JSON save",
+    }
+}
+
+/// Recursively find supported save files in a folder (newest first,
+/// capped).
+fn scan_save_folder(root: &std::path::Path) -> Result<Vec<SaveFileEntry>, String> {
+    let meta = std::fs::metadata(root).map_err(|e| format!("cannot read folder: {e}"))?;
+    if !meta.is_dir() {
+        return Err("not a folder".into());
+    }
+    let mut entries = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let read_dir = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if depth == 0 => return Err(format!("cannot read folder: {e}")),
+            Err(_) => continue,
+        };
+        for item in read_dir.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = item.path();
+            let Ok(file_type) = item.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                if depth < 4 {
+                    stack.push((path, depth + 1));
+                }
+            } else if file_type.is_file() && is_save_file_path(&path) {
+                let Ok(meta) = item.metadata() else {
+                    continue;
+                };
+                let rel_path = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .into_owned();
+                let path_str = path.to_string_lossy().into_owned();
+                let format_label = save_file_format_label(&path_str);
+                entries.push(SaveFileEntry {
+                    path: path_str,
+                    file_name: name,
+                    rel_path,
+                    size: meta.len(),
+                    modified: meta.modified().ok(),
+                    format_label,
+                });
+                if entries.len() >= 500 {
+                    break;
+                }
+            }
+        }
+        if entries.len() >= 500 {
+            break;
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()))
+    });
+    Ok(entries)
+}
+
+/// Cursor, selection, and undo history for one single-line text field.
+#[derive(Clone, Debug, Default)]
+struct LineEditState {
+    /// Caret position in chars.
+    cursor: usize,
+    /// Selection anchor (char index); selection spans anchor..cursor.
+    anchor: Option<usize>,
+    /// Mouse drag selection in progress.
+    dragging: bool,
+    undo: Vec<(String, usize)>,
+    redo: Vec<(String, usize)>,
+    /// Measured canvas bounds of the text area, for mouse hit-testing.
+    bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    /// Current horizontal scroll offset in pixels (long single-line text).
+    scroll: std::rc::Rc<std::cell::Cell<f32>>,
+}
+
+impl LineEditState {
+    fn at_end(text: &str) -> Self {
+        Self {
+            cursor: text.chars().count(),
+            ..Default::default()
+        }
+    }
+
+    fn reset(&mut self, text: &str) {
+        *self = Self::at_end(text);
+    }
+}
+
+/// Begin a mouse click/drag on a single-line text field.
+fn line_edit_begin_click(edit: &mut LineEditState, idx: usize, shift: bool) {
+    if shift {
+        if edit.anchor.is_none() {
+            edit.anchor = Some(edit.cursor);
+        }
+    } else {
+        edit.anchor = Some(idx);
+    }
+    edit.cursor = idx;
+    edit.dragging = true;
+}
+
+/// Finish a mouse drag on a single-line text field.
+fn line_edit_end_drag(edit: &mut LineEditState) {
+    if edit.dragging {
+        edit.dragging = false;
+        if edit.anchor == Some(edit.cursor) {
+            edit.anchor = None;
+        }
+    }
+}
+
+/// Map a mouse position to a char index in a single-line text field.
+fn line_edit_index_at_pos(
+    w: &mut gpui::Window,
+    text: &str,
+    edit: &LineEditState,
+    position: gpui::Point<gpui::Pixels>,
+    font_size: f32,
+) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let Some(bounds) = edit.bounds.get() else {
+        return edit.cursor.min(text.chars().count());
+    };
+    let local_x = position.x - bounds.origin.x + px(edit.scroll.get());
+    let font_family = if needs_cjk_font(text) {
+        UI_FONT
+    } else {
+        ".SystemUIFont"
+    };
+    let font = gpui::font(font_family);
+    let color = gpui::Hsla::from(rgb(text_primary()));
+    let runs = [gpui::TextRun {
+        len: text.len(),
+        font,
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    let layout = w
+        .text_system()
+        .layout_line(text, px(font_size), &runs, None);
+    let mut byte = layout.closest_index_for_x(local_x);
+    byte = byte.min(text.len());
+    while byte > 0 && !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    text[..byte].chars().count().min(text.chars().count())
+}
+
+/// Character rules for a Save Editor text field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineEditMode {
+    /// Search filters and paths: any single-line text.
+    Any,
+    Int,
+    Float,
+    Str,
+}
+
+impl LineEditMode {
+    fn allows(self, c: char, cursor: usize, text: &str) -> bool {
+        match self {
+            Self::Any | Self::Str => !c.is_control(),
+            Self::Int => {
+                c.is_ascii_digit()
+                    || (c == '-' && cursor == 0 && !text.starts_with('-'))
+            }
+            Self::Float => {
+                let prev = if cursor > 0 {
+                    text.chars().nth(cursor - 1)
+                } else {
+                    None
+                };
+                c.is_ascii_digit()
+                    || c == '.'
+                    || c == 'e'
+                    || c == 'E'
+                    || (c == '+'
+                        && matches!(prev, Some('e' | 'E')))
+                    || (c == '-'
+                        && ((cursor == 0 && !text.starts_with('-'))
+                            || matches!(prev, Some('e' | 'E'))))
+            }
+        }
+    }
+}
+
+/// Result of handling one key press in a single-line text field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineEditAction {
+    None,
+    Edited,
+    Submitted,
+    Cancelled,
+}
+
+/// Ordered selection range (start, end) in char indices, if any.
+fn line_selection(text: &str, edit: &LineEditState) -> Option<(usize, usize)> {
+    let anchor = edit.anchor?;
+    let len = text.chars().count();
+    let anchor = anchor.min(len);
+    let cursor = edit.cursor.min(len);
+    if anchor == cursor {
+        None
+    } else {
+        Some((anchor.min(cursor), anchor.max(cursor)))
+    }
+}
+
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+fn record_line_undo(edit: &mut LineEditState, text: &str, cursor: usize) {
+    edit.undo.push((text.to_string(), cursor));
+    if edit.undo.len() > 200 {
+        edit.undo.remove(0);
+    }
+    edit.redo.clear();
+}
+
+/// Insert raw typed/pasted text at the caret (replacing any selection),
+/// filtering characters through the field's mode. Returns true if changed.
+fn line_edit_insert(
+    text: &mut String,
+    edit: &mut LineEditState,
+    raw: &str,
+    mode: LineEditMode,
+) -> bool {
+    let before_text = text.clone();
+    let before_cursor = edit.cursor.min(text.chars().count());
+    let had_selection = line_selection(text, edit).is_some();
+    let mut chars: Vec<char> = text.chars().collect();
+    let mut cursor = before_cursor;
+    if let Some((ss, se)) = line_selection(text, edit) {
+        chars.drain(ss..se);
+        cursor = ss;
+    }
+    for c in raw.chars() {
+        let probe: String = chars.iter().collect();
+        if mode.allows(c, cursor, &probe) {
+            chars.insert(cursor, c);
+            cursor += 1;
+        }
+    }
+    let new_text: String = chars.into_iter().collect();
+    if new_text == before_text {
+        if had_selection {
+            // Selection was replaced by identical text: collapse it.
+            edit.cursor = cursor;
+            edit.anchor = None;
+        } else {
+            edit.cursor = before_cursor;
+        }
+        return false;
+    }
+    record_line_undo(edit, &before_text, before_cursor);
+    *text = new_text;
+    edit.cursor = cursor;
+    edit.anchor = None;
+    true
+}
+
+/// Handle shared text-editing keys for Save Editor fields: selection,
+/// clipboard, undo/redo, word movement, and character filtering.
+fn line_edit_key(
+    text: &mut String,
+    edit: &mut LineEditState,
+    ev: &gpui::KeyDownEvent,
+    mode: LineEditMode,
+    cx: &mut gpui::Context<AppState>,
+) -> LineEditAction {
+    let key = ev.keystroke.key.as_str();
+    if key == "escape" {
+        return LineEditAction::Cancelled;
+    }
+    if key == "enter" {
+        return LineEditAction::Submitted;
+    }
+    let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
+    let shift = ev.keystroke.modifiers.shift;
+    let alt = ev.keystroke.modifiers.alt;
+
+    let len = text.chars().count();
+    edit.cursor = edit.cursor.min(len);
+    edit.anchor = edit.anchor.map(|a| a.min(len));
+    let before_text = text.clone();
+    let before_cursor = edit.cursor;
+
+    // Undo / redo
+    if ctrl && !shift && key == "z" {
+        if let Some((prev_text, prev_cursor)) = edit.undo.pop() {
+            edit.redo.push((text.clone(), edit.cursor));
+            *text = prev_text;
+            edit.cursor = prev_cursor.min(text.chars().count());
+            edit.anchor = None;
+            return if *text != before_text {
+                LineEditAction::Edited
+            } else {
+                LineEditAction::None
+            };
+        }
+        return LineEditAction::None;
+    }
+    if (ctrl && shift && key == "z") || (ctrl && key == "y") {
+        if let Some((next_text, next_cursor)) = edit.redo.pop() {
+            edit.undo.push((text.clone(), edit.cursor));
+            *text = next_text;
+            edit.cursor = next_cursor.min(text.chars().count());
+            edit.anchor = None;
+            return if *text != before_text {
+                LineEditAction::Edited
+            } else {
+                LineEditAction::None
+            };
+        }
+        return LineEditAction::None;
+    }
+
+    // Select all
+    if ctrl && key == "a" {
+        edit.anchor = Some(0);
+        edit.cursor = len;
+        return LineEditAction::None;
+    }
+
+    // Copy / cut
+    if ctrl && (key == "c" || key == "x") {
+        if let Some((ss, se)) = line_selection(text, edit) {
+            let selected: String = text.chars().skip(ss).take(se - ss).collect();
+            if !selected.is_empty() {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected));
+            }
+            if key == "x" {
+                let mut chars: Vec<char> = text.chars().collect();
+                chars.drain(ss..se);
+                *text = chars.into_iter().collect();
+                record_line_undo(edit, &before_text, before_cursor);
+                edit.cursor = ss;
+                edit.anchor = None;
+                return LineEditAction::Edited;
+            }
+        }
+        return LineEditAction::None;
+    }
+
+    // Paste (replaces selection, filters characters)
+    if ctrl && key == "v" {
+        if let Some(raw) = cx.read_from_clipboard().and_then(|i| i.text()) {
+            return if line_edit_insert(text, edit, &raw, mode) {
+                LineEditAction::Edited
+            } else {
+                LineEditAction::None
+            };
+        }
+        return LineEditAction::None;
+    }
+
+    // Caret movement (with optional shift selection)
+    if matches!(key, "left" | "right" | "home" | "end" | "up" | "down") {
+        let chars: Vec<char> = text.chars().collect();
+        let mut cursor = edit.cursor.min(chars.len());
+        if !shift && matches!(key, "left" | "right") {
+            if let Some((ss, se)) = line_selection(text, edit) {
+                edit.cursor = if key == "left" { ss } else { se };
+                edit.anchor = None;
+                return LineEditAction::None;
+            }
+        }
+        let target = match key {
+            "left" => {
+                if ctrl {
+                    word_left(&chars, cursor)
+                } else {
+                    cursor.saturating_sub(1)
+                }
+            }
+            "right" => {
+                if ctrl {
+                    word_right(&chars, cursor)
+                } else {
+                    (cursor + 1).min(chars.len())
+                }
+            }
+            "home" | "up" => 0,
+            "end" | "down" => chars.len(),
+            _ => cursor,
+        };
+        cursor = target;
+        edit.cursor = cursor;
+        if shift {
+            if edit.anchor.is_none() {
+                edit.anchor = Some(before_cursor);
+            }
+        } else {
+            edit.anchor = None;
+        }
+        return LineEditAction::None;
+    }
+
+    // Backspace / delete (selection first, then words or single chars)
+    if key == "backspace" || key == "delete" {
+        let mut chars: Vec<char> = text.chars().collect();
+        let mut cursor = edit.cursor.min(chars.len());
+        if let Some((ss, se)) = line_selection(text, edit) {
+            chars.drain(ss..se);
+            cursor = ss;
+        } else if key == "backspace" {
+            if ctrl {
+                let start = word_left(&chars, cursor);
+                chars.drain(start..cursor);
+                cursor = start;
+            } else if cursor > 0 {
+                chars.remove(cursor - 1);
+                cursor -= 1;
+            }
+        } else if ctrl {
+            let end = word_right(&chars, cursor);
+            chars.drain(cursor..end);
+        } else if cursor < chars.len() {
+            chars.remove(cursor);
+        }
+        let new_text: String = chars.into_iter().collect();
+        if new_text != before_text {
+            *text = new_text;
+            record_line_undo(edit, &before_text, before_cursor);
+            edit.cursor = cursor.min(text.chars().count());
+            edit.anchor = None;
+            return LineEditAction::Edited;
+        }
+        return LineEditAction::None;
+    }
+
+    // Typed characters
+    if !ctrl && !alt {
+        if let Some(ch) = ev.keystroke.key_char.clone() {
+            return if line_edit_insert(text, edit, &ch, mode) {
+                LineEditAction::Edited
+            } else {
+                LineEditAction::None
+            };
+        }
+    }
+    LineEditAction::None
+}
+
+/// Paint a single-line editable field's text, selection highlight, and caret.
+fn line_edit_canvas(
+    text: &str,
+    edit: &LineEditState,
+    focused: bool,
+    placeholder: &str,
+    font_size: f32,
+    height: f32,
+    text_color: gpui::Rgba,
+) -> gpui::AnyElement {
+    let text = text.to_string();
+    let placeholder = placeholder.to_string();
+    let cursor = edit.cursor.min(text.chars().count());
+    let selection = line_selection(&text, edit);
+    let font_family = if needs_cjk_font(&text) || needs_cjk_font(&placeholder) {
+        UI_FONT
+    } else {
+        ".SystemUIFont"
+    };
+    let font = gpui::font(font_family);
+    let placeholder_color = rgb(text_faint());
+    let accent_color = rgb(accent());
+    let selection_color = gpui::rgba((accent() << 8) | 0x55);
+    let bounds_slot = edit.bounds.clone();
+    let scroll_slot = edit.scroll.clone();
+    gpui::canvas(
+        move |bounds, _w, _cx| {
+            bounds_slot.set(Some(bounds));
+        },
+        move |bounds, _t, w, _cx| {
+            let mask = gpui::ContentMask { bounds };
+            w.with_content_mask(Some(mask), |w| {
+                let width = f32::from(bounds.size.width);
+                let height = f32::from(bounds.size.height);
+                let font_size_px = px(font_size);
+                let line_height = px(height);
+                let is_placeholder = text.is_empty();
+                let display = if is_placeholder {
+                    placeholder.as_str()
+                } else {
+                    text.as_str()
+                };
+                let color = if is_placeholder {
+                    gpui::Hsla::from(placeholder_color)
+                } else {
+                    gpui::Hsla::from(text_color)
+                };
+                let layout = if display.is_empty() {
+                    None
+                } else {
+                    let runs = [gpui::TextRun {
+                        len: display.len(),
+                        font: font.clone(),
+                        color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }];
+                    Some(
+                        w.text_system()
+                            .layout_line(display, font_size_px, &runs, None),
+                    )
+                };
+                let text_top = match &layout {
+                    Some(layout) => (line_height - layout.ascent - layout.descent) / 2.,
+                    None => px((height - 16.0) / 2.),
+                };
+                let caret_x = if is_placeholder {
+                    px(0.)
+                } else {
+                    match &layout {
+                        Some(layout) => layout.x_for_index(char_to_byte(&text, cursor)),
+                        None => px(0.),
+                    }
+                };
+                let total_w = layout
+                    .as_ref()
+                    .map(|l| f32::from(l.width))
+                    .unwrap_or(0.0);
+                let mut scroll = 0.0f32;
+                if focused && !is_placeholder {
+                    let caret = f32::from(caret_x);
+                    if caret + 2.0 > width {
+                        scroll = caret + 2.0 - width;
+                    }
+                    scroll = scroll.clamp(0.0, (total_w + 4.0 - width).max(0.0));
+                }
+                scroll_slot.set(scroll);
+                let sel_bg: gpui::Background = selection_color.into();
+                let caret_bg: gpui::Background = accent_color.into();
+
+                if let (Some((ss, se)), Some(layout)) = (selection, layout.as_ref()) {
+                    if !is_placeholder {
+                        let sx =
+                            f32::from(layout.x_for_index(char_to_byte(&text, ss))) - scroll;
+                        let ex =
+                            f32::from(layout.x_for_index(char_to_byte(&text, se))) - scroll;
+                        let left = sx.max(0.0);
+                        let right = ex.min(width);
+                        if right > left {
+                            w.paint_quad(gpui::PaintQuad {
+                                bounds: gpui::Bounds::new(
+                                    bounds.origin + gpui::point(px(left), text_top),
+                                    gpui::size(px(right - left), px(height - 4.)),
+                                ),
+                                corner_radii: gpui::Corners::default(),
+                                background: sel_bg,
+                                border_widths: gpui::Edges::default(),
+                                border_color: gpui::Hsla::transparent_black(),
+                                border_style: gpui::BorderStyle::default(),
+                            });
+                        }
+                    }
+                }
+
+                if let Some(layout) = layout.as_ref() {
+                    let baseline = bounds.origin
+                        + gpui::point(px(-scroll), text_top + layout.ascent);
+                    for run in &layout.runs {
+                        for g in &run.glyphs {
+                            let _ = w.paint_glyph(
+                                baseline + g.position,
+                                run.font_id,
+                                g.id,
+                                font_size_px,
+                                color,
+                            );
+                        }
+                    }
+                }
+
+                if focused {
+                    let caret_h = match &layout {
+                        Some(layout) => (layout.ascent + layout.descent).max(px(14.)),
+                        None => px(16.),
+                    };
+                    let caret_left = (f32::from(caret_x) - scroll)
+                        .clamp(0.0, (width - 2.0).max(0.0));
+                    w.paint_quad(gpui::PaintQuad {
+                        bounds: gpui::Bounds::new(
+                            bounds.origin + gpui::point(px(caret_left), text_top),
+                            gpui::size(px(1.5), caret_h),
+                        ),
+                        corner_radii: gpui::Corners::default(),
+                        background: caret_bg,
+                        border_widths: gpui::Edges::default(),
+                        border_color: gpui::Hsla::transparent_black(),
+                        border_style: gpui::BorderStyle::default(),
+                    });
+                }
+            });
+        },
+    )
+    .w_full()
+    .h(px(height))
+    .into_any_element()
+}
+
+/// Paint one line of text clipped/ellipsized to `max_width` pixels.
+fn paint_fitted_line(
+    w: &mut gpui::Window,
+    text: &str,
+    origin: gpui::Point<gpui::Pixels>,
+    line_height: f32,
+    font_size: f32,
+    font: gpui::Font,
+    color: gpui::Rgba,
+    max_width: f32,
+) {
+    if text.is_empty() || max_width <= 0.0 {
+        return;
+    }
+    let font_size_px = px(font_size);
+    let color_hsla = gpui::Hsla::from(color);
+    let layout_str = |w: &mut gpui::Window, s: &str| {
+        let runs = [gpui::TextRun {
+            len: s.len(),
+            font: font.clone(),
+            color: color_hsla,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        w.text_system()
+            .layout_line(s, font_size_px, &runs, None)
+    };
+    let mut display = text.to_string();
+    let mut layout = layout_str(w, &display);
+    if f32::from(layout.width) > max_width {
+        let chars: Vec<char> = text.chars().collect();
+        let mut lo = 0usize;
+        let mut hi = chars.len();
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let mut candidate: String = chars[..mid].iter().collect();
+            candidate.push('…');
+            let measured = layout_str(w, &candidate);
+            if f32::from(measured.width) <= max_width {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        display = chars[..lo].iter().collect();
+        display.push('…');
+        layout = layout_str(w, &display);
+    }
+    let top_pad = (px(line_height) - layout.ascent - layout.descent) / 2.;
+    let baseline = origin + gpui::point(px(0.), top_pad + layout.ascent);
+    for run in &layout.runs {
+        for g in &run.glyphs {
+            let _ = w.paint_glyph(
+                baseline + g.position,
+                run.font_id,
+                g.id,
+                font_size_px,
+                color_hsla,
+            );
+        }
+    }
+}
+
+/// Key column cell: key path on the first line, note/AI summary beneath it.
+/// Painted on a canvas so long paths/notes are reliably ellipsized to the
+/// column width (nested flex-column truncation can collapse to `...`).
+fn save_row_key_canvas(
+    key_text: &str,
+    sub_line: &str,
+    sub_color: gpui::Rgba,
+) -> gpui::AnyElement {
+    let key_text = key_text.to_string();
+    let sub_line = sub_line.to_string();
+    let key_font = gpui::font(if needs_cjk_font(&key_text) {
+        UI_FONT
+    } else {
+        ".SystemUIFont"
+    });
+    let sub_font = gpui::font(if needs_cjk_font(&sub_line) {
+        UI_FONT
+    } else {
+        ".SystemUIFont"
+    });
+    let key_color = rgb(text_primary());
+    gpui::canvas(
+        |_bounds, _w, _cx| {},
+        move |bounds, _t, w, _cx| {
+            let mask = gpui::ContentMask { bounds };
+            w.with_content_mask(Some(mask), |w| {
+                let width = f32::from(bounds.size.width);
+                if width <= 0.0 {
+                    return;
+                }
+                let height = f32::from(bounds.size.height);
+                let top = ((height - 38.0) / 2.0).max(0.0);
+                paint_fitted_line(
+                    w,
+                    &key_text,
+                    bounds.origin + gpui::point(px(0.), px(top)),
+                    22.0,
+                    14.0,
+                    key_font.clone(),
+                    key_color,
+                    width,
+                );
+                paint_fitted_line(
+                    w,
+                    &sub_line,
+                    bounds.origin + gpui::point(px(0.), px(top + 22.0)),
+                    16.0,
+                    12.0,
+                    sub_font.clone(),
+                    sub_color,
+                    width,
+                );
+            });
+        },
+    )
+    .flex_1()
+    .min_w_0()
+    .h(px(38.))
+    .into_any_element()
+}
+
+fn type_chips_row(
+    selected: SaveAddType,
+    cx: &mut gpui::Context<AppState>,
+) -> gpui::Div {
+    let mut row = gpui::div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .w_full()
+        .child(
+            gpui::div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(rgb(text_faint()))
+                .child("TYPE"),
+        );
+    for (i, ty) in SaveAddType::ALL.into_iter().enumerate() {
+        let active = ty == selected;
+        row = row.child(
+            gpui::div()
+                .id(("save-add-type", i))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(if active {
+                    rgb(accent())
+                } else {
+                    rgb(surface_alt())
+                })
+                .text_xs()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(if active {
+                    rgb(0xFFFFFF)
+                } else {
+                    rgb(text_secondary())
+                })
+                .hover(move |s| if active { s.opacity(0.9) } else { s.bg(rgb(border())) })
+                .on_click(cx.listener(move |state: &mut AppState, _ev, _w, cx| {
+                    if let Some(modal) = state.save_add_modal.as_mut() {
+                        modal.selected_kind = ty;
+                        modal.error = None;
+                    }
+                    cx.notify();
+                }))
+                .child(ty._short_label()),
+        );
+    }
+    row
+}
+
+fn save_filter_blocked(state: &AppState, field: SaveFilterField) -> bool {
+    match field {
+        SaveFilterField::Name | SaveFilterField::Value => {
+            state.save_browser.is_some()
+                || state.pending_save_load.is_some()
+                || state.save_field_modal.is_some()
+                || state.save_fields_modal.is_some()
+                || state.save_note_edit.is_some()
+                || state.save_add_modal.is_some()
+                || state.menu.is_some()
+        }
+        SaveFilterField::Browser | SaveFilterField::Path => {
+            state.pending_save_load.is_some()
+                || state.save_field_modal.is_some()
+                || state.save_fields_modal.is_some()
+                || state.save_note_edit.is_some()
+                || state.save_add_modal.is_some()
+        }
+        SaveFilterField::Note | SaveFilterField::AddKey => false,
+    }
+}
+
+/// A search field in the Save Editor filter bar or save chooser modal.
+fn save_filter_input(
+    id: &'static str,
+    value: &str,
+    edit: &LineEditState,
+    placeholder: &str,
+    focus: &gpui::FocusHandle,
+    focused: bool,
+    field: SaveFilterField,
+    cx: &mut gpui::Context<AppState>,
+) -> gpui::Stateful<gpui::Div> {
+    let focus_click = focus.clone();
+    gpui::div()
+        .id(id)
+        .flex()
+        .items_center()
+        .flex_1()
+        .min_w_0()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(rgb(surface_alt()))
+        .border_1()
+        .border_color(if focused {
+            rgb(accent())
+        } else {
+            rgb(border())
+        })
+        .text_sm()
+        .overflow_hidden()
+        .track_focus(focus)
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(
+                move |state: &mut AppState,
+                      ev: &gpui::MouseDownEvent,
+                      w: &mut gpui::Window,
+                      cx| {
+                    if save_filter_blocked(state, field) {
+                        return;
+                    }
+                    focus_click.focus(w);
+                    let shift = ev.modifiers.shift;
+                    let pos = ev.position;
+                    match field {
+                        SaveFilterField::Name => {
+                            let idx = line_edit_index_at_pos(
+                                w,
+                                &state.save_filter,
+                                &state.save_filter_edit,
+                                pos,
+                                14.0,
+                            );
+                            line_edit_begin_click(&mut state.save_filter_edit, idx, shift);
+                        }
+                        SaveFilterField::Value => {
+                            let idx = line_edit_index_at_pos(
+                                w,
+                                &state.save_value_filter,
+                                &state.save_value_filter_edit,
+                                pos,
+                                14.0,
+                            );
+                            line_edit_begin_click(
+                                &mut state.save_value_filter_edit,
+                                idx,
+                                shift,
+                            );
+                        }
+                        SaveFilterField::Browser => {
+                            if let Some(browser) = state.save_browser.as_mut() {
+                                let idx = line_edit_index_at_pos(
+                                    w,
+                                    &browser.filter,
+                                    &browser.filter_edit,
+                                    pos,
+                                    14.0,
+                                );
+                                line_edit_begin_click(&mut browser.filter_edit, idx, shift);
+                            }
+                        }
+                        SaveFilterField::Path => {
+                            if let Some(browser) = state.save_browser.as_mut() {
+                                let idx = line_edit_index_at_pos(
+                                    w,
+                                    &browser.path_input,
+                                    &browser.path_edit,
+                                    pos,
+                                    14.0,
+                                );
+                                line_edit_begin_click(&mut browser.path_edit, idx, shift);
+                            }
+                        }
+                        SaveFilterField::Note => {
+                            if let Some(note) = state.save_note_edit.as_mut() {
+                                let idx = line_edit_index_at_pos(
+                                    w,
+                                    &note.text,
+                                    &note.edit,
+                                    pos,
+                                    14.0,
+                                );
+                                line_edit_begin_click(&mut note.edit, idx, shift);
+                            }
+                        }
+                        SaveFilterField::AddKey => {
+                            if let Some(modal) = state.save_add_modal.as_mut() {
+                                let idx = line_edit_index_at_pos(
+                                    w,
+                                    &modal.field_key,
+                                    &modal.field_key_edit,
+                                    pos,
+                                    14.0,
+                                );
+                                line_edit_begin_click(
+                                    &mut modal.field_key_edit,
+                                    idx,
+                                    shift,
+                                );
+                            }
+                        }
+                    }
+                    cx.notify();
+                },
+            ),
+        )
+        .on_mouse_move(cx.listener(
+            move |state: &mut AppState, ev: &gpui::MouseMoveEvent, w, cx| {
+                if save_filter_blocked(state, field) && field != SaveFilterField::Note {
+                    return;
+                }
+                let pos = ev.position;
+                let pressed = ev.pressed_button == Some(gpui::MouseButton::Left);
+                let mut moved = false;
+                match field {
+                    SaveFilterField::Name => {
+                        if state.save_filter_edit.dragging {
+                            if pressed {
+                                let idx = line_edit_index_at_pos(
+                                    w,
+                                    &state.save_filter,
+                                    &state.save_filter_edit,
+                                    pos,
+                                    14.0,
+                                );
+                                state.save_filter_edit.cursor = idx;
+                            } else {
+                                line_edit_end_drag(&mut state.save_filter_edit);
+                            }
+                            moved = true;
+                        }
+                    }
+                    SaveFilterField::Value => {
+                        if state.save_value_filter_edit.dragging {
+                            if pressed {
+                                let idx = line_edit_index_at_pos(
+                                    w,
+                                    &state.save_value_filter,
+                                    &state.save_value_filter_edit,
+                                    pos,
+                                    14.0,
+                                );
+                                state.save_value_filter_edit.cursor = idx;
+                            } else {
+                                line_edit_end_drag(&mut state.save_value_filter_edit);
+                            }
+                            moved = true;
+                        }
+                    }
+                    SaveFilterField::Browser => {
+                        if let Some(browser) = state.save_browser.as_mut() {
+                            if browser.filter_edit.dragging {
+                                if pressed {
+                                    let idx = line_edit_index_at_pos(
+                                        w,
+                                        &browser.filter,
+                                        &browser.filter_edit,
+                                        pos,
+                                        14.0,
+                                    );
+                                    browser.filter_edit.cursor = idx;
+                                } else {
+                                    line_edit_end_drag(&mut browser.filter_edit);
+                                }
+                                moved = true;
+                            }
+                        }
+                    }
+                    SaveFilterField::Path => {
+                        if let Some(browser) = state.save_browser.as_mut() {
+                            if browser.path_edit.dragging {
+                                if pressed {
+                                    let idx = line_edit_index_at_pos(
+                                        w,
+                                        &browser.path_input,
+                                        &browser.path_edit,
+                                        pos,
+                                        14.0,
+                                    );
+                                    browser.path_edit.cursor = idx;
+                                } else {
+                                    line_edit_end_drag(&mut browser.path_edit);
+                                }
+                                moved = true;
+                            }
+                        }
+                    }
+                    SaveFilterField::Note => {
+                        if let Some(note) = state.save_note_edit.as_mut() {
+                            if note.edit.dragging {
+                                if pressed {
+                                    let idx = line_edit_index_at_pos(
+                                        w,
+                                        &note.text,
+                                        &note.edit,
+                                        pos,
+                                        14.0,
+                                    );
+                                    note.edit.cursor = idx;
+                                } else {
+                                    line_edit_end_drag(&mut note.edit);
+                                }
+                                moved = true;
+                            }
+                        }
+                    }
+                    SaveFilterField::AddKey => {
+                        if let Some(modal) = state.save_add_modal.as_mut() {
+                            if modal.field_key_edit.dragging {
+                                if pressed {
+                                    let idx = line_edit_index_at_pos(
+                                        w,
+                                        &modal.field_key,
+                                        &modal.field_key_edit,
+                                        pos,
+                                        14.0,
+                                    );
+                                    modal.field_key_edit.cursor = idx;
+                                } else {
+                                    line_edit_end_drag(&mut modal.field_key_edit);
+                                }
+                                moved = true;
+                            }
+                        }
+                    }
+                }
+                if moved {
+                    cx.notify();
+                }
+            },
+        ))
+        .on_mouse_up(
+            gpui::MouseButton::Left,
+            cx.listener(move |state: &mut AppState, _ev, _w, cx| {
+                let edit = match field {
+                    SaveFilterField::Name => Some(&mut state.save_filter_edit),
+                    SaveFilterField::Value => Some(&mut state.save_value_filter_edit),
+                    SaveFilterField::Browser => state
+                        .save_browser
+                        .as_mut()
+                        .map(|b| &mut b.filter_edit),
+                    SaveFilterField::Path => {
+                        state.save_browser.as_mut().map(|b| &mut b.path_edit)
+                    }
+                    SaveFilterField::Note => {
+                        state.save_note_edit.as_mut().map(|n| &mut n.edit)
+                    }
+                    SaveFilterField::AddKey => state
+                        .save_add_modal
+                        .as_mut()
+                        .map(|m| &mut m.field_key_edit),
+                };
+                if let Some(edit) = edit {
+                    if edit.dragging {
+                        line_edit_end_drag(edit);
+                        cx.notify();
+                    }
+                }
+            }),
+        )
+        .on_key_down(cx.listener(
+            move |state: &mut AppState, ev: &gpui::KeyDownEvent, _w, cx| {
+                if save_filter_blocked(state, field) {
+                    return;
+                }
+                let action = {
+                    let (target, edit) = match field {
+                        SaveFilterField::Name => {
+                            (&mut state.save_filter, &mut state.save_filter_edit)
+                        }
+                        SaveFilterField::Value => (
+                            &mut state.save_value_filter,
+                            &mut state.save_value_filter_edit,
+                        ),
+                        SaveFilterField::Browser => {
+                            let Some(browser) = state.save_browser.as_mut() else {
+                                return;
+                            };
+                            (&mut browser.filter, &mut browser.filter_edit)
+                        }
+                        SaveFilterField::Path => {
+                            let Some(browser) = state.save_browser.as_mut() else {
+                                return;
+                            };
+                            (&mut browser.path_input, &mut browser.path_edit)
+                        }
+                        SaveFilterField::Note => {
+                            let Some(note) = state.save_note_edit.as_mut() else {
+                                return;
+                            };
+                            (&mut note.text, &mut note.edit)
+                        }
+                        SaveFilterField::AddKey => {
+                            let Some(modal) = state.save_add_modal.as_mut() else {
+                                return;
+                            };
+                            (&mut modal.field_key, &mut modal.field_key_edit)
+                        }
+                    };
+                    line_edit_key(target, edit, ev, LineEditMode::Any, cx)
+                };
+                match action {
+                    LineEditAction::Submitted if field == SaveFilterField::Path => {
+                        state.submit_save_path_input(cx);
+                        return;
+                    }
+                    LineEditAction::Submitted if field == SaveFilterField::Note => {
+                        state.commit_save_note_edit(cx);
+                        return;
+                    }
+                    LineEditAction::Submitted if field == SaveFilterField::AddKey => {
+                        state.confirm_add_object_field(cx);
+                        return;
+                    }
+                    LineEditAction::Cancelled if field == SaveFilterField::Note => {
+                        state.save_note_edit = None;
+                        cx.notify();
+                        return;
+                    }
+                    LineEditAction::Cancelled if field == SaveFilterField::AddKey => {
+                        state.save_add_modal = None;
+                        cx.notify();
+                        return;
+                    }
+                    LineEditAction::Cancelled => {
+                        let (target, edit) = match field {
+                            SaveFilterField::Name => {
+                                (&mut state.save_filter, &mut state.save_filter_edit)
+                            }
+                            SaveFilterField::Value => (
+                                &mut state.save_value_filter,
+                                &mut state.save_value_filter_edit,
+                            ),
+                            SaveFilterField::Browser => {
+                                let Some(browser) = state.save_browser.as_mut() else {
+                                    return;
+                                };
+                                (&mut browser.filter, &mut browser.filter_edit)
+                            }
+                            SaveFilterField::Path => {
+                                let Some(browser) = state.save_browser.as_mut() else {
+                                    return;
+                                };
+                                (&mut browser.path_input, &mut browser.path_edit)
+                            }
+                            SaveFilterField::Note | SaveFilterField::AddKey => {
+                                unreachable!()
+                            }
+                        };
+                        target.clear();
+                        edit.reset("");
+                        if matches!(field, SaveFilterField::Name | SaveFilterField::Value) {
+                            state.save_scroll = gpui::UniformListScrollHandle::new();
+                        }
+                    }
+                    LineEditAction::Edited
+                        if matches!(field, SaveFilterField::Name | SaveFilterField::Value) =>
+                    {
+                        state.save_scroll = gpui::UniformListScrollHandle::new();
+                    }
+                    _ => {}
+                }
+                if field == SaveFilterField::AddKey
+                    && action == LineEditAction::Edited
+                {
+                    if let Some(modal) = state.save_add_modal.as_mut() {
+                        modal.error = None;
+                    }
+                }
+                cx.notify();
+            },
+        ))
+        .child(line_edit_canvas(
+            value,
+            edit,
+            focused,
+            placeholder,
+            14.0,
+            20.0,
+            rgb(text_primary()),
+        ))
+}
+
+/// Search field in the Cheats sidebar game history.
+fn cheat_search_input(
+    value: &str,
+    edit: &LineEditState,
+    placeholder: &str,
+    focus: &gpui::FocusHandle,
+    focused: bool,
+    cx: &mut gpui::Context<AppState>,
+) -> gpui::Stateful<gpui::Div> {
+    let focus_click = focus.clone();
+    gpui::div()
+        .id("cheat-game-search")
+        .flex()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(rgb(surface_alt()))
+        .border_1()
+        .border_color(if focused {
+            rgb(accent())
+        } else {
+            rgb(border())
+        })
+        .text_sm()
+        .overflow_hidden()
+        .track_focus(focus)
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(
+                move |state: &mut AppState,
+                      ev: &gpui::MouseDownEvent,
+                      w: &mut gpui::Window,
+                      cx| {
+                    focus_click.focus(w);
+                    let idx = line_edit_index_at_pos(
+                        w,
+                        &state.cheat_search,
+                        &state.cheat_search_edit,
+                        ev.position,
+                        14.0,
+                    );
+                    line_edit_begin_click(
+                        &mut state.cheat_search_edit,
+                        idx,
+                        ev.modifiers.shift,
+                    );
+                    cx.notify();
+                },
+            ),
+        )
+        .on_mouse_move(
+            cx.listener(|state: &mut AppState, ev: &gpui::MouseMoveEvent, w, cx| {
+                if !state.cheat_search_edit.dragging {
+                    return;
+                }
+                if ev.pressed_button == Some(gpui::MouseButton::Left) {
+                    let idx = line_edit_index_at_pos(
+                        w,
+                        &state.cheat_search,
+                        &state.cheat_search_edit,
+                        ev.position,
+                        14.0,
+                    );
+                    state.cheat_search_edit.cursor = idx;
+                } else {
+                    line_edit_end_drag(&mut state.cheat_search_edit);
+                }
+                cx.notify();
+            }),
+        )
+        .on_mouse_up(
+            gpui::MouseButton::Left,
+            cx.listener(|state: &mut AppState, _ev, _w, cx| {
+                if state.cheat_search_edit.dragging {
+                    line_edit_end_drag(&mut state.cheat_search_edit);
+                    cx.notify();
+                }
+            }),
+        )
+        .on_key_down(cx.listener(
+            |state: &mut AppState, ev: &gpui::KeyDownEvent, _w, cx| {
+                let action = line_edit_key(
+                    &mut state.cheat_search,
+                    &mut state.cheat_search_edit,
+                    ev,
+                    LineEditMode::Any,
+                    cx,
+                );
+                if action == LineEditAction::Cancelled {
+                    state.cheat_search.clear();
+                    state.cheat_search_edit.reset("");
+                }
+                cx.notify();
+            },
+        ))
+        .child(line_edit_canvas(
+            value,
+            edit,
+            focused,
+            placeholder,
+            14.0,
+            20.0,
+            rgb(text_primary()),
+        ))
+}
+
+/// Single-line input for Settings → Games default prefix path.
+fn settings_games_prefix_input(
+    value: &str,
+    edit: &LineEditState,
+    focus: &gpui::FocusHandle,
+    focused: bool,
+    cx: &mut gpui::Context<AppState>,
+) -> gpui::Stateful<gpui::Div> {
+    let focus_click = focus.clone();
+    gpui::div()
+        .id("settings-games-prefix-input")
+        .flex()
+        .items_center()
+        .flex_1()
+        .min_w_0()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(rgb(surface_alt()))
+        .border_1()
+        .border_color(if focused {
+            rgb(accent())
+        } else {
+            rgb(border())
+        })
+        .text_sm()
+        .overflow_hidden()
+        .track_focus(focus)
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(
+                move |state: &mut AppState,
+                      ev: &gpui::MouseDownEvent,
+                      w: &mut gpui::Window,
+                      cx| {
+                    focus_click.focus(w);
+                    let idx = line_edit_index_at_pos(
+                        w,
+                        &state.games_prefix_input,
+                        &state.games_prefix_edit,
+                        ev.position,
+                        14.0,
+                    );
+                    line_edit_begin_click(
+                        &mut state.games_prefix_edit,
+                        idx,
+                        ev.modifiers.shift,
+                    );
+                    cx.notify();
+                },
+            ),
+        )
+        .on_mouse_move(
+            cx.listener(|state: &mut AppState, ev: &gpui::MouseMoveEvent, w, cx| {
+                if !state.games_prefix_edit.dragging {
+                    return;
+                }
+                if ev.pressed_button == Some(gpui::MouseButton::Left) {
+                    let idx = line_edit_index_at_pos(
+                        w,
+                        &state.games_prefix_input,
+                        &state.games_prefix_edit,
+                        ev.position,
+                        14.0,
+                    );
+                    state.games_prefix_edit.cursor = idx;
+                } else {
+                    line_edit_end_drag(&mut state.games_prefix_edit);
+                }
+                cx.notify();
+            }),
+        )
+        .on_mouse_up(
+            gpui::MouseButton::Left,
+            cx.listener(|state: &mut AppState, _ev, _w, cx| {
+                if state.games_prefix_edit.dragging {
+                    line_edit_end_drag(&mut state.games_prefix_edit);
+                    cx.notify();
+                }
+            }),
+        )
+        .on_key_down(cx.listener(
+            |state: &mut AppState, ev: &gpui::KeyDownEvent, _w, cx| {
+                let action = line_edit_key(
+                    &mut state.games_prefix_input,
+                    &mut state.games_prefix_edit,
+                    ev,
+                    LineEditMode::Any,
+                    cx,
+                );
+                match action {
+                    LineEditAction::Submitted => state.apply_games_prefix(cx),
+                    LineEditAction::Cancelled => {
+                        state.games_prefix_input = state.settings.games_prefix.clone();
+                        state.games_prefix_edit.reset(&state.games_prefix_input);
+                        cx.notify();
+                    }
+                    _ => cx.notify(),
+                }
+            },
+        ))
+        .child(line_edit_canvas(
+            value,
+            edit,
+            focused,
+            "~/Games/Prefix/Mima/default",
+            14.0,
+            20.0,
+            rgb(text_primary()),
+        ))
 }
 
 impl EditState {
@@ -697,6 +3209,7 @@ enum MenuTarget {
         include: bool,
         index: usize,
     },
+    SaveKey(String),
 }
 
 /// Which virtualized list a scrollbar drag controls.
@@ -705,6 +3218,7 @@ enum ScrollTarget {
     Table,
     Files,
     Images,
+    CheatLocale,
 }
 
 /// Top section of the project editor sidebar: translatable strings or image
@@ -921,16 +3435,6 @@ fn display_image_name(name: &str) -> String {
     name.to_string()
 }
 
-fn format_file_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    }
-}
-
 fn image_info_badge(text: String) -> gpui::Div {
     gpui::div()
         .px_2()
@@ -1101,6 +3605,9 @@ struct AppState {
     mcp_job: Option<McpJobView>,
     /// Whether the current project's translation lock existed on the last tick.
     mcp_external_running: bool,
+    /// Last observed "translation running" state per project, for repainting
+    /// dashboard icons when a background/MCP job starts or finishes.
+    project_activity: Vec<bool>,
     settings: Settings,
     models: Vec<String>,
     models_status: ModelsStatus,
@@ -1188,6 +3695,56 @@ struct AppState {
     /// Selected OCR result for the current image (click a result to select).
     selected_ocr_item: Option<usize>,
     image_box_drag: Option<ImageBoxDrag>,
+    /// Save Editor: loaded JSON save, its editable rows, and filters.
+    save_path: Option<String>,
+    save_loaded: Option<mima_core::LoadedSave>,
+    save_rows: Vec<SaveRowState>,
+    save_filter: String,
+    save_filter_edit: LineEditState,
+    save_filter_focus: gpui::FocusHandle,
+    save_value_filter: String,
+    save_value_filter_edit: LineEditState,
+    save_value_filter_focus: gpui::FocusHandle,
+    save_kind_filter: SaveKindFilter,
+    save_scroll: gpui::UniformListScrollHandle,
+    save_browser: Option<SaveBrowserState>,
+    save_browser_seq: u64,
+    /// Folder pinned in the Save Editor sidebar for quick file switching.
+    save_tree: Option<SaveTreeState>,
+    save_tree_seq: u64,
+    /// Save path waiting for unsaved-changes confirmation.
+    pending_save_load: Option<String>,
+    /// Persisted field notes + AI explanations from `saves.jsonl`.
+    save_knowledge: BTreeMap<String, mima_core::SaveFieldKnowledge>,
+    save_history: SaveHistory,
+    save_nested_view: bool,
+    save_scope: Vec<mima_core::SaveKey>,
+    save_tree_dirty: bool,
+    save_add_modal: Option<SaveAddModalState>,
+    save_explain_seq: u64,
+    save_explain_job: Option<SaveExplainJobState>,
+    save_field_modal: Option<SaveFieldModalState>,
+    save_fields_modal: Option<SaveFieldsModalState>,
+    save_note_edit: Option<SaveNoteEditState>,
+    /// Cheats tab: remembered game folders and selected game state.
+    cheat_games: Vec<CheatGameEntry>,
+    cheat_search: String,
+    cheat_search_edit: LineEditState,
+    cheat_search_focus: gpui::FocusHandle,
+    cheat_selected: Option<String>,
+    cheat_selected_engine: EngineId,
+    cheat_selected_save: Option<String>,
+    cheat_selected_exists: bool,
+    cheat_executables: Vec<String>,
+    cheat_launch_options_open: bool,
+    cheat_exe_dropdown_open: bool,
+    cheat_locale_dropdown_open: bool,
+    cheat_locale_scroll: gpui::UniformListScrollHandle,
+    cheat_game_process: Option<CheatGameProcess>,
+    /// Settings → Games default prefix input buffer + editor state.
+    games_prefix_input: String,
+    games_prefix_edit: LineEditState,
+    games_prefix_focus: gpui::FocusHandle,
 }
 
 impl AppState {
@@ -1195,9 +3752,20 @@ impl AppState {
         ensure_prompt_files();
         ensure_custom_theme_file();
         let settings = load_settings();
+        let games_prefix_input = settings.games_prefix.clone();
+        let games_prefix_edit = LineEditState::at_end(&games_prefix_input);
         apply_theme(&settings.theme);
         let (mcp_status, mcp_server) = start_mcp_server(settings.mcp_port);
-        Self {
+        let save_knowledge = saves_file()
+            .and_then(|path| match mima_core::load_save_knowledge(&path) {
+                Ok(map) => Some(map),
+                Err(e) => {
+                    eprintln!("[mima] saves.jsonl load failed: {e}");
+                    Some(BTreeMap::new())
+                }
+            })
+            .unwrap_or_default();
+        let mut state = Self {
             game_path: None,
             engine_label: "No game loaded".into(),
             engine_id: EngineId::Unsupported,
@@ -1224,6 +3792,7 @@ impl AppState {
             translation_lock: None,
             mcp_job: None,
             mcp_external_running: false,
+            project_activity: Vec::new(),
             settings,
             models: Vec::new(),
             models_status: ModelsStatus::default(),
@@ -1295,7 +3864,58 @@ impl AppState {
             image_frame_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             selected_ocr_item: None,
             image_box_drag: None,
+            save_path: None,
+            save_loaded: None,
+            save_rows: Vec::new(),
+            save_filter: String::new(),
+            save_filter_edit: LineEditState::default(),
+            save_filter_focus: cx.focus_handle(),
+            save_value_filter: String::new(),
+            save_value_filter_edit: LineEditState::default(),
+            save_value_filter_focus: cx.focus_handle(),
+            save_kind_filter: SaveKindFilter::All,
+            save_scroll: gpui::UniformListScrollHandle::new(),
+            save_browser: None,
+            save_browser_seq: 0,
+            save_tree: None,
+            save_tree_seq: 0,
+            pending_save_load: None,
+            save_knowledge,
+            save_history: load_save_history(),
+            save_nested_view: true,
+            save_scope: Vec::new(),
+            save_tree_dirty: false,
+            save_add_modal: None,
+            save_explain_seq: 0,
+            save_explain_job: None,
+            save_field_modal: None,
+            save_fields_modal: None,
+            save_note_edit: None,
+            cheat_games: load_cheat_games(),
+            cheat_search: String::new(),
+            cheat_search_edit: LineEditState::default(),
+            cheat_search_focus: cx.focus_handle(),
+            cheat_selected: None,
+            cheat_selected_engine: EngineId::Unsupported,
+            cheat_selected_save: None,
+            cheat_selected_exists: false,
+            cheat_executables: Vec::new(),
+            cheat_launch_options_open: false,
+            cheat_exe_dropdown_open: false,
+            cheat_locale_dropdown_open: false,
+            cheat_locale_scroll: gpui::UniformListScrollHandle::new(),
+            cheat_game_process: None,
+            games_prefix_input,
+            games_prefix_edit,
+            games_prefix_focus: cx.focus_handle(),
+        };
+        if std::path::Path::new(DEFAULT_SAVE_PATH).is_file() {
+            let _ = state.load_save_sync(std::path::Path::new(DEFAULT_SAVE_PATH), cx);
         }
+        if let Some(path) = state.cheat_games.first().map(|g| g.path.clone()) {
+            state.select_cheat_game(path, false, cx);
+        }
+        state
     }
 
     /// "+ New Project": open the project form. The folder picker fills the
@@ -1349,6 +3969,7505 @@ impl AppState {
             }
         })
         .detach();
+    }
+
+    /// Replace the Save Editor's loaded save and rebuild its editable rows.
+    fn set_loaded_save(
+        &mut self,
+        path: String,
+        loaded: mima_core::LoadedSave,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if let Some(job) = self.save_explain_job.take() {
+            job.cancel.store(true, Ordering::SeqCst);
+        }
+        self.save_field_modal = None;
+        self.save_fields_modal = None;
+        self.save_note_edit = None;
+        let n = loaded.entries.len();
+        self.save_rows = loaded
+            .entries
+            .iter()
+            .map(|entry| {
+                let text = mima_core::save_entry_text(&loaded.root, entry);
+                SaveRowState {
+                    entry: entry.clone(),
+                    edit: LineEditState::at_end(&text),
+                    text,
+                    bool_value: mima_core::save_entry_bool(&loaded.root, entry)
+                        .unwrap_or(false),
+                    dirty: false,
+                    focus: cx.focus_handle(),
+                }
+            })
+            .collect();
+        self.save_filter.clear();
+        self.save_filter_edit.reset("");
+        self.save_value_filter.clear();
+        self.save_value_filter_edit.reset("");
+        self.save_kind_filter = SaveKindFilter::All;
+        self.save_scroll = gpui::UniformListScrollHandle::new();
+        self.save_scope.clear();
+        self.save_tree_dirty = false;
+        self.save_add_modal = None;
+        self.save_path = Some(path.clone());
+        self.save_loaded = Some(loaded);
+        self.save_browser = None;
+        if std::path::Path::new(&path).is_file() {
+            self.save_history
+                .record_file(&normalize_history_path(&path));
+            save_save_history(&self.save_history);
+        }
+        self.log(format!("Loaded {n} save values from {path}"));
+    }
+
+    /// Read, parse, and display a save file synchronously.
+    fn load_save_sync(
+        &mut self,
+        path: &std::path::Path,
+        cx: &mut gpui::Context<Self>,
+    ) -> Result<usize, String> {
+        let loaded = mima_core::load_save_path(path)?;
+        let n = loaded.entries.len();
+        self.set_loaded_save(path.to_string_lossy().into_owned(), loaded, cx);
+        Ok(n)
+    }
+
+    /// Load a save asynchronously and refresh the Save Editor on completion.
+    fn load_save_async(&mut self, path: PathBuf, cx: &mut gpui::Context<Self>) {
+        let path_str = path.to_string_lossy().into_owned();
+        cx.spawn(|this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let loaded = cx
+                    .background_spawn(async move { mima_core::load_save_path(&path) })
+                    .await;
+                let _ = this.update(&mut cx, |state: &mut Self, cx| {
+                    match loaded {
+                        Ok(loaded) => {
+                            let n = loaded.entries.len();
+                            state.set_loaded_save(path_str.clone(), loaded, cx);
+                            state.ensure_save_tree_for_path(
+                                std::path::Path::new(&path_str),
+                                cx,
+                            );
+                            state.toast(
+                                ToastKind::Info,
+                                format!("Loaded save: {n} values"),
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            state.toast(
+                                ToastKind::Error,
+                                format!("Could not open save: {e}"),
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Open the save chooser modal, initially scanning the current save's folder.
+    fn open_save_browser(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.save_browser.is_some() {
+            cx.notify();
+            return;
+        }
+        self.save_browser_seq += 1;
+        let seq = self.save_browser_seq;
+        let initial_path_input = self.save_path.clone().unwrap_or_default();
+        let initial_path_edit = LineEditState::at_end(&initial_path_input);
+        self.save_browser = Some(SaveBrowserState {
+            root: None,
+            entries: Vec::new(),
+            filter: String::new(),
+            filter_edit: LineEditState::default(),
+            filter_focus: cx.focus_handle(),
+            path_input: initial_path_input,
+            path_edit: initial_path_edit,
+            path_focus: cx.focus_handle(),
+            scanning: false,
+            error: None,
+            scan_seq: seq,
+        });
+        let initial_root = self
+            .save_path
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).parent())
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_path_buf())
+            .or_else(|| {
+                std::path::Path::new(DEFAULT_SAVE_PATH)
+                    .parent()
+                    .filter(|p| p.is_dir())
+                    .map(|p| p.to_path_buf())
+            });
+        if let Some(root) = initial_root {
+            self.start_save_folder_scan(root, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Scan a folder in the background and show its saves in the browser.
+    fn start_save_folder_scan(&mut self, root: PathBuf, cx: &mut gpui::Context<Self>) {
+        self.save_browser_seq += 1;
+        let seq = self.save_browser_seq;
+        let (filter, filter_edit, filter_focus, path_focus) = self
+            .save_browser
+            .as_ref()
+            .map(|b| {
+                (
+                    b.filter.clone(),
+                    b.filter_edit.clone(),
+                    b.filter_focus.clone(),
+                    b.path_focus.clone(),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    String::new(),
+                    LineEditState::default(),
+                    cx.focus_handle(),
+                    cx.focus_handle(),
+                )
+            });
+        let root_str = root.to_string_lossy().into_owned();
+        let path_edit = LineEditState::at_end(&root_str);
+        self.save_browser = Some(SaveBrowserState {
+            root: Some(root_str.clone()),
+            entries: Vec::new(),
+            filter,
+            filter_edit,
+            filter_focus,
+            path_input: root_str,
+            path_edit,
+            path_focus,
+            scanning: true,
+            error: None,
+            scan_seq: seq,
+        });
+        cx.notify();
+        let scan_root = root.clone();
+        cx.spawn(move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let result = cx
+                    .background_spawn(async move { scan_save_folder(&scan_root) })
+                    .await;
+                let _ = this.update(&mut cx, |state: &mut Self, cx| {
+                    if let Some(browser) = state.save_browser.as_mut() {
+                        if browser.scan_seq == seq {
+                            browser.scanning = false;
+                            match result {
+                                Ok(entries) => browser.entries = entries,
+                                Err(e) => browser.error = Some(e),
+                            }
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Pick a folder and scan it for supported save files.
+    fn choose_save_folder(&mut self, cx: &mut gpui::Context<Self>) {
+        let mut dialog = rfd::AsyncFileDialog::new().set_title("Choose save folder");
+        let start = self
+            .save_browser
+            .as_ref()
+            .and_then(|b| b.root.clone())
+            .or_else(|| {
+                self.save_path
+                    .as_deref()
+                    .and_then(|p| std::path::Path::new(p).parent())
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+        if let Some(dir) = start {
+            dialog = dialog.set_directory(dir);
+        }
+        let dialog = dialog.pick_folder();
+        cx.spawn(|this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let Some(folder) = dialog.await else { return };
+                let root = folder.path().to_path_buf();
+                let _ = this.update(&mut cx, |state: &mut Self, cx| {
+                    state.start_save_folder_scan(root.clone(), cx);
+                    state.start_save_tree_scan(root, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Rescan the folder currently shown in the save chooser.
+    fn refresh_save_browser(&mut self, cx: &mut gpui::Context<Self>) {
+        if let Some(root) = self
+            .save_browser
+            .as_ref()
+            .and_then(|b| b.root.clone())
+        {
+            self.start_save_folder_scan(PathBuf::from(root), cx);
+        }
+    }
+
+    /// Scan a folder in the background for the Save Editor sidebar tree.
+    fn start_save_tree_scan(&mut self, root: PathBuf, cx: &mut gpui::Context<Self>) {
+        self.save_tree_seq += 1;
+        let seq = self.save_tree_seq;
+        let root_str = root.to_string_lossy().into_owned();
+        if root.is_dir() {
+            self.save_history
+                .record_folder(&normalize_history_path(&root_str));
+            save_save_history(&self.save_history);
+        }
+        let collapsed = self
+            .save_tree
+            .as_ref()
+            .filter(|t| t.root == root_str)
+            .map(|t| t.collapsed.clone())
+            .unwrap_or_default();
+        self.save_tree = Some(SaveTreeState {
+            root: root_str,
+            entries: Vec::new(),
+            collapsed,
+            scanning: true,
+            error: None,
+            scan_seq: seq,
+        });
+        cx.notify();
+        let scan_root = root;
+        cx.spawn(move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let result = cx
+                    .background_spawn(async move { scan_save_folder(&scan_root) })
+                    .await;
+                let _ = this.update(&mut cx, |state: &mut Self, cx| {
+                    if let Some(tree) = state.save_tree.as_mut() {
+                        if tree.scan_seq == seq {
+                            tree.scanning = false;
+                            match result {
+                                Ok(entries) => {
+                                    tree.entries = entries;
+                                    tree.error = None;
+                                }
+                                Err(e) => tree.error = Some(e),
+                            }
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Pin a folder tree unless it is already loaded/scanning.
+    fn ensure_save_tree_root(&mut self, root: PathBuf, cx: &mut gpui::Context<Self>) {
+        let root_str = root.to_string_lossy();
+        if let Some(tree) = &self.save_tree {
+            if tree.root.as_str() == root_str.as_ref()
+                && (tree.scanning || tree.error.is_none())
+            {
+                return;
+            }
+        }
+        self.start_save_tree_scan(root, cx);
+    }
+
+    /// Make sure the sidebar tree covers `file_path`, preferring an existing
+    /// broader folder root when the file is inside it.
+    fn ensure_save_tree_for_path(
+        &mut self,
+        file_path: &std::path::Path,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if let Some(tree) = &self.save_tree {
+            if file_path.starts_with(std::path::Path::new(&tree.root)) {
+                return;
+            }
+        }
+        if let Some(parent) = file_path.parent().filter(|p| p.is_dir()) {
+            self.ensure_save_tree_root(parent.to_path_buf(), cx);
+        }
+    }
+
+    fn ensure_save_tree_for_current(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(path) = self.save_path.clone() else {
+            return;
+        };
+        self.ensure_save_tree_for_path(std::path::Path::new(&path), cx);
+    }
+
+    /// Rescan the folder currently pinned in the Save Editor sidebar.
+    fn refresh_save_tree(&mut self, cx: &mut gpui::Context<Self>) {
+        if let Some(root) = self.save_tree.as_ref().map(|t| t.root.clone()) {
+            self.start_save_tree_scan(PathBuf::from(root), cx);
+        }
+    }
+
+    /// Switch to another save file, guarding unsaved changes in the current
+    /// one with a confirmation modal.
+    fn request_load_save(&mut self, path: String, cx: &mut gpui::Context<Self>) {
+        if self.save_path.as_deref() == Some(path.as_str()) {
+            self.save_browser = None;
+            cx.notify();
+            return;
+        }
+        if self.save_tree_dirty || self.save_rows.iter().any(|r| r.dirty) {
+            self.save_browser = None;
+            self.pending_save_load = Some(path);
+        } else {
+            self.load_save_async(PathBuf::from(path), cx);
+        }
+        cx.notify();
+    }
+
+    /// Submit the typed/pasted path in the save chooser: load it if it is a
+    /// file, or scan it if it is a folder.
+    fn submit_save_path_input(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(raw) = self
+            .save_browser
+            .as_ref()
+            .map(|b| b.path_input.clone())
+        else {
+            return;
+        };
+        match resolve_save_path_input(&raw) {
+            Ok(path) if path.is_file() => {
+                self.request_load_save(path.to_string_lossy().into_owned(), cx);
+            }
+            Ok(path) => {
+                self.start_save_folder_scan(path.clone(), cx);
+                self.ensure_save_tree_root(path, cx);
+            }
+            Err(e) => {
+                if let Some(browser) = self.save_browser.as_mut() {
+                    browser.error = Some(e);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Save Editor: pick a save file directly, parse it, and build rows.
+    fn open_save_file(&mut self, cx: &mut gpui::Context<Self>) {
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title("Open save file")
+            .add_filter(
+                "Save files (JSON, SAV, .NET, ES3, KSD, KDT, RPGSAVE, SAVE, OpenBOR)",
+                &[
+                    "json", "sav", "es3", "txt", "ksd", "kdt", "rpgsave", "save",
+                    "s00", "s01", "s02", "s03", "s04", "s05", "s06", "s07", "s08",
+                    "s09", "hi", "cfg",
+                ],
+            )
+            .add_filter("JSON / SAV saves (incl. Unity .NET)", &["json", "sav"])
+            .add_filter("Unity .NET BinaryFormatter saves (SAV)", &["sav"])
+            .add_filter("Easy Save 3 saves (ES3, TXT)", &["es3", "txt"])
+            .add_filter("KiriKiri saves (KSD, KDT)", &["ksd", "kdt"])
+            .add_filter("RPG Maker MV saves (RPGSAVE)", &["rpgsave"])
+            .add_filter("Ren'Py saves (SAVE)", &["save"])
+            .add_filter(
+                "OpenBOR saves (SAV, S00+, HI, CFG)",
+                &[
+                    "sav", "s00", "s01", "s02", "s03", "s04", "s05", "s06",
+                    "s07", "s08", "s09", "hi", "cfg",
+                ],
+            );
+        let default_dir = self
+            .save_browser
+            .as_ref()
+            .and_then(|b| b.root.as_deref())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                self.save_path
+                    .as_ref()
+                    .and_then(|p| std::path::Path::new(p).parent())
+                    .filter(|p| p.is_dir())
+                    .map(|p| p.to_path_buf())
+            })
+            .or_else(|| {
+                std::path::Path::new(DEFAULT_SAVE_PATH)
+                    .parent()
+                    .filter(|p| p.is_dir())
+                    .map(|p| p.to_path_buf())
+            });
+        if let Some(dir) = default_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        let dialog = dialog.pick_file();
+
+        cx.spawn(|this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let Some(file) = dialog.await else { return };
+                let path = file.path().to_path_buf();
+                let _ = this.update(&mut cx, |state: &mut Self, cx| {
+                    state.request_load_save(path.to_string_lossy().into_owned(), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Save Editor: validate row buffers, apply them to the loaded save, and
+    /// write back to the same file (keeping a `.bak` of the previous file).
+    fn save_save_edits(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(path_str) = self.save_path.clone() else {
+            return;
+        };
+        let Some(mut loaded) = self.save_loaded.clone() else {
+            return;
+        };
+        let mut edits: Vec<(Vec<mima_core::SaveKey>, mima_core::SaveEdit)> = Vec::new();
+        let mut validation_error: Option<String> = None;
+        for row in &self.save_rows {
+            let edit = match row.entry.kind {
+                mima_core::SaveKind::Bool => mima_core::SaveEdit::Bool(row.bool_value),
+                kind => match mima_core::parse_save_edit(kind, &row.text) {
+                    Ok(edit) => edit,
+                    Err(e) => {
+                        validation_error = Some(format!("{}: {e}", row.entry.display));
+                        break;
+                    }
+                },
+            };
+            if row.dirty {
+                edits.push((row.entry.path.clone(), edit));
+            }
+        }
+        if let Some(e) = validation_error {
+            self.toast(ToastKind::Error, e, cx);
+            return;
+        }
+        if edits.is_empty() && !self.save_tree_dirty {
+            self.toast(ToastKind::Info, "No changes to save", cx);
+            return;
+        }
+        if let Err(e) = mima_core::apply_save_edits(&mut loaded.root, &edits) {
+            self.toast(ToastKind::Error, format!("Save failed: {e}"), cx);
+            return;
+        }
+        if let Err(e) = mima_core::write_loaded_save_file(
+            std::path::Path::new(&path_str),
+            &loaded.root,
+            &loaded.style,
+            &loaded.format,
+        ) {
+            self.toast(ToastKind::Error, format!("Save failed: {e}"), cx);
+            return;
+        }
+        for row in &mut self.save_rows {
+            let text = mima_core::save_entry_text(&loaded.root, &row.entry);
+            row.edit.reset(&text);
+            row.text = text;
+            if let Some(b) = mima_core::save_entry_bool(&loaded.root, &row.entry) {
+                row.bool_value = b;
+            }
+            row.dirty = false;
+        }
+        self.save_loaded = Some(loaded);
+        self.save_tree_dirty = false;
+        self.log(format!("Saved {path_str} (previous file kept as .bak)"));
+        self.toast(ToastKind::Info, "Save written", cx);
+        cx.notify();
+    }
+
+    /// Save chooser modal: choose a file directly or scan a folder with
+    /// multiple saves and pick from the list.
+    fn render_save_browser_modal(
+        &mut self,
+        w: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<(gpui::Stateful<gpui::Div>, gpui::Stateful<gpui::Div>)> {
+        let browser = self.save_browser.clone()?;
+        let current_path = self.save_path.clone();
+        let win_w: f32 = w.bounds().size.width.into();
+        let win_h: f32 = w.bounds().size.height.into();
+        let panel_w = 760.0_f32.min(win_w - 48.0);
+        let panel_h = 600.0_f32.min(win_h - 80.0);
+        let left = (win_w - panel_w) / 2.0;
+        let top = 40.0_f32.max((win_h - panel_h) / 2.0);
+
+        let backdrop = gpui::div()
+            .id("save-browser-backdrop")
+            .occlude()
+            .absolute()
+            .left(px(0.))
+            .top(px(0.))
+            .w_full()
+            .h_full()
+            .bg(gpui::rgba(0x000000AA))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|state: &mut Self, _ev, _w, cx| {
+                    state.save_browser = None;
+                    cx.notify();
+                }),
+            );
+
+        let filter_lc = browser.filter.to_lowercase();
+        let visible: Vec<&SaveFileEntry> = browser
+            .entries
+            .iter()
+            .filter(|entry| {
+                filter_lc.is_empty()
+                    || entry.rel_path.to_lowercase().contains(&filter_lc)
+            })
+            .collect();
+
+        let mut panel = gpui::div()
+            .id("save-browser-modal")
+            .occlude()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(panel_w))
+            .h(px(panel_h))
+            .flex()
+            .flex_col()
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_lg()
+            .overflow_hidden()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                |_ev: &gpui::MouseDownEvent, _w, _cx| {},
+            )
+            // Header
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .w_full()
+                    .px_5()
+                    .py_4()
+                    .border_b_1()
+                    .border_color(rgb(border_soft()))
+                    .child(
+                        gpui::img("assets/svgs/floppy-pencil.svg@32")
+                            .w(px(32.))
+                            .h(px(32.))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                gpui::div()
+                                    .text_xl()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(text_primary()))
+                                    .child("Choose save file"),
+                            )
+                            .child(
+                                gpui::div()
+                                    .text_sm()
+                                    .text_color(rgb(text_secondary()))
+                                    .child(
+                                        "Paste a path, select a save file, or pick a folder to pin its saves in the sidebar.",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        gpui::div()
+                            .id("save-browser-close")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(text_secondary()))
+                            .hover(|s| s.bg(rgb(surface_alt())))
+                            .on_click(cx.listener(
+                                |state: &mut Self, _ev, _w, cx| {
+                                    state.save_browser = None;
+                                    cx.notify();
+                                },
+                            ))
+                            .child("Close"),
+                    ),
+            );
+
+        // Path input: paste a file or folder path directly
+        let path_submit = gpui::div()
+            .id("save-browser-path-go")
+            .flex()
+            .items_center()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgb(accent()))
+            .text_sm()
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(rgb(0xFFFFFF))
+            .flex_shrink_0()
+            .hover(|s| s.opacity(0.9))
+            .cursor_pointer()
+            .on_click(cx.listener(|state: &mut Self, _ev, _w, cx| {
+                state.submit_save_path_input(cx);
+            }))
+            .child("Go");
+        panel = panel.child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .px_5()
+                .py_3()
+                .border_b_1()
+                .border_color(rgb(border_soft()))
+                .child(
+                    gpui::div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(text_faint()))
+                        .flex_shrink_0()
+                        .child("PATH"),
+                )
+                .child(save_filter_input(
+                    "save-browser-path-input",
+                    &browser.path_input,
+                    &browser.path_edit,
+                    "Paste a save file or folder path…",
+                    &browser.path_focus,
+                    browser.path_focus.is_focused(w),
+                    SaveFilterField::Path,
+                    cx,
+                ))
+                .child(path_submit),
+        );
+
+        // Actions
+        let mut actions = gpui::div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .px_5()
+            .py_3()
+            .child(
+                gpui::div()
+                    .id("save-browser-pick-file")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(accent()))
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(0xFFFFFF))
+                    .hover(|s| s.opacity(0.9))
+                    .on_click(cx.listener(
+                        |state: &mut Self, _ev, _w, cx| {
+                            state.open_save_file(cx);
+                        },
+                    ))
+                    .child(
+                        gpui::img("assets/svgs/floppy-pencil.svg@20")
+                            .w(px(20.))
+                            .h(px(20.))
+                            .flex_shrink_0(),
+                    )
+                    .child("Select file…"),
+            )
+            .child(
+                gpui::div()
+                    .id("save-browser-pick-folder")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(surface_alt()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(text_primary()))
+                    .hover(|s| s.bg(rgb(border())))
+                    .on_click(cx.listener(
+                        |state: &mut Self, _ev, _w, cx| {
+                            state.choose_save_folder(cx);
+                        },
+                    ))
+                    .child(
+                        gpui::img("assets/svgs/folder-open.svg@20")
+                            .w(px(20.))
+                            .h(px(20.))
+                            .flex_shrink_0(),
+                    )
+                    .child("Select folder…"),
+            )
+            .child(gpui::div().flex_1());
+
+        if browser.scanning {
+            actions = actions.child(
+                gpui::div()
+                    .text_xs()
+                    .text_color(rgb(text_faint()))
+                    .child("Scanning folder…"),
+            );
+        } else if browser.root.is_some() {
+            actions = actions.child(
+                gpui::div()
+                    .id("save-browser-refresh")
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(accent()))
+                    .hover(|s| s.bg(rgb(surface_alt())))
+                    .on_click(cx.listener(
+                        |state: &mut Self, _ev, _w, cx| {
+                            state.refresh_save_browser(cx);
+                        },
+                    ))
+                    .child("↻ Refresh"),
+            );
+        }
+        panel = panel.child(actions);
+
+        if let Some(root) = &browser.root {
+            let count_label = if filter_lc.is_empty() {
+                format!("{} saves", browser.entries.len())
+            } else {
+                format!("{} of {} saves", visible.len(), browser.entries.len())
+            };
+            panel = panel.child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .px_5()
+                    .pb_3()
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(text_faint()))
+                            .child("FOLDER"),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(text_secondary()))
+                            .cjk_font_for(root)
+                            .child(root.clone()),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child(count_label),
+                    ),
+            );
+            panel = panel.child(
+                gpui::div().w_full().px_5().pb_3().child(save_filter_input(
+                    "save-browser-filter",
+                    &browser.filter,
+                    &browser.filter_edit,
+                    "Filter saves by name or path…",
+                    &browser.filter_focus,
+                    browser.filter_focus.is_focused(w),
+                    SaveFilterField::Browser,
+                    cx,
+                )),
+            );
+        }
+
+        // File list
+        let mut list = gpui::div()
+            .id("save-browser-list")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .border_t_1()
+            .border_color(rgb(border_soft()));
+
+        if browser.scanning {
+            list = list.child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py_12()
+                    .text_sm()
+                    .text_color(rgb(text_secondary()))
+                    .child("Scanning folder for save files…"),
+            );
+        } else if let Some(err) = &browser.error {
+            list = list.child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py_12()
+                    .px_5()
+                    .text_sm()
+                    .text_color(rgb(red()))
+                    .child(err.clone()),
+            );
+        } else if visible.is_empty() {
+            let msg = if browser.root.is_some() {
+                if browser.entries.is_empty() {
+                    "No save files found in this folder."
+                } else {
+                    "No saves match the current filter."
+                }
+            } else {
+                "Select a save file directly, or choose a folder containing saves."
+            };
+            list = list.child(
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .py_12()
+                    .px_5()
+                    .child(
+                        gpui::div()
+                            .text_sm()
+                            .text_color(rgb(text_secondary()))
+                            .child(msg),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child("Folders are searched recursively for .json, .sav (JSON or Unity .NET), .es3 / ES3 .txt saves, .ksd, .kdt, .rpgsave, .save, OpenBOR .s00+/.hi/.cfg files, plus Ren'Py persistent data."),
+                    ),
+            );
+        } else {
+            for (vi, entry) in visible.iter().enumerate() {
+                let is_current = current_path.as_deref() == Some(entry.path.as_str());
+                let path = entry.path.clone();
+                let subtitle = if entry.rel_path == entry.file_name {
+                    entry.format_label.to_string()
+                } else {
+                    entry.rel_path.clone()
+                };
+                let mut name_row = gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        gpui::div()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(text_primary()))
+                            .cjk_font_for(&entry.file_name)
+                            .child(entry.file_name.clone()),
+                    );
+                if is_current {
+                    name_row = name_row.child(
+                        gpui::div()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgb(accent()))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(0xFFFFFF))
+                            .child("Loaded"),
+                    );
+                }
+                list = list.child(
+                    gpui::div()
+                        .id(("save-file-item", vi))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .w_full()
+                        .px_5()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(rgb(border_soft()))
+                        .bg(if is_current {
+                            rgb(surface_alt())
+                        } else {
+                            rgb(surface())
+                        })
+                        .hover(|s| s.bg(rgb(surface_alt())))
+                        .cursor_pointer()
+                        .on_click(cx.listener(
+                            move |state: &mut Self, _ev, _w, cx| {
+                                if let Some(root) = state
+                                    .save_browser
+                                    .as_ref()
+                                    .and_then(|b| b.root.clone())
+                                {
+                                    state.ensure_save_tree_root(PathBuf::from(root), cx);
+                                }
+                                state.request_load_save(path.clone(), cx);
+                            },
+                        ))
+                        .child(
+                            gpui::img(if is_current {
+                                "assets/svgs/floppy-pencil.svg@22"
+                            } else {
+                                "assets/svgs/floppy-base.svg@22"
+                            })
+                            .w(px(22.))
+                            .h(px(22.))
+                            .flex_shrink_0(),
+                        )
+                        .child(
+                            gpui::div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .flex_1()
+                                .min_w_0()
+                                .child(name_row)
+                                .child(
+                                    gpui::div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgb(text_faint()))
+                                        .cjk_font_for(&subtitle)
+                                        .child(subtitle),
+                                ),
+                        )
+                        .child(
+                            gpui::div()
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .child(
+                                    gpui::div()
+                                        .text_xs()
+                                        .text_color(rgb(text_secondary()))
+                                        .child(format_file_size(entry.size)),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .text_xs()
+                                        .text_color(rgb(text_faint()))
+                                        .child(format_modified_ago(entry.modified)),
+                                ),
+                        ),
+                );
+            }
+        }
+        panel = panel.child(list);
+
+        panel = panel.child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .w_full()
+                .px_5()
+                .py_2()
+                .border_t_1()
+                .border_color(rgb(border_soft()))
+                .child(
+                    gpui::div()
+                        .text_xs()
+                        .text_color(rgb(text_faint()))
+                        .child("Tip: choose a folder to pin its saves in the editor sidebar for quick switching."),
+                ),
+        );
+
+        Some((backdrop, panel))
+    }
+
+    fn persist_save_knowledge(&self) -> Result<(), String> {
+        let path = saves_file().ok_or_else(|| "config folder unavailable".to_string())?;
+        mima_core::save_save_knowledge(&path, &self.save_knowledge).map_err(|e| e.to_string())
+    }
+
+    fn open_save_field_modal(&mut self, key: String, cx: &mut gpui::Context<Self>) {
+        let facts = self
+            .save_loaded
+            .as_ref()
+            .and_then(|loaded| mima_core::save_field_facts(loaded, &key));
+        self.save_fields_modal = None;
+        self.save_field_modal = Some(SaveFieldModalState {
+            key,
+            facts,
+            loading: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn open_save_fields_modal(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(loaded) = self.save_loaded.as_ref() else {
+            return;
+        };
+        let rows = mima_core::all_save_field_facts(loaded)
+            .into_iter()
+            .map(|f| SaveFieldsModalRow {
+                key: f.key,
+                type_label: f.type_label,
+                count: f.count,
+            })
+            .collect();
+        self.save_field_modal = None;
+        self.save_fields_modal = Some(SaveFieldsModalState {
+            rows,
+            scroll: gpui::UniformListScrollHandle::new(),
+        });
+        cx.notify();
+    }
+
+    fn open_save_note_edit(
+        &mut self,
+        key: String,
+        w: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let existing = self
+            .save_knowledge
+            .get(&key)
+            .map(|k| k.note.clone())
+            .unwrap_or_default();
+        let edit = LineEditState::at_end(&existing);
+        let focus = cx.focus_handle();
+        focus.focus(w);
+        self.save_note_edit = Some(SaveNoteEditState {
+            key,
+            text: existing,
+            edit,
+            focus,
+        });
+        cx.notify();
+    }
+
+    fn commit_save_note_edit(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(draft) = self.save_note_edit.take() else {
+            return;
+        };
+        let note = draft.text.trim().to_string();
+        let key = draft.key;
+        let old_note = self
+            .save_knowledge
+            .get(&key)
+            .map(|k| k.note.clone())
+            .unwrap_or_default();
+        if note != old_note {
+            let explained = self
+                .save_knowledge
+                .get(&key)
+                .and_then(|k| k.explained_at)
+                .is_some();
+            if note.is_empty() && !explained {
+                self.save_knowledge.remove(&key);
+            } else {
+                let entry = self
+                    .save_knowledge
+                    .entry(key.clone())
+                    .or_insert_with(|| mima_core::SaveFieldKnowledge {
+                        key: key.clone(),
+                        ..Default::default()
+                    });
+                entry.note = note;
+                if explained {
+                    entry.stale = true;
+                }
+                if entry.note.is_empty()
+                    && entry.explained_at.is_none()
+                    && entry.meanings.is_empty()
+                    && entry.unclear_reason.is_empty()
+                {
+                    self.save_knowledge.remove(&key);
+                }
+            }
+            if let Err(e) = self.persist_save_knowledge() {
+                self.toast(
+                    ToastKind::Error,
+                    format!("Could not save saves.jsonl: {e}"),
+                    cx,
+                );
+            } else {
+                self.log(format!("Saved note for {key}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn collect_pending_row_edits(
+        &self,
+    ) -> Result<Vec<(Vec<mima_core::SaveKey>, mima_core::SaveEdit)>, String> {
+        let mut edits = Vec::new();
+        for row in &self.save_rows {
+            if !row.dirty {
+                continue;
+            }
+            let edit = match row.entry.kind {
+                mima_core::SaveKind::Bool => {
+                    mima_core::SaveEdit::Bool(row.bool_value)
+                }
+                kind => mima_core::parse_save_edit(kind, &row.text)
+                    .map_err(|e| format!("{}: {e}", row.entry.display))?,
+            };
+            edits.push((row.entry.path.clone(), edit));
+        }
+        Ok(edits)
+    }
+
+    fn rebuild_save_rows_after_tree_change(&mut self, cx: &mut gpui::Context<Self>) {
+        let rows = {
+            let Some(loaded) = self.save_loaded.as_mut() else {
+                return;
+            };
+            loaded.entries =
+                mima_core::flatten_save_for_format(&loaded.root, &loaded.format);
+            let mut rows = Vec::with_capacity(loaded.entries.len());
+            for entry in &loaded.entries {
+                let text = mima_core::save_entry_text(&loaded.root, entry);
+                rows.push(SaveRowState {
+                    entry: entry.clone(),
+                    edit: LineEditState::at_end(&text),
+                    text,
+                    bool_value: mima_core::save_entry_bool(&loaded.root, entry)
+                        .unwrap_or(false),
+                    dirty: false,
+                    focus: cx.focus_handle(),
+                });
+            }
+            rows
+        };
+        self.save_rows = rows;
+        self.save_scroll = gpui::UniformListScrollHandle::new();
+        self.save_tree_dirty = true;
+        cx.notify();
+    }
+
+    fn insert_structural_value(
+        &mut self,
+        path: Vec<mima_core::SaveKey>,
+        value: Value,
+        cx: &mut gpui::Context<Self>,
+    ) -> Result<(), String> {
+        let edits = self.collect_pending_row_edits()?;
+        {
+            let loaded = self
+                .save_loaded
+                .as_mut()
+                .ok_or_else(|| "No save loaded".to_string())?;
+            let mut working = loaded.root.clone();
+            if !edits.is_empty() {
+                mima_core::apply_save_edits(&mut working, &edits)?;
+            }
+            mima_core::insert_save_value(&mut working, &path, value)?;
+            loaded.root = working;
+        }
+        self.rebuild_save_rows_after_tree_change(cx);
+        Ok(())
+    }
+
+    fn restore_recent_save_folder(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.save_tree.is_some() {
+            return;
+        }
+        let folders = self.save_history.recent_folders.clone();
+        for folder in folders {
+            let path = PathBuf::from(&folder);
+            if path.is_dir() {
+                self.start_save_tree_scan(path, cx);
+                break;
+            }
+        }
+    }
+
+    fn open_recent_save_folder(&mut self, path: String, cx: &mut gpui::Context<Self>) {
+        let dir = PathBuf::from(&path);
+        if !dir.is_dir() {
+            self.toast(
+                ToastKind::Error,
+                format!("Folder not found: {path}"),
+                cx,
+            );
+            return;
+        }
+        self.start_save_tree_scan(dir, cx);
+        cx.notify();
+    }
+
+    fn clear_save_history(&mut self, cx: &mut gpui::Context<Self>) {
+        self.save_history = SaveHistory::default();
+        save_save_history(&self.save_history);
+        cx.notify();
+    }
+
+    fn open_save_add_modal(
+        &mut self,
+        w: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let data = {
+            let Some(loaded) = self.save_loaded.as_ref() else {
+                return;
+            };
+            let Some(scope_val) =
+                mima_core::save_value_at(&loaded.root, &self.save_scope)
+            else {
+                return;
+            };
+            match scope_val {
+                Value::Array(items) => {
+                    (true, infer_array_item_template(items), Vec::new())
+                }
+                Value::Object(current_map) => {
+                    let suggestions = infer_object_field_suggestions(
+                        &loaded.root,
+                        &self.save_scope,
+                        current_map,
+                    );
+                    (false, None, suggestions)
+                }
+                _ => return,
+            }
+        };
+        let focus = cx.focus_handle();
+        if !data.0 {
+            focus.focus(w);
+        }
+        self.save_add_modal = Some(SaveAddModalState {
+            scope: self.save_scope.clone(),
+            is_array: data.0,
+            template: data.1,
+            suggestions: data.2,
+            field_key: String::new(),
+            field_key_edit: LineEditState::default(),
+            field_key_focus: focus,
+            selected_kind: SaveAddType::Text,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn confirm_add_array_item(&mut self, cx: &mut gpui::Context<Self>) {
+        let (scope, value) = {
+            let Some(modal) = self.save_add_modal.as_ref() else {
+                return;
+            };
+            let value = match &modal.template {
+                Some(t) => t.value.clone(),
+                None => modal.selected_kind.default_value(),
+            };
+            (modal.scope.clone(), value)
+        };
+        let Some(Value::Array(items)) = self
+            .save_loaded
+            .as_ref()
+            .and_then(|l| mima_core::save_value_at(&l.root, &scope))
+        else {
+            if let Some(modal) = self.save_add_modal.as_mut() {
+                modal.error = Some("This container is no longer an array".into());
+            }
+            cx.notify();
+            return;
+        };
+        let len = items.len();
+        let mut path = scope;
+        path.push(mima_core::SaveKey::Index(len));
+        let new_scope = path.clone();
+        let enters_container = value.is_object() || value.is_array();
+        match self.insert_structural_value(path, value, cx) {
+            Ok(()) => {
+                if enters_container {
+                    self.save_scope = new_scope;
+                } else {
+                    let last_row = self
+                        .save_loaded
+                        .as_ref()
+                        .map(|loaded| {
+                            build_save_scope_view(
+                                &loaded.root,
+                                &self.save_rows,
+                                &self.save_scope,
+                                &loaded.format,
+                            )
+                            .rows
+                            .len()
+                        })
+                        .unwrap_or(0);
+                    if last_row > 0 {
+                        self.save_scroll.scroll_to_item(
+                            last_row - 1,
+                            gpui::ScrollStrategy::Bottom,
+                        );
+                    }
+                }
+                self.save_add_modal = None;
+                self.toast(
+                    ToastKind::Info,
+                    if enters_container {
+                        "Added array item — edit its fields, then Save changes"
+                    } else {
+                        "Added array item — edit its value, then Save changes"
+                    },
+                    cx,
+                );
+                cx.notify();
+            }
+            Err(e) => {
+                if let Some(modal) = self.save_add_modal.as_mut() {
+                    modal.error = Some(e.clone());
+                }
+                self.toast(ToastKind::Error, e, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn add_object_field_value(
+        &mut self,
+        key: String,
+        value: Value,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let Some(scope) = self.save_add_modal.as_ref().map(|m| m.scope.clone()) else {
+            return;
+        };
+        let mut path = scope;
+        path.push(mima_core::SaveKey::Key(key.clone()));
+        match self.insert_structural_value(path, value, cx) {
+            Ok(()) => {
+                self.save_add_modal = None;
+                let last_row = self
+                    .save_loaded
+                    .as_ref()
+                    .map(|loaded| {
+                        build_save_scope_view(
+                            &loaded.root,
+                            &self.save_rows,
+                            &self.save_scope,
+                            &loaded.format,
+                        )
+                        .rows
+                        .len()
+                    })
+                    .unwrap_or(0);
+                if last_row > 0 {
+                    self.save_scroll.scroll_to_item(
+                        last_row - 1,
+                        gpui::ScrollStrategy::Bottom,
+                    );
+                }
+                self.toast(
+                    ToastKind::Info,
+                    format!("Added field {key} — edit it, then Save changes"),
+                    cx,
+                );
+                cx.notify();
+            }
+            Err(e) => {
+                if let Some(modal) = self.save_add_modal.as_mut() {
+                    modal.error = Some(e.clone());
+                }
+                self.toast(ToastKind::Error, e, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn confirm_add_object_field(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some((key, selected_kind, scope)) = self.save_add_modal.as_ref().map(|m| {
+            (
+                m.field_key.trim().to_string(),
+                m.selected_kind,
+                m.scope.clone(),
+            )
+        }) else {
+            return;
+        };
+        if key.is_empty() {
+            if let Some(modal) = self.save_add_modal.as_mut() {
+                modal.error = Some("Enter a field name".into());
+            }
+            cx.notify();
+            return;
+        }
+        let rpg_maker = self
+            .save_loaded
+            .as_ref()
+            .map(|l| matches!(l.format, mima_core::SaveFormat::RpgMakerMv))
+            .unwrap_or(false);
+        if rpg_maker && key.starts_with('@') {
+            if let Some(modal) = self.save_add_modal.as_mut() {
+                modal.error = Some(
+                    "Field names starting with @ are reserved by RPG Maker save metadata"
+                        .into(),
+                );
+            }
+            cx.notify();
+            return;
+        }
+        let exists = matches!(
+            self.save_loaded
+                .as_ref()
+                .and_then(|l| mima_core::save_value_at(&l.root, &scope)),
+            Some(Value::Object(map)) if map.contains_key(&key)
+        );
+        if exists {
+            if let Some(modal) = self.save_add_modal.as_mut() {
+                modal.error = Some(format!(
+                    "A field named {key:?} already exists in this object"
+                ));
+            }
+            cx.notify();
+            return;
+        }
+        self.add_object_field_value(key, selected_kind.default_value(), cx);
+    }
+
+    fn cancel_save_explain(&mut self, cx: &mut gpui::Context<Self>) {
+        if let Some(job) = self.save_explain_job.as_ref() {
+            job.cancel.store(true, Ordering::SeqCst);
+            cx.notify();
+        }
+    }
+
+    fn start_explain_key(&mut self, key: String, cx: &mut gpui::Context<Self>) {
+        if self.save_loaded.is_none() || self.save_path.is_none() {
+            return;
+        }
+        if self.settings.model.trim().is_empty() {
+            self.toast(ToastKind::Error, "Select an Ollama model first", cx);
+            return;
+        }
+        if self.save_explain_job.is_some() {
+            self.toast(ToastKind::Info, "An explanation is already running", cx);
+            return;
+        }
+        if self
+            .save_field_modal
+            .as_ref()
+            .map(|m| m.key != key)
+            .unwrap_or(true)
+        {
+            self.open_save_field_modal(key.clone(), cx);
+        }
+        if let Some(modal) = self.save_field_modal.as_mut() {
+            modal.loading = true;
+            modal.error = None;
+        }
+        self.launch_save_explain(SaveExplainMode::Key(key.clone()), vec![key], cx);
+    }
+
+    fn start_explain_save_fields(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.save_loaded.is_none() || self.save_path.is_none() {
+            return;
+        }
+        if self.settings.model.trim().is_empty() {
+            self.toast(ToastKind::Error, "Select an Ollama model first", cx);
+            return;
+        }
+        if self.save_explain_job.is_some() {
+            self.toast(ToastKind::Info, "An explanation is already running", cx);
+            return;
+        }
+        let mut seen = HashSet::new();
+        let mut keys = Vec::new();
+        for row in &self.save_rows {
+            let key = mima_core::save_entry_template(&row.entry);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let needs = self
+                .save_knowledge
+                .get(&key)
+                .map(|k| k.explained_at.is_none() || k.stale)
+                .unwrap_or(true);
+            if needs {
+                keys.push(key);
+            }
+        }
+        if keys.is_empty() {
+            self.open_save_fields_modal(cx);
+            self.toast(
+                ToastKind::Info,
+                "All fields are already explained — right-click a key to re-explain it",
+                cx,
+            );
+            return;
+        }
+        self.launch_save_explain(SaveExplainMode::WholeSave, keys, cx);
+    }
+
+    fn launch_save_explain(
+        &mut self,
+        mode: SaveExplainMode,
+        keys: Vec<String>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let Some(save_path) = self.save_path.clone() else {
+            return;
+        };
+        let model = self.settings.model.trim().to_string();
+        if model.is_empty() {
+            self.toast(ToastKind::Error, "Select an Ollama model first", cx);
+            return;
+        }
+        if self.save_explain_job.is_some() || keys.is_empty() {
+            return;
+        }
+        let host = self.settings.url();
+        let notes: BTreeMap<String, String> = self
+            .save_knowledge
+            .iter()
+            .filter_map(|(key, knowledge)| {
+                let note = knowledge.note.trim();
+                if note.is_empty() {
+                    None
+                } else {
+                    Some((key.clone(), note.to_string()))
+                }
+            })
+            .collect();
+        let folder_files: Vec<PathBuf> = self
+            .save_tree
+            .as_ref()
+            .map(|tree| {
+                tree.entries
+                    .iter()
+                    .filter(|e| e.path != save_path)
+                    .take(24)
+                    .map(|e| PathBuf::from(&e.path))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let total = keys.len();
+        self.save_explain_seq += 1;
+        let job_id = self.save_explain_seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.save_explain_job = Some(SaveExplainJobState {
+            id: job_id,
+            mode,
+            save_path: save_path.clone(),
+            cancel: cancel.clone(),
+            total,
+            done: 0,
+        });
+        cx.notify();
+        let spawn_cancel = cancel;
+        let spawn_keys = keys;
+        let spawn_path = save_path;
+        let spawn_folder = folder_files;
+        let spawn_notes = notes;
+        let spawn_host = host;
+        let spawn_model = model;
+        cx.spawn(move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let (tx, rx) = async_channel::unbounded::<mima_core::ExplainBatchOutcome>();
+                let job = cx.background_spawn(async move {
+                    let opts = mima_core::ExplainOptions {
+                        host: &spawn_host,
+                        model: &spawn_model,
+                    };
+                    let mut on_batch = move |outcome: mima_core::ExplainBatchOutcome| {
+                        let _ = tx.try_send(outcome);
+                    };
+                    mima_core::explain_fields(
+                        &opts,
+                        std::path::Path::new(&spawn_path),
+                        &spawn_folder,
+                        Some(&spawn_keys),
+                        &spawn_notes,
+                        &spawn_cancel,
+                        &mut on_batch,
+                    )
+                });
+                while let Ok(outcome) = rx.recv().await {
+                    let _ = this.update(&mut cx, |state: &mut Self, cx| {
+                        state.apply_save_explain_batch(job_id, outcome, cx);
+                    });
+                }
+                let result = job.await;
+                let _ = this.update(&mut cx, |state: &mut Self, cx| {
+                    state.finish_save_explain_job(job_id, result, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn apply_save_explain_batch(
+        &mut self,
+        job_id: u64,
+        outcome: mima_core::ExplainBatchOutcome,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let Some(job) = self.save_explain_job.as_mut() else {
+            return;
+        };
+        if job.id != job_id {
+            return;
+        }
+        job.done = outcome.done;
+        for res in outcome.results {
+            let entry = self
+                .save_knowledge
+                .entry(res.key.clone())
+                .or_insert_with(|| mima_core::SaveFieldKnowledge {
+                    key: res.key.clone(),
+                    ..Default::default()
+                });
+            entry.meanings = res.meanings;
+            entry.unclear_reason = res.unclear_reason;
+            entry.explained_at = res.explained_at;
+            entry.model = res.model;
+            entry.stale = false;
+        }
+        if let Err(e) = self.persist_save_knowledge() {
+            eprintln!("[mima] saves.jsonl save failed: {e}");
+        }
+        cx.notify();
+    }
+
+    fn finish_save_explain_job(
+        &mut self,
+        job_id: u64,
+        result: Result<(), String>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let Some(job) = self.save_explain_job.take() else {
+            return;
+        };
+        if job.id != job_id {
+            self.save_explain_job = Some(job);
+            return;
+        }
+        let cancelled = job.cancel.load(Ordering::SeqCst);
+        let same_save = self.save_path.as_deref() == Some(job.save_path.as_str());
+        let err = result.err();
+        match &job.mode {
+            SaveExplainMode::Key(key) => {
+                if let Some(modal) = self.save_field_modal.as_mut() {
+                    if modal.key == *key {
+                        modal.loading = false;
+                        modal.error = if cancelled {
+                            Some("Explanation cancelled".to_string())
+                        } else {
+                            err.clone()
+                        };
+                    }
+                }
+                if cancelled {
+                    self.toast(ToastKind::Info, "Explanation cancelled", cx);
+                } else if let Some(e) = err {
+                    self.toast(
+                        ToastKind::Error,
+                        format!("Field explanation failed: {e}"),
+                        cx,
+                    );
+                }
+            }
+            SaveExplainMode::WholeSave => {
+                let explained_now = job.done;
+                if cancelled {
+                    self.toast(
+                        ToastKind::Info,
+                        "Field explanation cancelled — finished fields were saved",
+                        cx,
+                    );
+                } else if let Some(e) = err {
+                    self.toast(
+                        ToastKind::Error,
+                        format!("Field explanation failed: {e}"),
+                        cx,
+                    );
+                } else {
+                    self.toast(
+                        ToastKind::Info,
+                        format!(
+                            "Explained {} field{}",
+                            explained_now,
+                            if explained_now == 1 { "" } else { "s" }
+                        ),
+                        cx,
+                    );
+                }
+                if same_save && !cancelled && explained_now > 0 {
+                    self.open_save_fields_modal(cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Field info modal: deterministic facts, user note, and clearly-labeled
+    /// AI guesses with their evidence.
+    fn render_save_field_modal(
+        &mut self,
+        w: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<(gpui::Stateful<gpui::Div>, gpui::Stateful<gpui::Div>)> {
+        let (key, facts, loading, error) = {
+            let modal = self.save_field_modal.as_ref()?;
+            (
+                modal.key.clone(),
+                modal.facts.clone(),
+                modal.loading,
+                modal.error.clone(),
+            )
+        };
+        let knowledge = self.save_knowledge.get(&key).cloned();
+        let win_w: f32 = w.bounds().size.width.into();
+        let win_h: f32 = w.bounds().size.height.into();
+        let panel_w = 660.0_f32.min(win_w - 48.0);
+        let panel_h = 600.0_f32.min(win_h - 80.0);
+        let left = (win_w - panel_w) / 2.0;
+        let top = 40.0_f32.max((win_h - panel_h) / 2.0);
+
+        let backdrop = gpui::div()
+            .id("save-field-backdrop")
+            .occlude()
+            .absolute()
+            .left(px(0.))
+            .top(px(0.))
+            .w_full()
+            .h_full()
+            .bg(gpui::rgba(0x000000AA))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|state: &mut Self, _ev, _w, cx| {
+                    if let Some(job) = state.save_explain_job.as_ref() {
+                        if matches!(job.mode, SaveExplainMode::Key(_)) {
+                            job.cancel.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    state.save_field_modal = None;
+                    cx.notify();
+                }),
+            );
+
+        let mut panel = gpui::div()
+            .id("save-field-modal")
+            .occlude()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(panel_w))
+            .h(px(panel_h))
+            .flex()
+            .flex_col()
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_lg()
+            .overflow_hidden()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                |_ev: &gpui::MouseDownEvent, _w, _cx| {},
+            );
+
+        // Header
+        let key_header = key.clone();
+        panel = panel.child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .w_full()
+                .px_5()
+                .py_4()
+                .border_b_1()
+                .border_color(rgb(border_soft()))
+                .child(
+                    gpui::img("assets/svgs/floppy-pencil.svg@30")
+                        .w(px(30.))
+                        .h(px(30.))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            gpui::div()
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(text_primary()))
+                                .child("Field info"),
+                        )
+                        .child(
+                            gpui::div()
+                                .w_full()
+                                .truncate()
+                                .text_sm()
+                                .text_color(rgb(accent()))
+                                .cjk_font_for(&key_header)
+                                .child(key_header),
+                        ),
+                )
+                .child(
+                    gpui::div()
+                        .id("save-field-close-x")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .text_sm()
+                        .text_color(rgb(text_secondary()))
+                        .hover(|s| s.bg(rgb(surface_alt())))
+                        .on_click(cx.listener(|state: &mut Self, _ev, _w, cx| {
+                            if let Some(job) = state.save_explain_job.as_ref() {
+                                if matches!(job.mode, SaveExplainMode::Key(_)) {
+                                    job.cancel.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            state.save_field_modal = None;
+                            cx.notify();
+                        }))
+                        .child("Close"),
+                ),
+        );
+
+        let mut body = gpui::div()
+            .id("save-field-body")
+            .flex()
+            .flex_col()
+            .gap_3()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .px_5()
+            .py_4();
+
+        // Deterministic facts card
+        let mut facts_card = gpui::div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .p_3()
+            .rounded_md()
+            .bg(rgb(surface_alt()))
+            .border_1()
+            .border_color(rgb(border_soft()))
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(text_faint()))
+                            .child("KNOWN FACTS · FROM THE SAVE FILE"),
+                    )
+                    .child(gpui::div().flex_1())
+                    .child(
+                        gpui::div()
+                            .px_2()
+                            .py(px(1.))
+                            .rounded_sm()
+                            .bg(rgb(surface()))
+                            .border_1()
+                            .border_color(rgb(border()))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(text_secondary()))
+                            .child(format!(
+                                "{} · {} value{}",
+                                facts
+                                    .as_ref()
+                                    .map(|f| f.type_label.clone())
+                                    .unwrap_or_else(|| "—".into()),
+                                facts.as_ref().map(|f| f.count).unwrap_or(0),
+                                if facts.as_ref().map(|f| f.count) == Some(1) {
+                                    ""
+                                } else {
+                                    "s"
+                                }
+                            )),
+                    ),
+            );
+        if let Some(facts) = &facts {
+            if facts.sample_path != facts.key {
+                let sample_line = format!("Example path: {}", facts.sample_path);
+                facts_card = facts_card.child(
+                    gpui::div()
+                        .text_xs()
+                        .text_color(rgb(text_secondary()))
+                        .cjk_font_for(&sample_line)
+                        .child(sample_line),
+                );
+            }
+            if !facts.examples.is_empty() {
+                let examples = format!("Values: {}", facts.examples.join(", "));
+                facts_card = facts_card.child(
+                    gpui::div()
+                        .text_xs()
+                        .text_color(rgb(text_secondary()))
+                        .cjk_font_for(&examples)
+                        .child(examples),
+                );
+            }
+            if !facts.context.is_empty() {
+                facts_card = facts_card.child(
+                    gpui::div()
+                        .text_xs()
+                        .text_color(rgb(text_faint()))
+                        .cjk_font_for(&facts.context)
+                        .child(facts.context.clone()),
+                );
+            }
+        } else {
+            facts_card = facts_card.child(
+                gpui::div()
+                    .text_xs()
+                    .text_color(rgb(text_faint()))
+                    .child("No live facts available for this field."),
+            );
+        }
+        body = body.child(facts_card);
+
+        // User note card
+        let note_text = knowledge
+            .as_ref()
+            .map(|k| k.note.trim().to_string())
+            .unwrap_or_default();
+        let note_key = key.clone();
+        let mut note_card = gpui::div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .p_3()
+            .rounded_md()
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .child(
+                        gpui::div()
+                            .flex_1()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(text_faint()))
+                            .child("YOUR NOTE · AUTHORITATIVE"),
+                    )
+                    .child(
+                        gpui::div()
+                            .id("save-field-edit-note")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(accent()))
+                            .hover(|s| s.bg(rgb(surface_alt())))
+                            .on_click(cx.listener(
+                                move |state: &mut Self, _ev, w, cx| {
+                                    state.open_save_note_edit(note_key.clone(), w, cx);
+                                },
+                            ))
+                            .child(if note_text.trim().is_empty() {
+                                "✎ Add note…"
+                            } else {
+                                "✎ Edit note…"
+                            }),
+                    ),
+            );
+        if note_text.trim().is_empty() {
+            note_card = note_card.child(
+                gpui::div()
+                    .text_xs()
+                    .text_color(rgb(text_faint()))
+                    .child("No note yet. Add one to tell the AI what this field really means."),
+            );
+        } else {
+            note_card = note_card.child(
+                gpui::div()
+                    .text_sm()
+                    .text_color(rgb(text_primary()))
+                    .cjk_font_for(&note_text)
+                    .child(note_text),
+            );
+        }
+        body = body.child(note_card);
+
+        // AI meanings card
+        let mut ai_card = gpui::div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .p_3()
+            .rounded_md()
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .child(
+                        gpui::div()
+                            .flex_1()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(text_faint()))
+                            .child("AI POSSIBLE MEANINGS"),
+                    )
+                    .child(
+                        gpui::div()
+                            .px_2()
+                            .py(px(1.))
+                            .rounded_sm()
+                            .bg(rgb(surface_alt()))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(yellow()))
+                            .child("AI guess — verify in game"),
+                    ),
+            );
+
+        if loading {
+            ai_card = ai_card.child(
+                gpui::div()
+                    .text_sm()
+                    .text_color(rgb(text_secondary()))
+                    .child("Asking local AI…"),
+            );
+        } else {
+            if let Some(err) = &error {
+                ai_card = ai_card.child(
+                    gpui::div()
+                        .text_sm()
+                        .text_color(rgb(red()))
+                        .child(err.clone()),
+                );
+            }
+            let explained = knowledge
+                .as_ref()
+                .and_then(|k| k.explained_at)
+                .is_some();
+            let stale = knowledge.as_ref().map(|k| k.stale).unwrap_or(false);
+            if explained && stale {
+                ai_card = ai_card.child(
+                    gpui::div()
+                        .text_xs()
+                        .text_color(rgb(yellow()))
+                        .child("The note changed after this explanation, so the old AI guess is hidden. Re-explain to refresh it."),
+                );
+            } else if explained {
+                let k = knowledge.as_ref().unwrap();
+                if k.meanings.is_empty() {
+                    ai_card = ai_card.child(
+                        gpui::div()
+                            .text_sm()
+                            .text_color(rgb(text_secondary()))
+                            .child("Not enough context for a supported guess."),
+                    );
+                    if !k.unclear_reason.is_empty() {
+                        ai_card = ai_card.child(
+                            gpui::div()
+                                .text_xs()
+                                .text_color(rgb(text_faint()))
+                                .cjk_font_for(&k.unclear_reason)
+                                .child(k.unclear_reason.clone()),
+                        );
+                    }
+                } else {
+                    for meaning in &k.meanings {
+                        let (conf_label, conf_color) = match meaning.confidence.as_str() {
+                            "likely" => ("likely", green()),
+                            "unclear" => ("unclear", text_faint()),
+                            _ => ("possible", yellow()),
+                        };
+                        let mut card = gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .w_full()
+                            .p_3()
+                            .rounded_md()
+                            .bg(rgb(surface_alt()))
+                            .border_1()
+                            .border_color(rgb(border_soft()))
+                            .child(
+                                gpui::div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .w_full()
+                                    .child(
+                                        gpui::div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(text_primary()))
+                                            .cjk_font_for(&meaning.label)
+                                            .child(meaning.label.clone()),
+                                    )
+                                    .child(
+                                        gpui::div()
+                                            .px_2()
+                                            .py(px(1.))
+                                            .rounded_sm()
+                                            .bg(rgb(surface()))
+                                            .border_1()
+                                            .border_color(rgb(border()))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(conf_color))
+                                            .child(conf_label),
+                                    ),
+                            );
+                        if !meaning.reasoning.is_empty() {
+                            card = card.child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(text_secondary()))
+                                    .cjk_font_for(&meaning.reasoning)
+                                    .child(meaning.reasoning.clone()),
+                            );
+                        }
+                        if !meaning.evidence.is_empty() {
+                            card = card.child(
+                                gpui::div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(text_faint()))
+                                    .child("Evidence:"),
+                            );
+                            for ev in &meaning.evidence {
+                                let line = format!("• {ev}");
+                                card = card.child(
+                                    gpui::div()
+                                        .text_xs()
+                                        .text_color(rgb(text_faint()))
+                                        .cjk_font_for(&line)
+                                        .child(line),
+                                );
+                            }
+                        }
+                        ai_card = ai_card.child(card);
+                    }
+                    if !k.model.trim().is_empty() {
+                        ai_card = ai_card.child(
+                            gpui::div()
+                                .text_xs()
+                                .text_color(rgb(text_faint()))
+                                .child(format!(
+                                    "Local model: {} · AI guesses can be wrong.",
+                                    k.model
+                                )),
+                        );
+                    }
+                }
+            } else {
+                ai_card = ai_card.child(
+                    gpui::div()
+                        .text_sm()
+                        .text_color(rgb(text_secondary()))
+                        .child("Not explained yet. Click Explain key to ask the local AI for possible meanings."),
+                );
+            }
+        }
+        body = body.child(ai_card);
+        panel = panel.child(body);
+
+        // Footer actions
+        let explained_for_label = knowledge
+            .as_ref()
+            .and_then(|k| k.explained_at)
+            .is_some();
+        let job_busy = self.save_explain_job.is_some();
+        let footer_key = key.clone();
+        let footer_note_key = key.clone();
+        panel = panel.child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .px_5()
+                .py_3()
+                .border_t_1()
+                .border_color(rgb(border_soft()))
+                .child(gpui::div().flex_1())
+                .child(
+                    gpui::div()
+                        .id("save-field-edit-note-footer")
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(text_secondary()))
+                        .hover(|s| s.bg(rgb(surface_alt())))
+                        .on_click(cx.listener(
+                            move |state: &mut Self, _ev, w, cx| {
+                                state
+                                    .open_save_note_edit(footer_note_key.clone(), w, cx);
+                            },
+                        ))
+                        .child("Edit note"),
+                )
+                .child(
+                    gpui::div()
+                        .id("save-field-explain-btn")
+                        .px_4()
+                        .py_2()
+                        .rounded_md()
+                        .bg(if loading || job_busy {
+                            rgb(surface_alt())
+                        } else {
+                            rgb(accent())
+                        })
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if loading || job_busy {
+                            rgb(text_faint())
+                        } else {
+                            rgb(0xFFFFFF)
+                        })
+                        .hover(move |s| {
+                            if loading || job_busy {
+                                s
+                            } else {
+                                s.opacity(0.9)
+                            }
+                        })
+                        .on_click(cx.listener(
+                            move |state: &mut Self, _ev, _w, cx| {
+                                if state.save_explain_job.is_none() {
+                                    state.start_explain_key(footer_key.clone(), cx);
+                                }
+                            },
+                        ))
+                        .child(if loading {
+                            "Explaining…"
+                        } else if explained_for_label {
+                            "Re-explain key"
+                        } else {
+                            "Explain key"
+                        }),
+                ),
+        );
+
+        Some((backdrop, panel))
+    }
+
+    /// Whole-save list of field explanations/notes. Rows open the detail modal.
+    fn render_save_fields_modal(
+        &mut self,
+        w: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<(gpui::Stateful<gpui::Div>, gpui::Stateful<gpui::Div>)> {
+        let (rows, scroll) = {
+            let modal = self.save_fields_modal.as_ref()?;
+            (modal.rows.clone(), modal.scroll.clone())
+        };
+        let total = rows.len();
+        let explained = rows
+            .iter()
+            .filter(|r| {
+                self.save_knowledge
+                    .get(&r.key)
+                    .and_then(|k| k.explained_at)
+                    .is_some()
+            })
+            .count();
+        let noted = rows
+            .iter()
+            .filter(|r| {
+                self.save_knowledge
+                    .get(&r.key)
+                    .map(|k| !k.note.trim().is_empty())
+                    .unwrap_or(false)
+            })
+            .count();
+        let win_w: f32 = w.bounds().size.width.into();
+        let win_h: f32 = w.bounds().size.height.into();
+        let panel_w = 820.0_f32.min(win_w - 48.0);
+        let panel_h = 620.0_f32.min(win_h - 80.0);
+        let left = (win_w - panel_w) / 2.0;
+        let top = 40.0_f32.max((win_h - panel_h) / 2.0);
+
+        let backdrop = gpui::div()
+            .id("save-fields-backdrop")
+            .occlude()
+            .absolute()
+            .left(px(0.))
+            .top(px(0.))
+            .w_full()
+            .h_full()
+            .bg(gpui::rgba(0x000000AA))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|state: &mut Self, _ev, _w, cx| {
+                    state.save_fields_modal = None;
+                    cx.notify();
+                }),
+            );
+
+        let mut panel = gpui::div()
+            .id("save-fields-modal")
+            .occlude()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(panel_w))
+            .h(px(panel_h))
+            .flex()
+            .flex_col()
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_lg()
+            .overflow_hidden()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                |_ev: &gpui::MouseDownEvent, _w, _cx| {},
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .w_full()
+                    .px_5()
+                    .py_4()
+                    .border_b_1()
+                    .border_color(rgb(border_soft()))
+                    .child(
+                        gpui::img("assets/svgs/floppy-pencil.svg@30")
+                            .w(px(30.))
+                            .h(px(30.))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                gpui::div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(text_primary()))
+                                    .child("Field explanations"),
+                            )
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(text_faint()))
+                                    .child(format!(
+                                        "{total} field{} · {explained} explained · {noted} noted",
+                                        if total == 1 { "" } else { "s" }
+                                    )),
+                            ),
+                    )
+                    .child(
+                        gpui::div()
+                            .id("save-fields-close-x")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .text_sm()
+                            .text_color(rgb(text_secondary()))
+                            .hover(|s| s.bg(rgb(surface_alt())))
+                            .on_click(cx.listener(|state: &mut Self, _ev, _w, cx| {
+                                state.save_fields_modal = None;
+                                cx.notify();
+                            }))
+                            .child("Close"),
+                    ),
+            );
+
+        if rows.is_empty() {
+            panel = panel.child(
+                gpui::div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(rgb(text_faint()))
+                    .child("No fields in this save."),
+            );
+        } else {
+            let rows_arc = std::sync::Arc::new(rows);
+            let weak = cx.entity().downgrade();
+            let list = gpui::uniform_list(
+                "save-fields-list",
+                rows_arc.len(),
+                move |range, _w, cx: &mut App| {
+                    let rows = rows_arc.clone();
+                    let Some(entity) = weak.upgrade() else {
+                        return Vec::new();
+                    };
+                    let state = entity.read(cx);
+                    range
+                        .map(|i| {
+                            let row = &rows[i];
+                            let k = state.save_knowledge.get(&row.key);
+                            let note = k.map(|k| k.note.trim().to_string()).unwrap_or_default();
+                            let explained = k.and_then(|k| k.explained_at).is_some();
+                            let stale = k.map(|k| k.stale).unwrap_or(false);
+                            let first_meaning = k.and_then(|k| k.meanings.first());
+                            let (line2, line2_color) = if !note.is_empty() {
+                                (format!("Note: {note}"), accent())
+                            } else if explained && stale {
+                                ("AI guess is outdated — re-explain".to_string(), yellow())
+                            } else if let Some(m) = first_meaning {
+                                (
+                                    format!(
+                                        "{} · {} · {} evidence",
+                                        m.confidence,
+                                        m.label,
+                                        m.evidence.len()
+                                    ),
+                                    text_secondary(),
+                                )
+                            } else if explained {
+                                (
+                                    "AI could not make a supported guess".to_string(),
+                                    text_faint(),
+                                )
+                            } else {
+                                ("Not explained yet".to_string(), text_faint())
+                            };
+                            let weak_row = weak.clone();
+                            let key = row.key.clone();
+                            gpui::div()
+                                .id(gpui::SharedString::new(format!(
+                                    "save-field-row:{}",
+                                    row.key
+                                )))
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .gap(px(2.))
+                                .w_full()
+                                .h(px(54.))
+                                .px_5()
+                                .py_1()
+                                .border_b_1()
+                                .border_color(rgb(border_soft()))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(surface_alt())))
+                                .on_click(move |_ev: &gpui::ClickEvent,
+                                               _w: &mut gpui::Window,
+                                               cx: &mut App| {
+                                    let _ = weak_row.update(
+                                        cx,
+                                        |state: &mut AppState, cx| {
+                                            state.open_save_field_modal(key.clone(), cx);
+                                        },
+                                    );
+                                })
+                                .child(
+                                    gpui::div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .w_full()
+                                        .min_w_0()
+                                        .child(
+                                            gpui::div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(rgb(text_primary()))
+                                                .cjk_font_for(&row.key)
+                                                .child(row.key.clone()),
+                                        )
+                                        .child(
+                                            gpui::div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(rgb(text_faint()))
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    row.type_label, row.count
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgb(line2_color))
+                                        .cjk_font_for(&line2)
+                                        .child(line2),
+                                )
+                                .into_any_element()
+                        })
+                        .collect()
+                },
+            )
+            .w_full()
+            .h_full()
+            .track_scroll(scroll);
+            panel = panel.child(
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(list),
+            );
+        }
+
+        panel = panel.child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .px_5()
+                .py_3()
+                .border_t_1()
+                .border_color(rgb(border_soft()))
+                .child(
+                    gpui::div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(rgb(text_faint()))
+                        .child("Click a field for details. Right-click keys in the editor to add notes or re-explain."),
+                )
+                .child(
+                    gpui::div()
+                        .id("save-fields-close-footer")
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(text_secondary()))
+                        .hover(|s| s.bg(rgb(surface_alt())))
+                        .on_click(cx.listener(|state: &mut Self, _ev, _w, cx| {
+                            state.save_fields_modal = None;
+                            cx.notify();
+                        }))
+                        .child("Close"),
+                ),
+        );
+        Some((backdrop, panel))
+    }
+
+    /// Add-array-item / add-object-field dialog with inference from siblings.
+    fn render_save_add_modal(
+        &mut self,
+        w: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<(gpui::Stateful<gpui::Div>, gpui::Stateful<gpui::Div>)> {
+        let (
+            scope,
+            is_array,
+            template,
+            suggestions,
+            field_key,
+            field_key_edit,
+            field_key_focus,
+            selected_kind,
+            error,
+        ) = {
+            let modal = self.save_add_modal.as_ref()?;
+            (
+                modal.scope.clone(),
+                modal.is_array,
+                modal.template.clone(),
+                modal.suggestions.clone(),
+                modal.field_key.clone(),
+                modal.field_key_edit.clone(),
+                modal.field_key_focus.clone(),
+                modal.selected_kind,
+                modal.error.clone(),
+            )
+        };
+        let win_w: f32 = w.bounds().size.width.into();
+        let win_h: f32 = w.bounds().size.height.into();
+        let panel_w = 640.0_f32.min(win_w - 48.0);
+        let panel_h = 600.0_f32.min(win_h - 80.0);
+        let left = (win_w - panel_w) / 2.0;
+        let top = 40.0_f32.max((win_h - panel_h) / 2.0);
+        let scope_label = if scope.is_empty() {
+            "root".to_string()
+        } else {
+            save_path_display(&scope)
+        };
+
+        let backdrop = gpui::div()
+            .id("save-add-backdrop")
+            .occlude()
+            .absolute()
+            .left(px(0.))
+            .top(px(0.))
+            .w_full()
+            .h_full()
+            .bg(gpui::rgba(0x000000AA))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|state: &mut Self, _ev, _w, cx| {
+                    state.save_add_modal = None;
+                    cx.notify();
+                }),
+            );
+
+        let mut panel = gpui::div()
+            .id("save-add-modal")
+            .occlude()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(panel_w))
+            .h(px(panel_h))
+            .flex()
+            .flex_col()
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_lg()
+            .overflow_hidden()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                |_ev: &gpui::MouseDownEvent, _w, _cx| {},
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .w_full()
+                    .px_5()
+                    .py_4()
+                    .border_b_1()
+                    .border_color(rgb(border_soft()))
+                    .child(
+                        gpui::img("assets/svgs/floppy-pencil.svg@28")
+                            .w(px(28.))
+                            .h(px(28.))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                gpui::div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(text_primary()))
+                                    .child(if is_array {
+                                        "Add array item"
+                                    } else {
+                                        "Add field"
+                                    }),
+                            )
+                            .child(
+                                gpui::div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(accent()))
+                                    .cjk_font_for(&scope_label)
+                                    .child(scope_label),
+                            ),
+                    )
+                    .child(
+                        gpui::div()
+                            .id("save-add-close-x")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .text_sm()
+                            .text_color(rgb(text_secondary()))
+                            .hover(|s| s.bg(rgb(surface_alt())))
+                            .on_click(cx.listener(
+                                |state: &mut Self, _ev, _w, cx| {
+                                    state.save_add_modal = None;
+                                    cx.notify();
+                                },
+                            ))
+                            .child("Close"),
+                    ),
+            );
+
+        let mut body = gpui::div()
+            .id("save-add-body")
+            .flex()
+            .flex_col()
+            .gap_3()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .px_5()
+            .py_4();
+
+        if is_array {
+            if let Some(t) = &template {
+                body = body.child(
+                    gpui::div()
+                        .text_xs()
+                        .text_color(rgb(text_secondary()))
+                        .child(format!(
+                            "New item inferred from {} existing item{} in this array. You can edit every value after adding, before saving.",
+                            t.source_count,
+                            if t.source_count == 1 { "" } else { "s" }
+                        )),
+                );
+                if !t.fields.is_empty() {
+                    let mut list = gpui::div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .bg(rgb(surface_alt()))
+                        .border_1()
+                        .border_color(rgb(border()))
+                        .rounded_md()
+                        .overflow_hidden();
+                    for f in &t.fields {
+                        let mut line = format!(
+                            "{} · in {}/{} objects",
+                            f.summary, f.occurrences, f.total
+                        );
+                        if f.unique {
+                            line.push_str(" · unique — edit after adding");
+                        }
+                        list = list.child(
+                            gpui::div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .w_full()
+                                .min_w_0()
+                                .h(px(42.))
+                                .px_3()
+                                .border_b_1()
+                                .border_color(rgb(border_soft()))
+                                .child(save_row_key_canvas(
+                                    &f.key,
+                                    &line,
+                                    rgb(if f.unique { yellow() } else { text_faint() }),
+                                )),
+                        );
+                    }
+                    body = body.child(list);
+                } else {
+                    body = body.child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .w_full()
+                            .h(px(42.))
+                            .px_3()
+                            .bg(rgb(surface_alt()))
+                            .border_1()
+                            .border_color(rgb(border()))
+                            .rounded_md()
+                            .child(save_row_key_canvas(
+                                "New value",
+                                &t.summary,
+                                rgb(text_faint()),
+                            )),
+                    );
+                }
+            } else {
+                body = body
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_secondary()))
+                            .child("This array is empty, so there are no existing items to infer a shape from. Choose the type for the new item:"),
+                    )
+                    .child(type_chips_row(selected_kind, cx))
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .w_full()
+                            .h(px(42.))
+                            .px_3()
+                            .bg(rgb(surface_alt()))
+                            .border_1()
+                            .border_color(rgb(border()))
+                            .rounded_md()
+                            .child(save_row_key_canvas(
+                                "New item",
+                                &inferred_summary_for_value(&selected_kind.default_value()),
+                                rgb(text_faint()),
+                            )),
+                    );
+            }
+        } else {
+            if !suggestions.is_empty() {
+                body = body.child(
+                    gpui::div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(text_faint()))
+                        .child("FIELDS FOUND IN OTHER OBJECTS IN THIS NEST"),
+                );
+                let mut list = gpui::div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .bg(rgb(surface_alt()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .rounded_md()
+                    .overflow_hidden();
+                for s in &suggestions {
+                    let mut line = format!(
+                        "{} · in {}/{} objects",
+                        s.summary, s.occurrences, s.total
+                    );
+                    if s.unique {
+                        line.push_str(" · unique — edit after adding");
+                    }
+                    let field_key = s.key.clone();
+                    let field_value = s.value.clone();
+                    list = list.child(
+                        gpui::div()
+                            .id(gpui::SharedString::new(format!(
+                                "save-add-suggestion:{}",
+                                s.key
+                            )))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .min_w_0()
+                            .h(px(42.))
+                            .px_3()
+                            .border_b_1()
+                            .border_color(rgb(border_soft()))
+                            .cursor_pointer()
+                            .hover(|st| st.bg(rgb(surface())))
+                            .on_click(cx.listener(
+                                move |state: &mut Self, _ev, _w, cx| {
+                                    state.add_object_field_value(
+                                        field_key.clone(),
+                                        field_value.clone(),
+                                        cx,
+                                    );
+                                },
+                            ))
+                            .child(save_row_key_canvas(
+                                &s.key,
+                                &line,
+                                rgb(if s.unique { yellow() } else { text_faint() }),
+                            ))
+                            .child(
+                                gpui::div()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(accent()))
+                                    .child("+ Add"),
+                            ),
+                    );
+                }
+                body = body.child(list).child(
+                    gpui::div()
+                        .text_xs()
+                        .text_color(rgb(text_faint()))
+                        .child("Click a suggested field to add it with the inferred default."),
+                );
+            }
+            body = body
+                .child(
+                    gpui::div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(text_faint()))
+                        .child("ADD CUSTOM FIELD"),
+                )
+                .child(
+                    gpui::div()
+                        .flex()
+                        .w_full()
+                        .child(save_filter_input(
+                            "save-add-field-key",
+                            &field_key,
+                            &field_key_edit,
+                            "Field name, e.g. rankSlot",
+                            &field_key_focus,
+                            field_key_focus.is_focused(w),
+                            SaveFilterField::AddKey,
+                            cx,
+                        )),
+                )
+                .child(type_chips_row(selected_kind, cx))
+                .child(
+                    gpui::div()
+                        .text_xs()
+                        .text_color(rgb(text_faint()))
+                        .child(format!(
+                            "Default: {}",
+                            inferred_summary_for_value(&selected_kind.default_value())
+                        )),
+                );
+        }
+        if let Some(err) = &error {
+            body = body.child(
+                gpui::div()
+                    .text_xs()
+                    .text_color(rgb(red()))
+                    .child(err.clone()),
+            );
+        }
+        panel = panel.child(body);
+
+        let can_primary = is_array || !field_key.trim().is_empty();
+        panel = panel.child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .w_full()
+                .px_5()
+                .py_3()
+                .border_t_1()
+                .border_color(rgb(border_soft()))
+                .child(
+                    gpui::div()
+                        .id("save-add-cancel")
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(text_secondary()))
+                        .hover(|s| s.bg(rgb(surface_alt())))
+                        .on_click(cx.listener(
+                            |state: &mut Self, _ev, _w, cx| {
+                                state.save_add_modal = None;
+                                cx.notify();
+                            },
+                        ))
+                        .child("Cancel"),
+                )
+                .child(
+                    gpui::div()
+                        .id("save-add-confirm")
+                        .px_4()
+                        .py_2()
+                        .rounded_md()
+                        .bg(if can_primary {
+                            rgb(accent())
+                        } else {
+                            rgb(surface_alt())
+                        })
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if can_primary {
+                            rgb(0xFFFFFF)
+                        } else {
+                            rgb(text_faint())
+                        })
+                        .hover(move |s| if can_primary { s.opacity(0.9) } else { s })
+                        .on_click(cx.listener(
+                            move |state: &mut Self, _ev, _w, cx| {
+                                if state.save_add_modal.is_none() {
+                                    return;
+                                }
+                                if is_array {
+                                    state.confirm_add_array_item(cx);
+                                } else {
+                                    state.confirm_add_object_field(cx);
+                                }
+                            },
+                        ))
+                        .child(if is_array {
+                            "Add item"
+                        } else {
+                            "Add field"
+                        }),
+                ),
+        );
+        Some((backdrop, panel))
+    }
+
+    /// Note editor modal for one field template.
+    fn render_save_note_modal(
+        &mut self,
+        w: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<(gpui::Stateful<gpui::Div>, gpui::Stateful<gpui::Div>)> {
+        let (key, text, edit, focus) = {
+            let note = self.save_note_edit.as_ref()?;
+            (
+                note.key.clone(),
+                note.text.clone(),
+                note.edit.clone(),
+                note.focus.clone(),
+            )
+        };
+        let win_w: f32 = w.bounds().size.width.into();
+        let win_h: f32 = w.bounds().size.height.into();
+        let panel_w = 580.0_f32.min(win_w - 48.0);
+        let panel_h = 270.0_f32;
+        let left = (win_w - panel_w) / 2.0;
+        let top = 40.0_f32.max((win_h - panel_h) / 2.0);
+
+        let backdrop = gpui::div()
+            .id("save-note-backdrop")
+            .occlude()
+            .absolute()
+            .left(px(0.))
+            .top(px(0.))
+            .w_full()
+            .h_full()
+            .bg(gpui::rgba(0x000000AA))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|state: &mut Self, _ev, _w, cx| {
+                    state.save_note_edit = None;
+                    cx.notify();
+                }),
+            );
+
+        let key_label = key.clone();
+        let panel = gpui::div()
+            .id("save-note-modal")
+            .occlude()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(panel_w))
+            .h(px(panel_h))
+            .flex()
+            .flex_col()
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_lg()
+            .overflow_hidden()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                |_ev: &gpui::MouseDownEvent, _w, _cx| {},
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .w_full()
+                    .px_5()
+                    .py_4()
+                    .border_b_1()
+                    .border_color(rgb(border_soft()))
+                    .child(
+                        gpui::img("assets/svgs/floppy-pencil.svg@26")
+                            .w(px(26.))
+                            .h(px(26.))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                gpui::div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(text_primary()))
+                                    .child("Field note"),
+                            )
+                            .child(
+                                gpui::div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(accent()))
+                                    .cjk_font_for(&key_label)
+                                    .child(key_label),
+                            ),
+                    ),
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px_5()
+                    .py_4()
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_secondary()))
+                            .child("Notes are authoritative. The AI will treat this as fact when explaining this field. Leave empty to remove the note."),
+                    )
+                    .child(
+                        gpui::div().flex().w_full().child(save_filter_input(
+                            "save-note-input",
+                            &text,
+                            &edit,
+                            "e.g. gold means gold ore, not currency",
+                            &focus,
+                            focus.is_focused(w),
+                            SaveFilterField::Note,
+                            cx,
+                        )),
+                    ),
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .w_full()
+                    .px_5()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(rgb(border_soft()))
+                    .child(
+                        gpui::div()
+                            .id("save-note-cancel")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(text_secondary()))
+                            .hover(|s| s.bg(rgb(surface_alt())))
+                            .on_click(cx.listener(|state: &mut Self, _ev, _w, cx| {
+                                state.save_note_edit = None;
+                                cx.notify();
+                            }))
+                            .child("Cancel"),
+                    )
+                    .child(
+                        gpui::div()
+                            .id("save-note-save")
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(accent()))
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(0xFFFFFF))
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(cx.listener(|state: &mut Self, _ev, _w, cx| {
+                                state.commit_save_note_edit(cx);
+                            }))
+                            .child("Save note"),
+                    ),
+            );
+        Some((backdrop, panel))
+    }
+
+    /// Confirm before switching away from a save with unsaved edits.
+    fn render_save_switch_modal(
+        &mut self,
+        w: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<(gpui::Stateful<gpui::Div>, gpui::Stateful<gpui::Div>)> {
+        let target = self.pending_save_load.clone()?;
+        let current_name = self
+            .save_path
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "current save".to_string());
+        let target_name = std::path::Path::new(&target)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target.clone());
+        let row_dirty = self.save_rows.iter().filter(|r| r.dirty).count();
+        let dirty_count = if row_dirty == 0 && self.save_tree_dirty {
+            1
+        } else {
+            row_dirty
+        };
+        let win_w: f32 = w.bounds().size.width.into();
+        let win_h: f32 = w.bounds().size.height.into();
+        let panel_w = 540.0_f32.min(win_w - 48.0);
+        let panel_h = 230.0_f32;
+        let left = (win_w - panel_w) / 2.0;
+        let top = 40.0_f32.max((win_h - panel_h) / 2.0);
+
+        let backdrop = gpui::div()
+            .id("save-switch-backdrop")
+            .occlude()
+            .absolute()
+            .left(px(0.))
+            .top(px(0.))
+            .w_full()
+            .h_full()
+            .bg(gpui::rgba(0x000000AA))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|state: &mut Self, _ev, _w, cx| {
+                    state.pending_save_load = None;
+                    cx.notify();
+                }),
+            );
+
+        let panel = gpui::div()
+            .id("save-switch-modal")
+            .occlude()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(panel_w))
+            .h(px(panel_h))
+            .flex()
+            .flex_col()
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_lg()
+            .overflow_hidden()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                |_ev: &gpui::MouseDownEvent, _w, _cx| {},
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .w_full()
+                    .px_5()
+                    .py_4()
+                    .border_b_1()
+                    .border_color(rgb(border_soft()))
+                    .child(
+                        gpui::img("assets/svgs/floppy-pencil.svg@28")
+                            .w(px(28.))
+                            .h(px(28.))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                gpui::div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(text_primary()))
+                                    .child("Unsaved changes"),
+                            )
+                            .child(
+                                gpui::div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(text_faint()))
+                                    .child(format!("{current_name} → {target_name}")),
+                            ),
+                    ),
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .px_5()
+                    .py_4()
+                    .text_sm()
+                    .text_color(rgb(text_secondary()))
+                    .child(format!(
+                        "{current_name} has {dirty_count} unsaved change{}. Save before switching to {target_name}?",
+                        if dirty_count == 1 { "" } else { "s" }
+                    )),
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .w_full()
+                    .px_5()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(rgb(border_soft()))
+                    .child(
+                        gpui::div()
+                            .id("save-switch-cancel")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(text_secondary()))
+                            .hover(|s| s.bg(rgb(surface_alt())))
+                            .on_click(cx.listener(
+                                |state: &mut Self, _ev, _w, cx| {
+                                    state.pending_save_load = None;
+                                    cx.notify();
+                                },
+                            ))
+                            .child("Cancel"),
+                    )
+                    .child(
+                        gpui::div()
+                            .id("save-switch-discard")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(red()))
+                            .hover(|s| s.bg(rgb(surface_alt())))
+                            .on_click(cx.listener(
+                                |state: &mut Self, _ev, _w, cx| {
+                                    if let Some(path) = state.pending_save_load.take() {
+                                        state.load_save_async(PathBuf::from(path), cx);
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .child("Discard & switch"),
+                    )
+                    .child(
+                        gpui::div()
+                            .id("save-switch-save")
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(accent()))
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(0xFFFFFF))
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(cx.listener(
+                                |state: &mut Self, _ev, _w, cx| {
+                                    if let Some(path) = state.pending_save_load.take() {
+                                        state.save_save_edits(cx);
+                                        if !state.save_tree_dirty
+                                            && !state.save_rows.iter().any(|r| r.dirty)
+                                        {
+                                            state.load_save_async(PathBuf::from(path), cx);
+                                        }
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .child("Save & switch"),
+                    ),
+            );
+        Some((backdrop, panel))
+    }
+
+    /// Sidebar tree of the pinned save folder for quick switching.
+    fn render_save_tree(&self, cx: &mut gpui::Context<Self>) -> gpui::Div {
+        let Some(tree) = self.save_tree.as_ref() else {
+            return gpui::div();
+        };
+        let root_path = std::path::Path::new(&tree.root);
+        let root_name = root_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| tree.root.clone());
+
+        let mut body = gpui::div()
+            .id("save-tree-list")
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .px(px(6.))
+            .py(px(6.));
+        if tree.entries.is_empty() {
+            if tree.scanning {
+                body = body.child(save_tree_message("Scanning folder…", text_faint()));
+            } else if let Some(err) = &tree.error {
+                body = body.child(save_tree_message(err, red()));
+            } else {
+                body = body.child(save_tree_message(
+                    "No save files in this folder.",
+                    text_faint(),
+                ));
+            }
+        } else {
+            let dir = build_save_tree(&tree.entries);
+            let current = self.save_path.as_deref();
+            let rows = self.save_tree_rows(&dir, "", 0, current, &tree.collapsed, cx);
+            for row in rows {
+                body = body.child(row);
+            }
+            if tree.scanning {
+                body = body.child(save_tree_message("Scanning folder…", text_faint()));
+            }
+        }
+
+        let header = gpui::div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .w_full()
+            .px_3()
+            .py_2()
+            .bg(rgb(surface_alt()))
+            .border_b_1()
+            .border_color(rgb(border_soft()))
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .child(
+                        gpui::img("assets/svgs/folder-open.svg@16")
+                            .w(px(16.))
+                            .h(px(16.))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(text_primary()))
+                            .cjk_font_for(&root_name)
+                            .child(root_name),
+                    )
+                    .child(
+                        gpui::div()
+                            .id("save-tree-refresh")
+                            .px_1()
+                            .rounded_sm()
+                            .text_sm()
+                            .text_color(rgb(text_faint()))
+                            .hover(|s| {
+                                s.bg(rgb(border())).text_color(rgb(text_primary()))
+                            })
+                            .on_click(cx.listener(
+                                |state: &mut Self, _ev, _w, cx| {
+                                    state.refresh_save_tree(cx);
+                                },
+                            ))
+                            .child("↻"),
+                    ),
+            )
+            .child(
+                gpui::div()
+                    .w_full()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(text_faint()))
+                    .cjk_font_for(&tree.root)
+                    .child(tree.root.clone()),
+            );
+
+        let whole_job = self
+            .save_explain_job
+            .as_ref()
+            .filter(|j| matches!(j.mode, SaveExplainMode::WholeSave));
+        let footer = if let Some(job) = whole_job {
+            let cancelling = job.cancel.load(Ordering::SeqCst);
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .px_2()
+                .py_2()
+                .border_t_1()
+                .border_color(rgb(border_soft()))
+                .child(
+                    gpui::div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(text_secondary()))
+                        .child(if cancelling {
+                            "Cancelling…".to_string()
+                        } else {
+                            format!("Explaining {}/{} fields…", job.done, job.total)
+                        }),
+                )
+                .child(
+                    gpui::div()
+                        .id("save-tree-explain-cancel")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(surface_alt()))
+                        .border_1()
+                        .border_color(rgb(border()))
+                        .text_xs()
+                        .text_color(rgb(text_secondary()))
+                        .hover(|s| s.bg(rgb(border())))
+                        .on_click(cx.listener(|state: &mut Self, _ev, _w, cx| {
+                            state.cancel_save_explain(cx);
+                        }))
+                        .child(if cancelling { "Cancelling…" } else { "Cancel" }),
+                )
+        } else {
+            let can_explain = self.save_loaded.is_some()
+                && self.save_explain_job.is_none()
+                && self.pending_save_load.is_none();
+            let can_list = self.save_loaded.is_some();
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .px_2()
+                .py_2()
+                .border_t_1()
+                .border_color(rgb(border_soft()))
+                .child(
+                    gpui::div()
+                        .id("save-tree-explain")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_1()
+                        .min_w_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(if can_explain {
+                            rgb(accent())
+                        } else {
+                            rgb(surface_alt())
+                        })
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if can_explain {
+                            rgb(0xFFFFFF)
+                        } else {
+                            rgb(text_faint())
+                        })
+                        .hover(move |s| if can_explain { s.opacity(0.9) } else { s })
+                        .on_click(cx.listener(
+                            move |state: &mut Self, _ev, _w, cx| {
+                                if state.save_loaded.is_some()
+                                    && state.save_explain_job.is_none()
+                                    && state.pending_save_load.is_none()
+                                {
+                                    state.start_explain_save_fields(cx);
+                                }
+                            },
+                        ))
+                        .child("✦ Explain fields"),
+                )
+                .child(
+                    gpui::div()
+                        .id("save-tree-field-list")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(surface_alt()))
+                        .border_1()
+                        .border_color(rgb(border()))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if can_list {
+                            rgb(text_secondary())
+                        } else {
+                            rgb(text_faint())
+                        })
+                        .hover(move |s| {
+                            if can_list {
+                                s.bg(rgb(border()))
+                            } else {
+                                s
+                            }
+                        })
+                        .on_click(cx.listener(
+                            move |state: &mut Self, _ev, _w, cx| {
+                                if state.save_loaded.is_some() {
+                                    state.open_save_fields_modal(cx);
+                                }
+                            },
+                        ))
+                        .child("Field list"),
+                )
+        };
+
+        gpui::div()
+            .flex()
+            .flex_col()
+            .w(px(250.))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_lg()
+            .overflow_hidden()
+            .child(header)
+            .child(body)
+            .child(footer)
+    }
+
+    fn save_tree_rows(
+        &self,
+        dir: &SaveTreeDir,
+        rel_prefix: &str,
+        depth: usize,
+        current: Option<&str>,
+        collapsed: &HashSet<String>,
+        cx: &mut gpui::Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        let all_dirty = self.save_tree_dirty
+            || self.save_rows.iter().any(|r| r.dirty);
+        for (name, child) in &dir.dirs {
+            let rel = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let is_collapsed = collapsed.contains(&rel);
+            let count = child.file_count();
+            let toggle_rel = rel.clone();
+            rows.push(
+                gpui::div()
+                    .id(gpui::SharedString::new(format!("save-tree-dir:{rel}")))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .w_full()
+                    .min_w_0()
+                    .h(px(24.))
+                    .px(px(4.))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(surface_alt())))
+                    .on_click(cx.listener(
+                        move |state: &mut Self, _ev, _w, cx| {
+                            if let Some(tree) = state.save_tree.as_mut() {
+                                if !tree.collapsed.remove(&toggle_rel) {
+                                    tree.collapsed.insert(toggle_rel.clone());
+                                }
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .child(
+                        gpui::div()
+                            .w(px(depth as f32 * 12.0))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        gpui::div()
+                            .w(px(10.))
+                            .flex()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child(if is_collapsed { "▸" } else { "▾" }),
+                    )
+                    .child(
+                        gpui::img(if is_collapsed {
+                            "assets/svgs/folder-base.svg@16"
+                        } else {
+                            "assets/svgs/folder-open.svg@16"
+                        })
+                        .w(px(16.))
+                        .h(px(16.))
+                        .flex_shrink_0(),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(text_secondary()))
+                            .cjk_font_for(name)
+                            .child(name.clone()),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child(count.to_string()),
+                    )
+                    .into_any_element(),
+            );
+            if !is_collapsed {
+                rows.extend(self.save_tree_rows(
+                    child,
+                    &rel,
+                    depth + 1,
+                    current,
+                    collapsed,
+                    cx,
+                ));
+            }
+        }
+        for entry in &dir.files {
+            let is_current = current == Some(entry.path.as_str());
+            let path = entry.path.clone();
+            let mut row = gpui::div()
+                .id(gpui::SharedString::new(format!(
+                    "save-tree-file:{}",
+                    entry.path
+                )))
+                .flex()
+                .items_center()
+                .gap_1()
+                .w_full()
+                .min_w_0()
+                .h(px(24.))
+                .px(px(4.))
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(if is_current {
+                    rgb(surface_alt())
+                } else {
+                    rgb(surface())
+                })
+                .hover(|s| s.bg(rgb(surface_alt())))
+                .on_click(cx.listener(move |state: &mut Self, _ev, _w, cx| {
+                    state.request_load_save(path.clone(), cx);
+                }))
+                .child(
+                    gpui::div()
+                        .w(px(depth as f32 * 12.0))
+                        .flex_shrink_0(),
+                )
+                .child(gpui::div().w(px(10.)).flex_shrink_0())
+                .child(
+                    gpui::img(if is_current {
+                        "assets/svgs/floppy-pencil.svg@16"
+                    } else {
+                        "assets/svgs/floppy-base.svg@16"
+                    })
+                    .w(px(16.))
+                    .h(px(16.))
+                    .flex_shrink_0(),
+                )
+                .child(
+                    gpui::div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(if is_current {
+                            gpui::FontWeight::MEDIUM
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if is_current {
+                            rgb(accent())
+                        } else {
+                            rgb(text_primary())
+                        })
+                        .cjk_font_for(&entry.file_name)
+                        .child(entry.file_name.clone()),
+                );
+            if is_current && all_dirty {
+                row = row.child(
+                    gpui::div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(accent())),
+                );
+            }
+            rows.push(row.into_any_element());
+        }
+        rows
+    }
+
+    /// Cheats tab: choose a game folder and add it to the remembered history.
+    fn choose_cheat_game_folder(&mut self, cx: &mut gpui::Context<Self>) {
+        let mut dialog = rfd::AsyncFileDialog::new().set_title("Add a game folder");
+        let start = self
+            .cheat_selected
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+        if let Some(dir) = start {
+            dialog = dialog.set_directory(dir);
+        }
+        let dialog = dialog.pick_folder();
+        cx.spawn(|this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let Some(folder) = dialog.await else { return };
+                let path = folder.path().to_path_buf();
+                let _ = this.update(&mut cx, |state: &mut Self, cx| {
+                    state.add_cheat_game(path, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Add/promote one game folder in the Cheats history and select it.
+    fn add_cheat_game(&mut self, path: PathBuf, cx: &mut gpui::Context<Self>) {
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        if !path.is_dir() {
+            self.toast(
+                ToastKind::Error,
+                format!("Game folder not found: {}", path.display()),
+                cx,
+            );
+            return;
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        let engine = detect_engine(&path);
+        let name = cheat_game_name(&path);
+        self.cheat_games.retain(|g| g.path != path_str);
+        self.cheat_games.insert(
+            0,
+            CheatGameEntry {
+                path: path_str.clone(),
+                name: name.clone(),
+                engine: engine.label().to_string(),
+                executable: None,
+                locale: None,
+                online: false,
+                raw: false,
+                bw_writable_home: false,
+                bw_share_tmp: false,
+                bw_x11: true,
+                bw_runtime: true,
+                bw_unshare_pid: true,
+                bw_new_session: true,
+                bw_die_with_parent: true,
+                bw_unshare_ipc: false,
+                bw_unshare_uts: false,
+                use_own_prefix: false,
+            },
+        );
+        self.cheat_games.truncate(MAX_CHEAT_GAMES);
+        save_cheat_games(&self.cheat_games);
+        self.select_cheat_game(path_str, false, cx);
+        self.log(format!("Cheats: added {name} ({})", engine.label()));
+        self.toast(
+            ToastKind::Info,
+            format!("Added {name} · {}", engine.label()),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Select a remembered game folder, refreshing its engine and save-file
+    /// hop, optionally promoting it to the top of the history.
+    fn select_cheat_game(
+        &mut self,
+        path: String,
+        move_to_front: bool,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let path_buf = PathBuf::from(&path);
+        if let Some(pos) = self.cheat_games.iter().position(|g| g.path == path) {
+            if move_to_front && pos > 0 {
+                let entry = self.cheat_games.remove(pos);
+                self.cheat_games.insert(0, entry);
+            }
+        }
+        let changed_selection = self.cheat_selected.as_deref() != Some(path.as_str());
+        let mut executables: Vec<String> = Vec::new();
+        if path_buf.is_dir() {
+            let canonical_root =
+                std::fs::canonicalize(&path_buf).unwrap_or_else(|_| path_buf.clone());
+            let exes = mima_core::launcher::find_executables(&canonical_root);
+            executables = exes
+                .iter()
+                .filter_map(|p| p.strip_prefix(&canonical_root).ok())
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .collect();
+            let engine = detect_engine(&path_buf);
+            let name = cheat_game_name(&path_buf);
+            if let Some(entry) = self.cheat_games.iter_mut().find(|g| g.path == path) {
+                entry.engine = engine.label().to_string();
+                if !name.is_empty() {
+                    entry.name = name;
+                }
+                let valid = entry
+                    .executable
+                    .as_ref()
+                    .map(|exe| executables.iter().any(|candidate| candidate == exe))
+                    .unwrap_or(false);
+                if !valid {
+                    entry.executable = executables.first().cloned();
+                }
+            }
+            self.cheat_selected_engine = engine;
+            self.cheat_selected_save = mima_core::cheats::find_game_save_file(&path_buf)
+                .map(|p| p.to_string_lossy().into_owned());
+            self.cheat_selected_exists = true;
+        } else {
+            self.cheat_selected_engine = EngineId::Unsupported;
+            self.cheat_selected_save = None;
+            self.cheat_selected_exists = false;
+        }
+        self.cheat_executables = executables;
+        if changed_selection {
+            self.cheat_launch_options_open = false;
+            self.cheat_exe_dropdown_open = false;
+            self.cheat_locale_dropdown_open = false;
+        }
+        self.cheat_selected = Some(path);
+        save_cheat_games(&self.cheat_games);
+        cx.notify();
+    }
+
+    /// Re-detect the selected game's engine and save hop.
+    fn refresh_cheat_selection(&mut self, cx: &mut gpui::Context<Self>) {
+        if let Some(path) = self.cheat_selected.clone() {
+            self.select_cheat_game(path, false, cx);
+        }
+    }
+
+    fn apply_games_prefix(&mut self, cx: &mut gpui::Context<Self>) {
+        let raw = self.games_prefix_input.trim().to_string();
+        if raw.is_empty() {
+            self.toast(
+                ToastKind::Error,
+                "Default prefix path cannot be empty",
+                cx,
+            );
+            return;
+        }
+        match mima_core::launcher::resolve_home_path(&raw) {
+            Ok(_) => {
+                self.settings.games_prefix = raw.clone();
+                self.games_prefix_input = raw.clone();
+                self.games_prefix_edit.reset(&raw);
+                save_settings(&self.settings);
+                self.log(format!("Default game prefix set to {raw}"));
+                self.toast(ToastKind::Info, "Default game prefix saved", cx);
+                cx.notify();
+            }
+            Err(e) => self.toast(ToastKind::Error, format!("Invalid prefix path: {e}"), cx),
+        }
+    }
+
+    fn reset_games_prefix_default(&mut self, cx: &mut gpui::Context<Self>) {
+        self.games_prefix_input = "~/Games/Prefix/Mima/default".into();
+        self.games_prefix_edit.reset(&self.games_prefix_input);
+        self.apply_games_prefix(cx);
+    }
+
+    fn cheat_matching_project_id(&self, path: &str) -> Option<String> {
+        let root = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        self.projects
+            .iter()
+            .filter_map(|project| {
+                if project.id.trim().is_empty() {
+                    return None;
+                }
+                let project_path = std::fs::canonicalize(&project.path)
+                    .unwrap_or_else(|_| PathBuf::from(&project.path));
+                let related = root == project_path
+                    || root.starts_with(&project_path)
+                    || project_path.starts_with(&root);
+                related.then_some((project_path.as_os_str().len(), project.id.clone()))
+            })
+            .max_by_key(|(len, _)| *len)
+            .map(|(_, id)| id)
+    }
+
+    fn cheat_own_prefix(&self, path: &str, name: &str) -> String {
+        let project_id = self.cheat_matching_project_id(path);
+        let id = mima_core::launcher::game_prefix_id(
+            std::path::Path::new(path),
+            name,
+            project_id.as_deref(),
+        );
+        format!("~/Games/Prefix/Mima/{id}")
+    }
+
+    fn update_selected_cheat_game<F: FnOnce(&mut CheatGameEntry)>(
+        &mut self,
+        cx: &mut gpui::Context<Self>,
+        update: F,
+    ) {
+        let Some(path) = self.cheat_selected.clone() else {
+            return;
+        };
+        if let Some(entry) = self.cheat_games.iter_mut().find(|g| g.path == path) {
+            update(entry);
+            save_cheat_games(&self.cheat_games);
+        }
+        cx.notify();
+    }
+
+    fn set_cheat_executable(&mut self, executable: String, cx: &mut gpui::Context<Self>) {
+        self.cheat_exe_dropdown_open = false;
+        self.cheat_locale_dropdown_open = false;
+        self.update_selected_cheat_game(cx, |entry| {
+            entry.executable = Some(executable);
+        });
+    }
+
+    fn set_cheat_locale(&mut self, locale: Option<String>, cx: &mut gpui::Context<Self>) {
+        self.cheat_locale_dropdown_open = false;
+        self.cheat_exe_dropdown_open = false;
+        self.update_selected_cheat_game(cx, |entry| {
+            entry.locale = locale;
+        });
+    }
+
+    fn toggle_cheat_bwrap_option(&mut self, key: &'static str, cx: &mut gpui::Context<Self>) {
+        self.update_selected_cheat_game(cx, |entry| match key {
+            "writable_home" => entry.bw_writable_home = !entry.bw_writable_home,
+            "share_tmp" => entry.bw_share_tmp = !entry.bw_share_tmp,
+            "x11" => entry.bw_x11 = !entry.bw_x11,
+            "runtime" => entry.bw_runtime = !entry.bw_runtime,
+            "unshare_pid" => entry.bw_unshare_pid = !entry.bw_unshare_pid,
+            "new_session" => entry.bw_new_session = !entry.bw_new_session,
+            "die_with_parent" => entry.bw_die_with_parent = !entry.bw_die_with_parent,
+            "unshare_ipc" => entry.bw_unshare_ipc = !entry.bw_unshare_ipc,
+            "unshare_uts" => entry.bw_unshare_uts = !entry.bw_unshare_uts,
+            _ => {}
+        });
+    }
+
+    /// Launch the selected game's chosen executable, or close it when the
+    /// launched process is still running.
+    fn launch_or_close_cheat_game(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.cheat_game_process.is_some() {
+            self.close_cheat_game(cx);
+        } else {
+            self.launch_cheat_game(cx);
+        }
+    }
+
+    fn launch_cheat_game(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(path) = self.cheat_selected.clone() else {
+            self.toast(ToastKind::Error, "Add a game folder first", cx);
+            return;
+        };
+        let root = PathBuf::from(&path);
+        if !root.is_dir() {
+            self.toast(
+                ToastKind::Error,
+                format!("Game folder not found: {path}"),
+                cx,
+            );
+            return;
+        }
+        let Some(entry) = self.cheat_games.iter().find(|g| g.path == path).cloned() else {
+            return;
+        };
+        let Some(exe_rel) = entry
+            .executable
+            .clone()
+            .or_else(|| self.cheat_executables.first().cloned())
+        else {
+            self.toast(
+                ToastKind::Error,
+                "No executable selected. Open Launch options and choose an .exe, .sh, .py, or native launcher.",
+                cx,
+            );
+            return;
+        };
+        let exe_path = root.join(&exe_rel);
+        let own_prefix = self.cheat_own_prefix(&path, &entry.name);
+        let launch_prefix = if entry.use_own_prefix {
+            own_prefix
+        } else {
+            self.settings.games_prefix.clone()
+        };
+        let request = mima_core::launcher::LaunchRequest {
+            game_dir: root.clone(),
+            executable: exe_path,
+            args: Vec::new(),
+            locale: entry.locale.clone(),
+            online: entry.online,
+            raw: entry.raw,
+            prefix: Some(launch_prefix),
+            bwrap: mima_core::launcher::BwrapOptions {
+                writable_home: entry.bw_writable_home,
+                share_tmp: entry.bw_share_tmp,
+                x11_socket: entry.bw_x11,
+                runtime_dir: entry.bw_runtime,
+                unshare_pid: entry.bw_unshare_pid,
+                new_session: entry.bw_new_session,
+                die_with_parent: entry.bw_die_with_parent,
+                unshare_ipc: entry.bw_unshare_ipc,
+                unshare_uts: entry.bw_unshare_uts,
+            },
+        };
+        match mima_core::launcher::spawn_game(&request) {
+            Ok(spawned) => {
+                let log_file = spawned.log_file.clone();
+                mima_core::launcher::append_log_note(
+                    &log_file,
+                    &format!("[Mima] Launching {exe_rel} ({}).", spawned.command),
+                );
+                self.cheat_game_process = Some(CheatGameProcess {
+                    executable: exe_rel.clone(),
+                    child: spawned.child,
+                    pid: spawned.pid,
+                    log_file: log_file.clone(),
+                    closing_at: None,
+                    kill_sent: false,
+                });
+                self.log(format!(
+                    "Cheats: launched {exe_rel} (pid {}) — log {}",
+                    spawned.pid,
+                    log_file.display()
+                ));
+                self.toast(ToastKind::Info, format!("Launched {exe_rel}"), cx);
+            }
+            Err(e) => {
+                self.log(format!("Cheats launch failed: {e}"));
+                self.toast(ToastKind::Error, format!("Launch failed: {e}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_cheat_game(&mut self, cx: &mut gpui::Context<Self>) {
+        let info = {
+            let Some(proc) = self.cheat_game_process.as_mut() else {
+                return;
+            };
+            if proc.closing_at.is_some() {
+                return;
+            }
+            let pid = proc.pid as i32;
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+                libc::kill(-pid, libc::SIGTERM);
+            }
+            proc.closing_at = Some(std::time::Instant::now());
+            (proc.pid, proc.executable.clone())
+        };
+        self.log(format!("Cheats: closing {} (pid {})", info.1, info.0));
+        cx.notify();
+    }
+
+    /// Poll the launched game process once per UI tick; clears the running
+    /// state when the game exits (and SIGKILLs a stuck closing sandbox).
+    fn poll_cheat_game_process(&mut self, cx: &mut gpui::Context<Self>) {
+        let mut exited: Option<(String, std::process::ExitStatus, u32, bool)> = None;
+        let mut poll_error: Option<String> = None;
+        if let Some(proc) = self.cheat_game_process.as_mut() {
+            match proc.child.try_wait() {
+                Ok(Some(status)) => {
+                    exited = Some((
+                        proc.executable.clone(),
+                        status,
+                        proc.pid,
+                        proc.closing_at.is_some(),
+                    ));
+                }
+                Ok(None) => {
+                    if let Some(started) = proc.closing_at {
+                        if started.elapsed() >= std::time::Duration::from_secs(2)
+                            && !proc.kill_sent
+                        {
+                            let pid = proc.pid as i32;
+                            unsafe {
+                                libc::kill(pid, libc::SIGKILL);
+                                libc::kill(-pid, libc::SIGKILL);
+                            }
+                            proc.kill_sent = true;
+                        }
+                    }
+                }
+                Err(e) => {
+                    poll_error = Some(format!("cannot poll game process: {e}"));
+                }
+            }
+        }
+        if let Some(err) = poll_error {
+            if let Some(proc) = self.cheat_game_process.take() {
+                let _ = proc.log_file;
+            }
+            self.log(format!("Cheats: {err}"));
+            self.toast(ToastKind::Error, err, cx);
+            cx.notify();
+            return;
+        }
+        if let Some((exe, status, pid, requested_close)) = exited {
+            self.cheat_game_process = None;
+            let detail = match status.code() {
+                Some(code) => format!("exit code {code}"),
+                None => "terminated".into(),
+            };
+            let message = if requested_close {
+                format!("Game closed: {exe}")
+            } else {
+                format!("Game exited: {exe} ({detail})")
+            };
+            self.log(format!("Cheats: {message} (pid {pid})"));
+            let kind = if !requested_close && !status.success() {
+                ToastKind::Error
+            } else {
+                ToastKind::Info
+            };
+            self.toast(kind, message, cx);
+            cx.notify();
+        }
+    }
+
+    /// Install or uninstall one cheat in the selected game folder.
+    fn set_cheat_installed(
+        &mut self,
+        cheat_id: String,
+        install: bool,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let Some(path) = self.cheat_selected.clone() else {
+            self.toast(ToastKind::Error, "Add a game folder first", cx);
+            return;
+        };
+        let root = PathBuf::from(&path);
+        if !root.is_dir() {
+            self.toast(
+                ToastKind::Error,
+                format!("Game folder not found: {path}"),
+                cx,
+            );
+            return;
+        }
+        let engine = self.cheat_selected_engine;
+        let title = mima_core::cheats::available_cheats(&root, engine)
+            .into_iter()
+            .find(|c| c.id == cheat_id)
+            .map(|c| c.title.to_string())
+            .unwrap_or_else(|| cheat_id.clone());
+        let result = if install {
+            mima_core::cheats::install_cheat(&root, engine, &cheat_id)
+        } else {
+            mima_core::cheats::uninstall_cheat(&root, engine, &cheat_id)
+        };
+        match result {
+            Ok(()) => {
+                let msg = if install {
+                    format!("Installed cheat: {title}")
+                } else {
+                    format!("Uninstalled cheat: {title}")
+                };
+                self.log(msg.clone());
+                self.toast(ToastKind::Info, msg, cx);
+            }
+            Err(e) => {
+                self.toast(ToastKind::Error, format!("Cheat failed: {e}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Hop from the currently selected Cheats game to the Save Editor if a
+    /// save file was found in its folder.
+    fn open_cheat_game_save_in_editor(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(save_path) = self.cheat_selected_save.clone() else {
+            return;
+        };
+        self.active_nav = NavPage::SaveEditor;
+        self.request_load_save(save_path, cx);
+        cx.notify();
+    }
+
+    /// Cheats page: sidebar with Add game + search + remembered game history,
+    /// main panel with detected engine, installable cheats, and a Save Editor
+    /// hop when the game folder contains a save file.
+    fn render_cheats_page(
+        &self,
+        w: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> gpui::Div {
+        let mut page = gpui::div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .h_full()
+            .min_h_0();
+
+        page = page.child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .child(
+                    gpui::div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .min_w_0()
+                        .child(
+                            gpui::div()
+                                .w(px(36.))
+                                .h(px(36.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_lg()
+                                .bg(rgb(surface_alt()))
+                                .text_lg()
+                                .child("🎮"),
+                        )
+                        .child(
+                            gpui::div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .min_w_0()
+                                .child(
+                                    gpui::div()
+                                        .text_2xl()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(text_primary()))
+                                        .child("Cheats"),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .text_sm()
+                                        .text_color(rgb(text_secondary()))
+                                        .child("Add a game folder, see which engine Mima detects, and install reversible engine cheats. If the folder contains a save file, jump straight to the Save Editor."),
+                                ),
+                        ),
+                ),
+        );
+
+        // ── Sidebar: Add game, search, game history ──
+        let focused = self.cheat_search_focus.is_focused(w);
+        let mut sidebar = gpui::div()
+            .id("cheats-sidebar")
+            .flex()
+            .flex_col()
+            .w(px(290.))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_lg()
+            .overflow_hidden();
+
+        sidebar = sidebar.child(
+            gpui::div().px_3().pt_3().pb_2().child(
+                gpui::div()
+                    .id("cheats-add-game")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(accent()))
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(0xFFFFFF))
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
+                    .on_click(cx.listener(
+                        |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                            state.choose_cheat_game_folder(cx);
+                        },
+                    ))
+                    .child("＋ Add game"),
+            ),
+        );
+        sidebar = sidebar.child(
+            gpui::div()
+                .px_3()
+                .pb_3()
+                .border_b_1()
+                .border_color(rgb(border_soft()))
+                .child(cheat_search_input(
+                    &self.cheat_search,
+                    &self.cheat_search_edit,
+                    "Search games…",
+                    &self.cheat_search_focus,
+                    focused,
+                    cx,
+                )),
+        );
+        sidebar = sidebar.child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .px_4()
+                .pt_3()
+                .pb_1()
+                .child(
+                    gpui::div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(text_faint()))
+                        .child("GAME HISTORY"),
+                )
+                .child(
+                    gpui::div()
+                        .text_xs()
+                        .text_color(rgb(text_faint()))
+                        .child(format!("{}", self.cheat_games.len())),
+                ),
+        );
+
+        let query = self.cheat_search.trim().to_lowercase();
+        let visible: Vec<&CheatGameEntry> = self
+            .cheat_games
+            .iter()
+            .filter(|game| {
+                query.is_empty()
+                    || game.name.to_lowercase().contains(&query)
+                    || game.path.to_lowercase().contains(&query)
+                    || game.engine.to_lowercase().contains(&query)
+            })
+            .collect();
+        let mut game_list = gpui::div()
+            .id("cheats-game-list")
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .px_2()
+            .pb_2();
+        if self.cheat_games.is_empty() {
+            game_list = game_list.child(
+                gpui::div()
+                    .px_3()
+                    .py_3()
+                    .text_xs()
+                    .text_color(rgb(text_faint()))
+                    .child("No games yet. Click Add game to pick a game folder."),
+            );
+        } else if visible.is_empty() {
+            game_list = game_list.child(
+                gpui::div()
+                    .px_3()
+                    .py_3()
+                    .text_xs()
+                    .text_color(rgb(text_faint()))
+                    .child("No games match this search."),
+            );
+        } else {
+            for game in visible {
+                let selected = self.cheat_selected.as_deref() == Some(game.path.as_str());
+                let missing = !std::path::Path::new(&game.path).is_dir();
+                let click_path = game.path.clone();
+                let name = if game.name.trim().is_empty() {
+                    std::path::Path::new(&game.path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| game.path.clone())
+                } else {
+                    game.name.clone()
+                };
+                let subtitle = if missing {
+                    "folder missing".to_string()
+                } else {
+                    game.engine.clone()
+                };
+                let row = gpui::div()
+                    .id(gpui::SharedString::new(format!("cheat-game:{}", game.path)))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .min_w_0()
+                    .px_2()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if selected {
+                        rgb(accent())
+                    } else {
+                        rgb(surface())
+                    })
+                    .bg(if selected {
+                        rgb(surface_alt())
+                    } else {
+                        rgb(surface())
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(surface_alt())))
+                    .on_click(cx.listener(
+                        move |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                            state.select_cheat_game(click_path.clone(), true, cx);
+                        },
+                    ))
+                    .child(
+                        gpui::div()
+                            .text_sm()
+                            .text_color(rgb(text_faint()))
+                            .child("🎮"),
+                    )
+                    .child(save_row_key_canvas(
+                        &name,
+                        &subtitle,
+                        rgb(if missing {
+                            red()
+                        } else {
+                            text_faint()
+                        }),
+                    ));
+                game_list = game_list.child(row);
+            }
+        }
+        sidebar = sidebar.child(game_list);
+
+        // ── Main panel ──
+        let mut main = gpui::div()
+            .id("cheats-main")
+            .flex()
+            .flex_col()
+            .gap_4()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pr_1();
+
+        if let Some(selected_path) = self.cheat_selected.as_deref() {
+            let entry = self.cheat_games.iter().find(|g| g.path == selected_path);
+            let name = entry
+                .map(|g| g.name.clone())
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| {
+                    std::path::Path::new(selected_path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| selected_path.to_string())
+                });
+            if !self.cheat_selected_exists {
+                main = main.child(
+                    gpui::div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .w_full()
+                        .py_16()
+                        .bg(rgb(surface()))
+                        .border_1()
+                        .border_color(rgb(border()))
+                        .rounded_lg()
+                        .child(
+                            gpui::div()
+                                .text_2xl()
+                                .text_color(rgb(text_faint()))
+                                .child("📁"),
+                        )
+                        .child(
+                            gpui::div()
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(text_secondary()))
+                                .child("Game folder not found"),
+                        )
+                        .child(
+                            gpui::div()
+                                .text_sm()
+                                .text_color(rgb(text_faint()))
+                                .cjk_font_for(selected_path)
+                                .child(selected_path.to_string()),
+                        ),
+                );
+            } else {
+                let selected_root = PathBuf::from(selected_path);
+                let engine_label = self.cheat_selected_engine.label();
+                let save_hop = self.cheat_selected_save.clone();
+                let mut header_card = gpui::div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .w_full()
+                    .p_4()
+                    .bg(rgb(surface()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .rounded_lg()
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                gpui::div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(text_primary()))
+                                    .cjk_font_for(&name)
+                                    .child(name.clone()),
+                            )
+                            .child(
+                                gpui::div()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(rgb(surface_alt()))
+                                    .border_1()
+                                    .border_color(rgb(border()))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(text_secondary()))
+                                    .child(engine_label.to_string()),
+                            ),
+                    )
+                    .child(
+                        gpui::div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .cjk_font_for(selected_path)
+                            .child(selected_path.to_string()),
+                    );
+                let mut action_row = gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .pt_1();
+                action_row = action_row.child(
+                    gpui::div()
+                        .id("cheats-refresh-game")
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_3()
+                        .py(px(6.))
+                        .rounded_md()
+                        .bg(rgb(surface_alt()))
+                        .border_1()
+                        .border_color(rgb(border()))
+                        .text_xs()
+                        .text_color(rgb(text_secondary()))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(border())))
+                        .on_click(cx.listener(
+                            |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                state.refresh_cheat_selection(cx);
+                            },
+                        ))
+                        .child("↻ Refresh engine / saves"),
+                );
+                if let Some(save) = save_hop {
+                    let save_name = std::path::Path::new(&save)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| save.clone());
+                    action_row = action_row.child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_1()
+                            .min_w_0()
+                            .justify_end()
+                            .child(
+                                gpui::div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(text_faint()))
+                                    .cjk_font_for(&save_name)
+                                    .child(format!("save found: {save_name}")),
+                            )
+                            .child(
+                                gpui::div()
+                                    .id("cheats-open-save-editor")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_4()
+                                    .py(px(6.))
+                                    .rounded_md()
+                                    .bg(rgb(accent()))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.9))
+                                    .on_click(cx.listener(
+                                        |state: &mut Self,
+                                            _ev: &gpui::ClickEvent,
+                                            _w,
+                                            cx| {
+                                            state.open_cheat_game_save_in_editor(cx);
+                                        },
+                                    ))
+                                    .child("Open in Save Editor ↗"),
+                            ),
+                    );
+                } else {
+                    action_row = action_row.child(
+                        gpui::div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child("No supported save file found inside this game folder."),
+                    );
+                }
+                header_card = header_card.child(action_row);
+                main = main.child(header_card);
+
+                // ── Launch card + Launch options ──
+                let selected_entry = self
+                    .cheat_games
+                    .iter()
+                    .find(|g| g.path == selected_path)
+                    .cloned();
+                let selected_exe = selected_entry
+                    .as_ref()
+                    .and_then(|e| e.executable.clone())
+                    .or_else(|| self.cheat_executables.first().cloned());
+                let selected_locale = selected_entry.as_ref().and_then(|e| e.locale.clone());
+                let online = selected_entry.as_ref().map(|e| e.online).unwrap_or(false);
+                let raw = selected_entry.as_ref().map(|e| e.raw).unwrap_or(false);
+                let running = self.cheat_game_process.is_some();
+                let closing = self
+                    .cheat_game_process
+                    .as_ref()
+                    .map(|p| p.closing_at.is_some())
+                    .unwrap_or(false);
+                let exe_label = selected_exe
+                    .clone()
+                    .unwrap_or_else(|| "No executable found".into());
+                let locale_label = cheat_locale_label(selected_locale.as_deref());
+                let mode_label = if raw {
+                    "Raw (no sandbox)"
+                } else if online {
+                    "Online sandbox"
+                } else {
+                    "Offline sandbox"
+                };
+                let launch_summary = format!("{exe_label} · {locale_label} · {mode_label}");
+                let launch_button: gpui::Stateful<gpui::Div> = if closing {
+                    gpui::div()
+                        .id("cheats-launch-game")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .px_4()
+                        .py(px(8.))
+                        .rounded_md()
+                        .bg(rgb(surface_alt()))
+                        .border_1()
+                        .border_color(rgb(border()))
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(text_faint()))
+                        .child("Closing…")
+                } else if running {
+                    let proc_label = self
+                        .cheat_game_process
+                        .as_ref()
+                        .map(|p| p.executable.clone())
+                        .unwrap_or_default();
+                    gpui::div()
+                        .id("cheats-launch-game")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .px_4()
+                        .py(px(8.))
+                        .rounded_md()
+                        .bg(rgb(red()))
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(0xFFFFFF))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(
+                            |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                state.launch_or_close_cheat_game(cx);
+                            },
+                        ))
+                        .child(format!("■ Close game · {proc_label}"))
+                } else {
+                    let enabled = selected_exe.is_some();
+                    gpui::div()
+                        .id("cheats-launch-game")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .px_4()
+                        .py(px(8.))
+                        .rounded_md()
+                        .bg(rgb(if enabled { accent() } else { surface_alt() }))
+                        .border_1()
+                        .border_color(rgb(if enabled { accent() } else { border() }))
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(if enabled { 0xFFFFFF } else { text_faint() }))
+                        .opacity(if enabled { 1.0 } else { 0.7 })
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(
+                            |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                state.launch_or_close_cheat_game(cx);
+                            },
+                        ))
+                        .child("▶ Launch game")
+                };
+                let mut launch_card = gpui::div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .w_full()
+                    .p_4()
+                    .bg(rgb(surface()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .rounded_lg()
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .w_full()
+                            .child(
+                                gpui::div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        gpui::div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(text_faint()))
+                                            .child("LAUNCH"),
+                                    )
+                                    .child(
+                                        gpui::div()
+                                            .text_sm()
+                                            .text_color(rgb(text_primary()))
+                                            .child(launch_summary),
+                                    ),
+                            )
+                            .child(
+                                gpui::div()
+                                    .id("cheats-launch-options-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_3()
+                                    .py(px(6.))
+                                    .rounded_md()
+                                    .bg(rgb(surface_alt()))
+                                    .border_1()
+                                    .border_color(if self.cheat_launch_options_open {
+                                        rgb(accent())
+                                    } else {
+                                        rgb(border())
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(text_secondary()))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(border())))
+                                    .on_click(cx.listener(
+                                        |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                            state.cheat_launch_options_open =
+                                                !state.cheat_launch_options_open;
+                                            if !state.cheat_launch_options_open {
+                                                state.cheat_exe_dropdown_open = false;
+                                                state.cheat_locale_dropdown_open = false;
+                                            }
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child(if self.cheat_launch_options_open {
+                                        "▴ Launch options"
+                                    } else {
+                                        "▾ Launch options"
+                                    }),
+                            )
+                            .child(launch_button),
+                    );
+
+                if self.cheat_launch_options_open {
+                    // Executable dropdown.
+                    let mut exe_col = gpui::div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .w_full()
+                        .child(
+                            gpui::div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(text_faint()))
+                                .child("EXECUTABLE"),
+                        );
+                    exe_col = exe_col.child(
+                        gpui::div()
+                            .id("cheats-exe-dropdown")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(surface_alt()))
+                            .border_1()
+                            .border_color(if self.cheat_exe_dropdown_open {
+                                rgb(accent())
+                            } else {
+                                rgb(border())
+                            })
+                            .text_sm()
+                            .text_color(rgb(text_primary()))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(border())))
+                            .on_click(cx.listener(
+                                |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                    state.cheat_exe_dropdown_open =
+                                        !state.cheat_exe_dropdown_open;
+                                    state.cheat_locale_dropdown_open = false;
+                                    cx.notify();
+                                },
+                            ))
+                            .child(
+                                gpui::div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .cjk_font_for(&exe_label)
+                                    .child(exe_label.clone()),
+                            )
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(text_faint()))
+                                    .child("▾"),
+                            ),
+                    );
+                    if self.cheat_exe_dropdown_open {
+                        let mut exe_menu = gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .w_full()
+                            .p_1()
+                            .rounded_md()
+                            .bg(rgb(surface_alt()))
+                            .border_1()
+                            .border_color(rgb(border()));
+                        if self.cheat_executables.is_empty() {
+                            exe_menu = exe_menu.child(
+                                gpui::div()
+                                    .px_2()
+                                    .py_2()
+                                    .text_xs()
+                                    .text_color(rgb(text_faint()))
+                                    .child("No .exe, .sh, .py, or native launcher found in this game folder."),
+                            );
+                        } else {
+                            for exe in &self.cheat_executables {
+                                let selected = selected_exe.as_deref() == Some(exe.as_str());
+                                let click_exe = exe.clone();
+                                exe_menu = exe_menu.child(
+                                    gpui::div()
+                                        .id(gpui::SharedString::new(format!(
+                                            "cheats-exe-option:{}",
+                                            exe
+                                        )))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .w_full()
+                                        .min_w_0()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .bg(rgb(if selected {
+                                            surface()
+                                        } else {
+                                            surface_alt()
+                                        }))
+                                        .text_xs()
+                                        .text_color(rgb(if selected {
+                                            accent()
+                                        } else {
+                                            text_secondary()
+                                        }))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(surface())))
+                                        .on_click(cx.listener(
+                                            move |state: &mut Self,
+                                                  _ev: &gpui::ClickEvent,
+                                                  _w,
+                                                  cx| {
+                                                state.set_cheat_executable(
+                                                    click_exe.clone(),
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                        .child(
+                                            gpui::div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .cjk_font_for(exe)
+                                                .child(exe.clone()),
+                                        )
+                                        .child(if selected { "✓" } else { "" }),
+                                );
+                            }
+                        }
+                        exe_col = exe_col.child(exe_menu);
+                    }
+                    launch_card = launch_card.child(exe_col);
+
+                    // Locale dropdown.
+                    let mut locale_col = gpui::div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .w_full()
+                        .child(
+                            gpui::div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(text_faint()))
+                                .child("LOCALE (LANG / LC_ALL)"),
+                        );
+                    locale_col = locale_col.child(
+                        gpui::div()
+                            .id("cheats-locale-dropdown")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(surface_alt()))
+                            .border_1()
+                            .border_color(if self.cheat_locale_dropdown_open {
+                                rgb(accent())
+                            } else {
+                                rgb(border())
+                            })
+                            .text_sm()
+                            .text_color(rgb(text_primary()))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(border())))
+                            .on_click(cx.listener(
+                                |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                    state.cheat_locale_dropdown_open =
+                                        !state.cheat_locale_dropdown_open;
+                                    state.cheat_exe_dropdown_open = false;
+                                    cx.notify();
+                                },
+                            ))
+                            .child(locale_label.clone())
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(text_faint()))
+                                    .child("▾"),
+                            ),
+                    );
+                    if self.cheat_locale_dropdown_open {
+                        let weak = cx.entity().downgrade();
+                        let selected_for_list = selected_locale.clone();
+                        let row_count = CHEAT_LOCALE_OPTIONS.len();
+                        let list_height = ((row_count as f32) * 26.0).min(240.0);
+                        let list = gpui::uniform_list(
+                            "cheats-locale-options",
+                            row_count,
+                            move |range, _w, _cx| {
+                                let weak = weak.clone();
+                                let selected_for_list = selected_for_list.clone();
+                                range
+                                    .map(|i| {
+                                        let (label, code) = CHEAT_LOCALE_OPTIONS[i];
+                                        let selected =
+                                            selected_for_list.as_deref() == code;
+                                        let code_value = code.map(str::to_string);
+                                        let click_weak = weak.clone();
+                                        let option_id = format!(
+                                            "cheats-locale-option:{}",
+                                            code.unwrap_or("system")
+                                        );
+                                        gpui::div()
+                                            .id(gpui::SharedString::new(option_id))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .w_full()
+                                            .h(px(26.))
+                                            .px_2()
+                                            .pr_3()
+                                            .bg(rgb(if selected {
+                                                surface()
+                                            } else {
+                                                surface_alt()
+                                            }))
+                                            .text_xs()
+                                            .text_color(rgb(if selected {
+                                                accent()
+                                            } else {
+                                                text_secondary()
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(surface())))
+                                            .on_click(move |_ev: &gpui::ClickEvent,
+                                                            _w: &mut gpui::Window,
+                                                            cx: &mut gpui::App| {
+                                                let Some(entity) = click_weak.upgrade()
+                                                else {
+                                                    return;
+                                                };
+                                                let _ = entity.update(
+                                                    cx,
+                                                    |state: &mut AppState,
+                                                     cx: &mut gpui::Context<AppState>| {
+                                                        state.set_cheat_locale(
+                                                            code_value.clone(),
+                                                            cx,
+                                                        );
+                                                    },
+                                                );
+                                            })
+                                            .child(format!(
+                                                "{}{}",
+                                                label,
+                                                code.map(|c| format!("  ({c})"))
+                                                    .unwrap_or_default()
+                                            ))
+                                            .child(if selected { "✓" } else { "" })
+                                    })
+                                    .collect::<Vec<_>>()
+                            },
+                        )
+                        .w_full()
+                        .h(px(list_height))
+                        .track_scroll(self.cheat_locale_scroll.clone());
+
+                        let mut locale_wrap = gpui::div()
+                            .id("cheats-locale-menu-wrap")
+                            .relative()
+                            .flex()
+                            .w_full()
+                            .rounded_md()
+                            .bg(rgb(surface_alt()))
+                            .border_1()
+                            .border_color(rgb(border()))
+                            .overflow_hidden()
+                            .on_scroll_wheel(cx.listener(
+                                |_state: &mut Self,
+                                 _ev: &gpui::ScrollWheelEvent,
+                                 _w,
+                                 cx| {
+                                    // Scrolling the locale dropdown must not also
+                                    // scroll the page behind it.
+                                    cx.stop_propagation();
+                                },
+                            ))
+                            .child(list);
+                        let locale_content_height = (row_count as f32) * 26.0;
+                        if let Some(geom) = scrollbar_geom_for_content(
+                            &self.cheat_locale_scroll.0.borrow(),
+                            locale_content_height,
+                            list_height,
+                        ) {
+                            locale_wrap = locale_wrap.child(scrollbar_overlay(
+                                geom,
+                                self.cheat_locale_scroll.clone(),
+                                ScrollTarget::CheatLocale,
+                                cx.entity().downgrade(),
+                                self.scroll_drag.map(|d| d.target)
+                                    == Some(ScrollTarget::CheatLocale),
+                            ));
+                        }
+                        locale_col = locale_col.child(locale_wrap);
+                    }
+                    launch_card = launch_card.child(locale_col);
+
+                    // Wine/Proton prefix: app default or this game's own prefix.
+                    let own_prefix_path = self.cheat_own_prefix(selected_path, &name);
+                    let use_own_prefix = selected_entry
+                        .as_ref()
+                        .map(|e| e.use_own_prefix)
+                        .unwrap_or(false);
+                    let default_prefix_path = self.settings.games_prefix.clone();
+                    let effective_prefix = if use_own_prefix {
+                        own_prefix_path.clone()
+                    } else {
+                        default_prefix_path.clone()
+                    };
+                    let resolved_prefix = mima_core::launcher::resolve_home_path(
+                        effective_prefix.trim(),
+                    )
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "(invalid path)".into());
+                    let default_tip = format!(
+                        "Use the default Wine/Proton prefix from Settings → Games ({}).",
+                        default_prefix_path
+                    );
+                    let own_tip = format!(
+                        "Use a separate Wine/Proton prefix for this game ({}). Mima uses a game ID when it can find one (Steam app ID, DLsite code, or Mima project ID) and otherwise sanitizes the game name.",
+                        own_prefix_path
+                    );
+                    let default_btn = gpui::div()
+                        .id("cheats-prefix-default")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px_3()
+                        .py(px(6.))
+                        .rounded_md()
+                        .bg(rgb(if !use_own_prefix {
+                            accent()
+                        } else {
+                            surface_alt()
+                        }))
+                        .border_1()
+                        .border_color(rgb(if !use_own_prefix {
+                            accent()
+                        } else {
+                            border()
+                        }))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(if !use_own_prefix {
+                            0xFFFFFF
+                        } else {
+                            text_secondary()
+                        }))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(
+                            |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                state.update_selected_cheat_game(cx, |entry| {
+                                    entry.use_own_prefix = false;
+                                });
+                            },
+                        ))
+                        .tooltip(move |_w, cx| {
+                            let text = default_tip.clone();
+                            cx.new(move |_| CheatTooltip { text }).into()
+                        })
+                        .child("Default prefix");
+                    let own_btn = gpui::div()
+                        .id("cheats-prefix-own")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px_3()
+                        .py(px(6.))
+                        .rounded_md()
+                        .bg(rgb(if use_own_prefix {
+                            accent()
+                        } else {
+                            surface_alt()
+                        }))
+                        .border_1()
+                        .border_color(rgb(if use_own_prefix {
+                            accent()
+                        } else {
+                            border()
+                        }))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(if use_own_prefix {
+                            0xFFFFFF
+                        } else {
+                            text_secondary()
+                        }))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(
+                            |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                state.update_selected_cheat_game(cx, |entry| {
+                                    entry.use_own_prefix = true;
+                                });
+                            },
+                        ))
+                        .tooltip(move |_w, cx| {
+                            let text = own_tip.clone();
+                            cx.new(move |_| CheatTooltip { text }).into()
+                        })
+                        .child("Own prefix");
+                    let prefix_col = gpui::div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .w_full()
+                        .child(
+                            gpui::div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(text_faint()))
+                                .child("PREFIX"),
+                        )
+                        .child(
+                            gpui::div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .w_full()
+                                .child(default_btn)
+                                .child(own_btn),
+                        )
+                        .child(
+                            gpui::div()
+                                .text_xs()
+                                .text_color(rgb(text_faint()))
+                                .child(format!(
+                                    "Using: {effective_prefix} → {resolved_prefix}"
+                                )),
+                        );
+                    launch_card = launch_card.child(prefix_col);
+
+                    // Sandbox toggles.
+                    launch_card = launch_card.child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .child(
+                                gpui::div()
+                                    .id("cheats-online-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_3()
+                                    .py(px(6.))
+                                    .rounded_md()
+                                    .bg(rgb(surface_alt()))
+                                    .border_1()
+                                    .border_color(rgb(if online { accent() } else { border() }))
+                                    .text_xs()
+                                    .text_color(rgb(text_secondary()))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(border())))
+                                    .on_click(cx.listener(
+                                        move |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                            let value = !online;
+                                            state.update_selected_cheat_game(cx, |entry| {
+                                                entry.online = value;
+                                            });
+                                        },
+                                    ))
+                                    .child(if online {
+                                        "Network: Online (sandbox allows network)"
+                                    } else {
+                                        "Network: Offline sandbox"
+                                    }),
+                            )
+                            .child(
+                                gpui::div()
+                                    .id("cheats-raw-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_3()
+                                    .py(px(6.))
+                                    .rounded_md()
+                                    .bg(rgb(surface_alt()))
+                                    .border_1()
+                                    .border_color(rgb(if raw { accent() } else { border() }))
+                                    .text_xs()
+                                    .text_color(rgb(text_secondary()))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(border())))
+                                    .on_click(cx.listener(
+                                        move |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                            let value = !raw;
+                                            state.update_selected_cheat_game(cx, |entry| {
+                                                entry.raw = value;
+                                            });
+                                        },
+                                    ))
+                                    .child(if raw {
+                                        "Mode: Raw (no bubblewrap)"
+                                    } else {
+                                        "Mode: Bubblewrap sandbox"
+                                    }),
+                            ),
+                    );
+                    // Bubblewrap sandbox option toggles.
+                    let bwrap_rows: [(&'static str, &'static str, &'static str); 9] = [
+                        (
+                            "writable_home",
+                            "Writable home (~) — bind the whole home folder read-write",
+                            "Adds --bind $HOME $HOME inside the sandbox. The game can read and write files anywhere in your home folder (saves, configs, shared mods) instead of only the game folder, Wine prefix, and standard umu caches. Convenient, but it gives the game much more access to your files — leave it off unless a game needs it.",
+                        ),
+                        (
+                            "share_tmp",
+                            "Share host /tmp — bind host /tmp instead of a private tmpfs",
+                            "Replaces bubblewrap's private temporary filesystem (--tmpfs /tmp) with a read-write bind of the host /tmp. Use it if a launcher or helper needs to exchange files through /tmp with another program; otherwise keep it off for a clean isolated temp folder.",
+                        ),
+                        (
+                            "x11",
+                            "X11 socket — bind /tmp/.X11-unix for X11 games",
+                            "Read-only binds /tmp/.X11-unix so X11 apps (and Wine/Proton games) can connect to your X server and open a window. Needed for almost every game; turn it off only for a pure Wayland setup that should have no X11 access.",
+                        ),
+                        (
+                            "runtime",
+                            "Wayland / Pulse / D-Bus runtime — bind XDG_RUNTIME_DIR",
+                            "Binds $XDG_RUNTIME_DIR (usually /run/user/<uid>) into the sandbox. This is where Wayland sockets, PulseAudio/PipeWire audio, and the session D-Bus socket live. Most games need this for audio, display, or controller support.",
+                        ),
+                        (
+                            "unshare_pid",
+                            "Isolate PID namespace (--unshare-pid)",
+                            "Gives the game its own PID namespace, so processes inside the sandbox only see themselves and their children, not other programs on your system. Good isolation; disable only if a launcher needs to inspect host processes.",
+                        ),
+                        (
+                            "new_session",
+                            "Start new session (--new-session)",
+                            "Passes --new-session to bubblewrap, giving the sandboxed process a fresh session detached from Mima's terminal (no controlling TTY). Prevents the game from reading/writing your terminal; disable if an unusual launcher misbehaves.",
+                        ),
+                        (
+                            "die_with_parent",
+                            "Die with parent (--die-with-parent)",
+                            "If Mima exits or crashes, bubblewrap automatically kills the sandboxed game and its children instead of leaving it running in the background. Keep on unless you deliberately want the game to outlive Mima.",
+                        ),
+                        (
+                            "unshare_ipc",
+                            "Isolate System V IPC (--unshare-ipc)",
+                            "Gives the sandbox its own System V IPC namespace: separate shared-memory segments, semaphores, and message queues. The game cannot see or attach to IPC objects owned by other programs. Most games work with it on; some older Wine/Proton or multi-process games may need it off.",
+                        ),
+                        (
+                            "unshare_uts",
+                            "Isolate hostname / UTS (--unshare-uts)",
+                            "Gives the game its own UTS namespace with a private hostname/domain name, so it cannot see or change the host's hostname. It is mostly harmless extra isolation; rarely needed, but very few games are affected.",
+                        ),
+                    ];
+                    let mut bwrap_opts = gpui::div()
+                        .id("cheats-bwrap-options")
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .w_full()
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(surface_alt()))
+                        .border_1()
+                        .border_color(rgb(border()))
+                        .child(
+                            gpui::div()
+                                .px_1()
+                                .pb_1()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(text_faint()))
+                                .child("BUBBLEWRAP OPTIONS"),
+                        );
+                    for (key, label, tip) in bwrap_rows {
+                        let active = match key {
+                            "writable_home" => selected_entry
+                                .as_ref()
+                                .map(|e| e.bw_writable_home)
+                                .unwrap_or(false),
+                            "share_tmp" => selected_entry
+                                .as_ref()
+                                .map(|e| e.bw_share_tmp)
+                                .unwrap_or(false),
+                            "x11" => selected_entry.as_ref().map(|e| e.bw_x11).unwrap_or(true),
+                            "runtime" => selected_entry
+                                .as_ref()
+                                .map(|e| e.bw_runtime)
+                                .unwrap_or(true),
+                            "unshare_pid" => selected_entry
+                                .as_ref()
+                                .map(|e| e.bw_unshare_pid)
+                                .unwrap_or(true),
+                            "new_session" => selected_entry
+                                .as_ref()
+                                .map(|e| e.bw_new_session)
+                                .unwrap_or(true),
+                            "die_with_parent" => selected_entry
+                                .as_ref()
+                                .map(|e| e.bw_die_with_parent)
+                                .unwrap_or(true),
+                            "unshare_ipc" => selected_entry
+                                .as_ref()
+                                .map(|e| e.bw_unshare_ipc)
+                                .unwrap_or(false),
+                            "unshare_uts" => selected_entry
+                                .as_ref()
+                                .map(|e| e.bw_unshare_uts)
+                                .unwrap_or(false),
+                            _ => false,
+                        };
+                        bwrap_opts = bwrap_opts.child(
+                            gpui::div()
+                                .id(gpui::SharedString::new(format!(
+                                    "cheats-bwrap-option:{key}"
+                                )))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .w_full()
+                                .min_w_0()
+                                .px_2()
+                                .py(px(6.))
+                                .rounded_sm()
+                                .bg(rgb(surface_alt()))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(surface())))
+                                .on_click(cx.listener(
+                                    move |state: &mut Self,
+                                          _ev: &gpui::ClickEvent,
+                                          _w,
+                                          cx| {
+                                        state.toggle_cheat_bwrap_option(key, cx);
+                                    },
+                                ))
+                                .tooltip(move |_w, cx| {
+                                    let text = tip.to_string();
+                                    cx.new(move |_| CheatTooltip { text }).into()
+                                })
+                                .child(
+                                    gpui::div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(18.))
+                                        .h(px(18.))
+                                        .flex_shrink_0()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(rgb(if active {
+                                            accent()
+                                        } else {
+                                            border()
+                                        }))
+                                        .bg(rgb(if active { accent() } else { surface() }))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(if active { 0xFFFFFF } else { text_faint() }))
+                                        .child(if active { "✓" } else { "" }),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(rgb(if active {
+                                            text_primary()
+                                        } else {
+                                            text_secondary()
+                                        }))
+                                        .child(label),
+                                ),
+                        );
+                    }
+                    launch_card = launch_card.child(bwrap_opts);
+                    launch_card = launch_card.child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child(".exe runs through umu-run + Proton; .sh/.py/native launchers run directly. Writes log to ~/Games/Prefix/latest.log. Raw mode above ignores bubblewrap options."),
+                    );
+                    if let Some(proc) = &self.cheat_game_process {
+                        launch_card = launch_card.child(
+                            gpui::div()
+                                .text_xs()
+                                .text_color(rgb(text_faint()))
+                                .child(format!(
+                                    "Running: {} (pid {}) — log {}",
+                                    proc.executable,
+                                    proc.pid,
+                                    proc.log_file.display()
+                                )),
+                        );
+                    }
+                }
+                main = main.child(launch_card);
+
+                let cheats = mima_core::cheats::available_cheats(
+                    &selected_root,
+                    self.cheat_selected_engine,
+                );
+                if cheats.is_empty() {
+                    let message = match self.cheat_selected_engine {
+                        EngineId::Kirikiri => "KiriKiri has no generic installable cheats yet. Use the Save Editor hop if this folder contains a KSD/KDT save.",
+                        _ => "Mima didn't recognize an engine with installable cheats in this folder. Games made with RPG Maker MV/MZ or Ren'Py show engine cheats here; the Save Editor still works for supported save files.",
+                    };
+                    main = main.child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .w_full()
+                            .p_5()
+                            .bg(rgb(surface()))
+                            .border_1()
+                            .border_color(rgb(border()))
+                            .rounded_lg()
+                            .child(
+                                gpui::div()
+                                    .text_xl()
+                                    .text_color(rgb(text_faint()))
+                                    .child("🎮"),
+                            )
+                            .child(
+                                gpui::div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(text_secondary()))
+                                    .child("No installable cheats for this engine"),
+                            )
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(text_faint()))
+                                    .text_center()
+                                    .child(message),
+                            ),
+                    );
+                } else {
+                    main = main.child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .w_full()
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(text_faint()))
+                                    .child(format!("INSTALLABLE CHEATS · {}", engine_label)),
+                            )
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(text_faint()))
+                                    .child("Restart the game after installing or uninstalling."),
+                            ),
+                    );
+                    for cheat in cheats {
+                        let installed = cheat.installed;
+                        let action_id = cheat.id.to_string();
+                        let card = gpui::div()
+                            .flex()
+                            .items_start()
+                            .gap_3()
+                            .w_full()
+                            .p_4()
+                            .bg(rgb(surface()))
+                            .border_1()
+                            .border_color(if installed {
+                                rgb(accent())
+                            } else {
+                                rgb(border())
+                            })
+                            .rounded_lg()
+                            .child(
+                                gpui::div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        gpui::div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w_0()
+                                            .child(
+                                                gpui::div()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(rgb(text_primary()))
+                                                    .child(cheat.title.to_string()),
+                                            )
+                                            .child(
+                                                gpui::div()
+                                                    .px_2()
+                                                    .py(px(1.))
+                                                    .rounded_full()
+                                                    .bg(rgb(surface_alt()))
+                                                    .border_1()
+                                                    .border_color(rgb(border_soft()))
+                                                    .text_xs()
+                                                    .text_color(if installed {
+                                                        rgb(accent())
+                                                    } else {
+                                                        rgb(text_faint())
+                                                    })
+                                                    .child(if installed {
+                                                        "Installed"
+                                                    } else {
+                                                        "Not installed"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        gpui::div()
+                                            .text_xs()
+                                            .text_color(rgb(text_secondary()))
+                                            .child(cheat.description.to_string()),
+                                    )
+                                    .child(
+                                        gpui::div()
+                                            .text_xs()
+                                            .text_color(rgb(text_faint()))
+                                            .child(cheat.note.to_string()),
+                                    ),
+                            )
+                            .child(
+                                gpui::div()
+                                    .id(gpui::SharedString::new(format!(
+                                        "cheat-toggle:{}",
+                                        cheat.id
+                                    )))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .px_4()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(if installed {
+                                        rgb(surface_alt())
+                                    } else {
+                                        rgb(accent())
+                                    })
+                                    .border_1()
+                                    .border_color(if installed {
+                                        rgb(border())
+                                    } else {
+                                        rgb(accent())
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if installed {
+                                        rgb(text_secondary())
+                                    } else {
+                                        rgb(0xFFFFFF)
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| {
+                                        if installed {
+                                            s.bg(rgb(border()))
+                                        } else {
+                                            s.opacity(0.9)
+                                        }
+                                    })
+                                    .on_click(cx.listener(
+                                        move |state: &mut Self,
+                                              _ev: &gpui::ClickEvent,
+                                              _w,
+                                              cx| {
+                                            state.set_cheat_installed(
+                                                action_id.clone(),
+                                                !installed,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child(if installed { "Uninstall" } else { "Install" }),
+                            );
+                        main = main.child(card);
+                    }
+                }
+            }
+        } else {
+            main = main.child(
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .w_full()
+                    .py_16()
+                    .bg(rgb(surface()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .rounded_lg()
+                    .child(
+                        gpui::div()
+                            .text_2xl()
+                            .text_color(rgb(text_faint()))
+                            .child("🎮"),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(text_primary()))
+                            .child("No game selected"),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_sm()
+                            .text_color(rgb(text_faint()))
+                            .child("Click Add game in the sidebar and choose a game folder. Mima detects its engine and lists installable cheats."),
+                    ),
+            );
+        }
+
+        page = page.child(
+            gpui::div()
+                .flex()
+                .gap_4()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .child(sidebar)
+                .child(main),
+        );
+        page
+    }
+
+    /// Save Editor page: file actions, filters (key/value/type), and editable
+    /// value rows (bool toggles, number/string text fields).
+    fn render_save_editor(
+        &self,
+        w: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> gpui::Div {
+        let has_save = self.save_loaded.is_some();
+        let path_label = self
+            .save_path
+            .clone()
+            .unwrap_or_else(|| "No save loaded".into());
+        let dirty_count = self.save_rows.iter().filter(|r| r.dirty).count();
+        let save_modified = dirty_count > 0 || self.save_tree_dirty;
+
+        let mut page = gpui::div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w_full()
+            .min_w_0()
+            .h_full()
+            .min_h_0();
+
+        // Header with icon, description, and actions
+        page = page.child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .w_full()
+                .child(
+                    gpui::div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            gpui::img("assets/svgs/floppy-pencil.svg@34")
+                                .w(px(34.))
+                                .h(px(34.))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            gpui::div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .min_w_0()
+                                .child(
+                                    gpui::div()
+                                        .text_2xl()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(text_primary()))
+                                        .child("Save Editor"),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .text_sm()
+                                        .text_color(rgb(text_secondary()))
+                                        .child(
+                                            "Edit booleans, numbers and strings in JSON/SAV, KiriKiri (KSD/KDT), RPG Maker MV (RPGSAVE), Ren'Py (SAVE / persistent), or OpenBOR (SAV, S00+, HI, CFG) save data. Saving writes back to the same file, preserves unrelated data and formatting, and keeps a .bak backup.",
+                                        ),
+                                ),
+                        ),
+                )
+                .child(
+                    gpui::div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .child(
+                            gpui::div()
+                                .id("save-choose-btn")
+                                .flex()
+                                .items_center()
+                                .px_3()
+                                .py_2()
+                                .bg(rgb(surface_alt()))
+                                .border_1()
+                                .border_color(rgb(border()))
+                                .rounded_md()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(text_primary()))
+                                .hover(|s| s.bg(rgb(border())))
+                                .on_click(cx.listener(|state: &mut Self, _ev, _w, cx| {
+                                    state.open_save_browser(cx);
+                                }))
+                                .child("Choose save…"),
+                        )
+                        .child(
+                            gpui::div()
+                                .id("save-write-btn")
+                                .flex()
+                                .items_center()
+                                .px_4()
+                                .py_2()
+                                .bg(rgb(accent()))
+                                .rounded_md()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(0xFFFFFF))
+                                .opacity(if has_save { 1.0 } else { 0.45 })
+                                .hover(move |s| if has_save { s.opacity(0.9) } else { s })
+                                .on_click(cx.listener(|state: &mut Self, _ev, _w, cx| {
+                                    state.save_save_edits(cx);
+                                }))
+                                .child("Save changes"),
+                        ),
+                ),
+        );
+
+        if !has_save {
+            let mut empty = gpui::div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .py_8()
+                .bg(rgb(surface()))
+                .border_1()
+                .border_color(rgb(border()))
+                .rounded_lg()
+                .child(
+                    gpui::div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(64.))
+                        .h(px(64.))
+                        .rounded_full()
+                        .bg(rgb(surface_alt()))
+                        .child(
+                            gpui::img("assets/svgs/floppy-pencil.svg@40")
+                                .w(px(40.))
+                                .h(px(40.)),
+                        ),
+                )
+                .child(
+                    gpui::div()
+                        .text_lg()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(text_secondary()))
+                        .child("No save loaded"),
+                )
+                .child(
+                    gpui::div()
+                        .text_sm()
+                        .text_color(rgb(text_faint()))
+                        .child(
+                            "Open a JSON/SAV, KiriKiri KSD/KDT, RPG Maker MV RPGSAVE, Ren'Py SAVE / persistent, or OpenBOR save to edit its values.",
+                        ),
+                )
+                .child(
+                    gpui::div()
+                        .id("save-choose-empty-btn")
+                        .flex()
+                        .items_center()
+                        .px_4()
+                        .py_2()
+                        .bg(rgb(accent()))
+                        .rounded_md()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(0xFFFFFF))
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(|state: &mut Self, _ev, _w, cx| {
+                            state.open_save_browser(cx);
+                        }))
+                        .child("Choose save…"),
+                );
+
+            let recent_folders: Vec<String> = self
+                .save_history
+                .recent_folders
+                .iter()
+                .filter(|p| std::path::Path::new(p).is_dir())
+                .cloned()
+                .collect();
+            let recent_files: Vec<String> = self
+                .save_history
+                .recent_files
+                .iter()
+                .filter(|p| std::path::Path::new(p).is_file())
+                .cloned()
+                .collect();
+            let mut history_panel = gpui::div()
+                .id("save-empty-history")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .w(px(620.))
+                .max_w_full()
+                .max_h(px(220.))
+                .overflow_y_scroll();
+            if recent_folders.is_empty() && recent_files.is_empty() {
+                history_panel = history_panel.child(
+                    gpui::div()
+                        .w_full()
+                        .py_1()
+                        .text_center()
+                        .text_xs()
+                        .text_color(rgb(text_faint()))
+                        .child("Recent saves and folders will appear here."),
+                );
+            } else {
+                history_panel = history_panel.child(
+                    gpui::div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .px_1()
+                        .child(
+                            gpui::div()
+                                .flex_1()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(text_faint()))
+                                .child("RECENT"),
+                        )
+                        .child(
+                            gpui::div()
+                                .id("save-history-clear")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .text_xs()
+                                .text_color(rgb(text_secondary()))
+                                .hover(|s| s.bg(rgb(surface_alt())))
+                                .on_click(cx.listener(
+                                    |state: &mut Self, _ev, _w, cx| {
+                                        state.clear_save_history(cx);
+                                    },
+                                ))
+                                .child("Clear"),
+                        ),
+                );
+                if !recent_folders.is_empty() {
+                    history_panel = history_panel.child(
+                        gpui::div()
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child("Folders"),
+                    );
+                    for path in recent_folders {
+                        let path_click = path.clone();
+                        let name = std::path::Path::new(&path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| path.clone());
+                        history_panel = history_panel.child(
+                            gpui::div()
+                                .id(gpui::SharedString::new(format!(
+                                    "save-history-folder:{path}"
+                                )))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .w_full()
+                                .min_w_0()
+                                .h(px(42.))
+                                .px_3()
+                                .rounded_md()
+                                .bg(rgb(surface_alt()))
+                                .border_1()
+                                .border_color(rgb(border_soft()))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(border())))
+                                .on_click(cx.listener(
+                                    move |state: &mut Self, _ev, _w, cx| {
+                                        state.open_recent_save_folder(
+                                            path_click.clone(),
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .child(
+                                    gpui::img("assets/svgs/folder-open.svg@16")
+                                        .w(px(16.))
+                                        .h(px(16.))
+                                        .flex_shrink_0(),
+                                )
+                                .child(save_row_key_canvas(
+                                    &name,
+                                    &path,
+                                    rgb(text_faint()),
+                                )),
+                        );
+                    }
+                }
+                if !recent_files.is_empty() {
+                    history_panel = history_panel.child(
+                        gpui::div()
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child("Saves"),
+                    );
+                    for path in recent_files {
+                        let path_click = path.clone();
+                        let name = std::path::Path::new(&path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| path.clone());
+                        history_panel = history_panel.child(
+                            gpui::div()
+                                .id(gpui::SharedString::new(format!(
+                                    "save-history-file:{path}"
+                                )))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .w_full()
+                                .min_w_0()
+                                .h(px(42.))
+                                .px_3()
+                                .rounded_md()
+                                .bg(rgb(surface_alt()))
+                                .border_1()
+                                .border_color(rgb(border_soft()))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(border())))
+                                .on_click(cx.listener(
+                                    move |state: &mut Self, _ev, _w, cx| {
+                                        state.request_load_save(
+                                            path_click.clone(),
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .child(
+                                    gpui::img("assets/svgs/floppy-base.svg@16")
+                                        .w(px(16.))
+                                        .h(px(16.))
+                                        .flex_shrink_0(),
+                                )
+                                .child(save_row_key_canvas(
+                                    &name,
+                                    &path,
+                                    rgb(text_faint()),
+                                )),
+                        );
+                    }
+                }
+            }
+            empty = empty
+                .child(gpui::div().h(px(2.)))
+                .child(history_panel);
+            page = page.child(empty);
+            if self.save_tree.is_some() {
+                let sidebar = self.render_save_tree(cx);
+                return gpui::div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .justify_center()
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .gap_4()
+                            .w_full()
+                            .max_w(px(1260.))
+                            .h_full()
+                            .min_h_0()
+                            .child(sidebar)
+                            .child(
+                                gpui::div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .min_h_0()
+                                    .child(page),
+                            ),
+                    );
+            }
+            return gpui::div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .justify_center()
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .max_w(px(1180.))
+                        .h_full()
+                        .min_h_0()
+                        .child(page),
+                );
+        }
+
+        // File path bar
+        let mut path_bar = gpui::div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .px_3()
+            .py_2()
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_md()
+            .child(
+                gpui::div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(text_faint()))
+                    .child("FILE"),
+            )
+            .child(
+                gpui::div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(rgb(text_secondary()))
+                    .cjk_font_for(&path_label)
+                    .child(path_label.clone()),
+            );
+        if save_modified {
+            let label = if dirty_count > 0 {
+                format!("{dirty_count} unsaved")
+            } else {
+                "unsaved changes".to_string()
+            };
+            path_bar = path_bar.child(
+                gpui::div()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(accent()))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(0xFFFFFF))
+                    .child(label),
+            );
+        }
+        page = page.child(path_bar);
+
+        let total = self.save_rows.len();
+        let bools = self
+            .save_rows
+            .iter()
+            .filter(|r| r.entry.kind == mima_core::SaveKind::Bool)
+            .count();
+        let ints = self
+            .save_rows
+            .iter()
+            .filter(|r| r.entry.kind == mima_core::SaveKind::Int)
+            .count();
+        let floats = self
+            .save_rows
+            .iter()
+            .filter(|r| r.entry.kind == mima_core::SaveKind::Float)
+            .count();
+        let strs = total - bools - ints - floats;
+
+        let kind_filter = self.save_kind_filter;
+        let name_lc = self.save_filter.to_lowercase();
+        let value_lc = self.save_value_filter.to_lowercase();
+        let visible_indices: Vec<usize> = self
+            .save_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| save_row_matches(row, kind_filter, &name_lc, &value_lc))
+            .map(|(idx, _)| idx)
+            .collect();
+        let visible_count = visible_indices.len();
+        let filters_active = !name_lc.is_empty()
+            || !value_lc.is_empty()
+            || kind_filter != SaveKindFilter::All;
+        let nested_active = self.save_nested_view && !filters_active;
+        let scope_view = if nested_active {
+            self.save_loaded.as_ref().map(|loaded| {
+                build_save_scope_view(
+                    &loaded.root,
+                    &self.save_rows,
+                    &self.save_scope,
+                    &loaded.format,
+                )
+            })
+        } else {
+            None
+        };
+        let scope_leaf_count = scope_view
+            .as_ref()
+            .map(|v| v.leaf_count)
+            .unwrap_or(visible_count);
+        let nested_has_containers = scope_view
+            .as_ref()
+            .map(|v| {
+                v.rows
+                    .iter()
+                    .any(|r| matches!(r, SaveListRow::Container(_)))
+            })
+            .unwrap_or(false);
+
+        let name_focused = self.save_filter_focus.is_focused(w);
+        let value_focused = self.save_value_filter_focus.is_focused(w);
+
+        let filter_top = gpui::div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .child(save_filter_input(
+                "save-filter-input",
+                &self.save_filter,
+                &self.save_filter_edit,
+                "Search keys…",
+                &self.save_filter_focus,
+                name_focused,
+                SaveFilterField::Name,
+                cx,
+            ))
+            .child(save_filter_input(
+                "save-value-filter-input",
+                &self.save_value_filter,
+                &self.save_value_filter_edit,
+                "Search values…",
+                &self.save_value_filter_focus,
+                value_focused,
+                SaveFilterField::Value,
+                cx,
+            ));
+
+        let mut filter_bottom = gpui::div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .child(
+                gpui::div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(text_faint()))
+                    .child("TYPE"),
+            );
+
+        let kind_chips = [
+            (SaveKindFilter::All, "All", total),
+            (SaveKindFilter::Bool, "Bool", bools),
+            (SaveKindFilter::Int, "Int", ints),
+            (SaveKindFilter::Float, "Float", floats),
+            (SaveKindFilter::Str, "Text", strs),
+        ];
+        for (ki, (filter, label, count)) in kind_chips.into_iter().enumerate() {
+            let active = kind_filter == filter;
+            filter_bottom = filter_bottom.child(
+                gpui::div()
+                    .id(("save-kind-filter", ki))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .bg(if active {
+                        rgb(accent())
+                    } else {
+                        rgb(surface_alt())
+                    })
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if active {
+                        rgb(0xFFFFFF)
+                    } else {
+                        rgb(text_secondary())
+                    })
+                    .hover(move |s| if active { s.opacity(0.9) } else { s.bg(rgb(border())) })
+                    .on_click(cx.listener(
+                        move |state: &mut Self, _ev, _w, cx| {
+                            state.save_kind_filter = filter;
+                            state.save_scroll = gpui::UniformListScrollHandle::new();
+                            cx.notify();
+                        },
+                    ))
+                    .child(label)
+                    .child(gpui::div().opacity(0.75).child(count.to_string())),
+            );
+        }
+        filter_bottom = filter_bottom.child(gpui::div().flex_1());
+        if filters_active {
+            filter_bottom = filter_bottom.child(
+                gpui::div()
+                    .id("save-clear-filters")
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(accent()))
+                    .hover(|s| s.bg(rgb(surface_alt())))
+                    .on_click(cx.listener(|state: &mut Self, _ev, _w, cx| {
+                        state.save_filter.clear();
+                        state.save_filter_edit.reset("");
+                        state.save_value_filter.clear();
+                        state.save_value_filter_edit.reset("");
+                        state.save_kind_filter = SaveKindFilter::All;
+                        state.save_scroll = gpui::UniformListScrollHandle::new();
+                        cx.notify();
+                    }))
+                    .child("Clear filters"),
+            );
+        }
+        if !filters_active {
+            filter_bottom = filter_bottom.child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        gpui::div()
+                            .id("save-view-nested")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(if nested_active {
+                                rgb(accent())
+                            } else {
+                                rgb(surface_alt())
+                            })
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if nested_active {
+                                rgb(0xFFFFFF)
+                            } else {
+                                rgb(text_secondary())
+                            })
+                            .hover(move |s| {
+                                if nested_active {
+                                    s.opacity(0.9)
+                                } else {
+                                    s.bg(rgb(border()))
+                                }
+                            })
+                            .on_click(cx.listener(
+                                move |state: &mut Self, _ev, _w, cx| {
+                                    state.save_nested_view = true;
+                                    state.save_scroll =
+                                        gpui::UniformListScrollHandle::new();
+                                    cx.notify();
+                                },
+                            ))
+                            .child("Nested"),
+                    )
+                    .child(
+                        gpui::div()
+                            .id("save-view-flat")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(if !nested_active {
+                                rgb(accent())
+                            } else {
+                                rgb(surface_alt())
+                            })
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if !nested_active {
+                                rgb(0xFFFFFF)
+                            } else {
+                                rgb(text_secondary())
+                            })
+                            .hover(move |s| {
+                                if !nested_active {
+                                    s.opacity(0.9)
+                                } else {
+                                    s.bg(rgb(border()))
+                                }
+                            })
+                            .on_click(cx.listener(
+                                move |state: &mut Self, _ev, _w, cx| {
+                                    state.save_nested_view = false;
+                                    state.save_scroll =
+                                        gpui::UniformListScrollHandle::new();
+                                    cx.notify();
+                                },
+                            ))
+                            .child("Flat"),
+                    ),
+            );
+        }
+        let showing_text = if nested_active {
+            if scope_leaf_count == total {
+                format!("{total} fields")
+            } else {
+                format!("{scope_leaf_count} of {total} fields")
+            }
+        } else {
+            format!("Showing {visible_count} of {total}")
+        };
+        filter_bottom = filter_bottom.child(
+            gpui::div()
+                .text_xs()
+                .text_color(rgb(text_faint()))
+                .child(showing_text),
+        );
+
+        page = page.child(
+            gpui::div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .w_full()
+                .px_4()
+                .py_3()
+                .bg(rgb(surface()))
+                .border_1()
+                .border_color(rgb(border()))
+                .rounded_lg()
+                .child(filter_top)
+                .child(filter_bottom),
+        );
+
+        if nested_active {
+            let root_label = self
+                .save_path
+                .as_deref()
+                .and_then(|p| std::path::Path::new(p).file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Save root".to_string());
+            let at_root = self.save_scope.is_empty();
+            let mut crumbs = gpui::div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .px_3()
+                .py_2()
+                .bg(rgb(surface()))
+                .border_1()
+                .border_color(rgb(border()))
+                .rounded_md()
+                .child(
+                    gpui::div()
+                        .id("save-scope-root")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(if at_root {
+                            rgb(surface_alt())
+                        } else {
+                            rgb(surface())
+                        })
+                        .text_sm()
+                        .font_weight(if at_root {
+                            gpui::FontWeight::MEDIUM
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if at_root {
+                            rgb(text_primary())
+                        } else {
+                            rgb(text_secondary())
+                        })
+                        .hover(|s| s.bg(rgb(surface_alt())))
+                        .on_click(cx.listener(
+                            |state: &mut Self, _ev, _w, cx| {
+                                if !state.save_scope.is_empty() {
+                                    state.save_scope.clear();
+                                    state.save_scroll =
+                                        gpui::UniformListScrollHandle::new();
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                        .child(root_label),
+                );
+            for (i, seg) in self.save_scope.iter().enumerate() {
+                let prefix = self.save_scope[..=i].to_vec();
+                let is_current = i + 1 == self.save_scope.len();
+                let seg_label = scope_segment_label(seg);
+                crumbs = crumbs
+                    .child(
+                        gpui::div()
+                            .text_color(rgb(text_faint()))
+                            .child("›"),
+                    )
+                    .child(
+                        gpui::div()
+                            .id(("save-scope-crumb", i))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(if is_current {
+                                rgb(surface_alt())
+                            } else {
+                                rgb(surface())
+                            })
+                            .text_sm()
+                            .font_weight(if is_current {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if is_current {
+                                rgb(text_primary())
+                            } else {
+                                rgb(text_secondary())
+                            })
+                            .hover(|s| s.bg(rgb(surface_alt())))
+                            .on_click(cx.listener(
+                                move |state: &mut Self, _ev, _w, cx| {
+                                    state.save_scope = prefix.clone();
+                                    state.save_scroll =
+                                        gpui::UniformListScrollHandle::new();
+                                    cx.notify();
+                                },
+                            ))
+                            .child(seg_label),
+                    );
+            }
+            crumbs = crumbs.child(gpui::div().flex_1());
+            let scope_add_kind = self
+                .save_loaded
+                .as_ref()
+                .and_then(|loaded| {
+                    mima_core::save_value_at(&loaded.root, &self.save_scope)
+                })
+                .and_then(|v| match v {
+                    Value::Array(_) => Some(true),
+                    Value::Object(_) => Some(false),
+                    _ => None,
+                });
+            if let Some(is_array_scope) = scope_add_kind {
+                crumbs = crumbs.child(
+                    gpui::div()
+                        .id("save-scope-add")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(accent()))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(0xFFFFFF))
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(
+                            move |state: &mut Self, _ev, w, cx| {
+                                state.open_save_add_modal(w, cx);
+                            },
+                        ))
+                        .child(if is_array_scope {
+                            "+ Add item"
+                        } else {
+                            "+ Add field"
+                        }),
+                );
+            }
+            if !self.save_scope.is_empty() {
+                let parent = self.save_scope
+                    [..self.save_scope.len().saturating_sub(1)]
+                    .to_vec();
+                crumbs = crumbs.child(
+                    gpui::div()
+                        .id("save-scope-up")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(surface_alt()))
+                        .border_1()
+                        .border_color(rgb(border()))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(text_secondary()))
+                        .hover(|s| s.bg(rgb(border())))
+                        .on_click(cx.listener(
+                            move |state: &mut Self, _ev, _w, cx| {
+                                state.save_scope = parent.clone();
+                                state.save_scroll =
+                                    gpui::UniformListScrollHandle::new();
+                                cx.notify();
+                            },
+                        ))
+                        .child("↑ Up"),
+                );
+            } else if nested_has_containers {
+                crumbs = crumbs.child(
+                    gpui::div()
+                        .text_xs()
+                        .text_color(rgb(text_faint()))
+                        .child("Click an object or array to open it"),
+                );
+            }
+            page = page.child(crumbs);
+        }
+
+        let header = gpui::div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py_2()
+            .w_full()
+            .bg(rgb(surface_alt()))
+            .border_b_1()
+            .border_color(rgb(border_soft()))
+            .child(
+                gpui::div()
+                    .flex_1()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(text_faint()))
+                    .child("KEY"),
+            )
+            .child(
+                gpui::div()
+                    .w(px(84.))
+                    .flex()
+                    .justify_center()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(text_faint()))
+                    .child("TYPE"),
+            )
+            .child(
+                gpui::div()
+                    .w(px(300.))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(text_faint()))
+                    .child("VALUE"),
+            );
+
+        let mut list_panel = gpui::div()
+            .id("save-editor-list-panel")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_lg()
+            .overflow_hidden()
+            .child(header);
+
+        let list_rows: Vec<SaveListRow> = if let Some(view) = &scope_view {
+            view.rows.clone()
+        } else {
+            visible_indices
+                .into_iter()
+                .map(|idx| SaveListRow::Leaf {
+                    idx,
+                    label: self.save_rows[idx].entry.display.clone(),
+                })
+                .collect()
+        };
+        if list_rows.is_empty() {
+            list_panel = list_panel.child(
+                gpui::div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .py_10()
+                    .text_sm()
+                    .text_color(rgb(text_faint()))
+                    .child(if total == 0 {
+                        "No editable values in this save."
+                    } else if nested_active {
+                        "No editable values at this level."
+                    } else {
+                        "No keys match the current filters."
+                    }),
+            );
+        } else {
+            let rows = std::sync::Arc::new(list_rows);
+            let weak = cx.entity().downgrade();
+            let list = gpui::uniform_list(
+                "save-editor-list",
+                rows.len(),
+                move |range, w, cx: &mut App| {
+                    let rows = rows.clone();
+                    let Some(entity) = weak.upgrade() else {
+                        return Vec::new();
+                    };
+                    let state = entity.read(cx);
+                    range
+                        .map(|vi| match &rows[vi] {
+                            SaveListRow::Container(container) => {
+                                let weak_open = weak.clone();
+                                let path = container.path.clone();
+                                gpui::div()
+                                    .id(gpui::SharedString::new(format!(
+                                        "save-scope-row:{}",
+                                        save_path_display(&path)
+                                    )))
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .px_4()
+                                    .py_1()
+                                    .h(px(52.))
+                                    .w_full()
+                                    .min_w_0()
+                                    .border_b_1()
+                                    .border_color(rgb(border_soft()))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(surface_alt())))
+                                    .on_click(move |_ev: &gpui::ClickEvent,
+                                                   _w: &mut gpui::Window,
+                                                   cx: &mut App| {
+                                        let _ = weak_open.update(
+                                            cx,
+                                            |state: &mut AppState, cx| {
+                                                state.save_scope = path.clone();
+                                                state.save_scroll =
+                                                    gpui::UniformListScrollHandle::new();
+                                                cx.notify();
+                                            },
+                                        );
+                                    })
+                                    .child(
+                                        gpui::img("assets/svgs/folder-open.svg@16")
+                                            .w(px(16.))
+                                            .h(px(16.))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(save_row_key_canvas(
+                                        &container.title,
+                                        &container.subline,
+                                        rgb(text_faint()),
+                                    ))
+                                    .child(
+                                        gpui::div()
+                                            .w(px(84.))
+                                            .flex()
+                                            .justify_center()
+                                            .child(
+                                                gpui::div()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded_sm()
+                                                    .bg(rgb(surface_alt()))
+                                                    .text_xs()
+                                                    .font_weight(
+                                                        gpui::FontWeight::MEDIUM,
+                                                    )
+                                                    .text_color(rgb(text_faint()))
+                                                    .child(container.kind_label),
+                                            ),
+                                    )
+                                    .child(
+                                        gpui::div()
+                                            .w(px(300.))
+                                            .text_sm()
+                                            .text_color(rgb(accent()))
+                                            .child(container.count_text.clone()),
+                                    )
+                                    .into_any_element()
+                            }
+                            SaveListRow::Leaf { idx, label } => {
+                                let idx = *idx;
+                                let label = label.clone();
+                                let row = &state.save_rows[idx];
+                                let kind = row.entry.kind;
+                            let row_key = mima_core::save_entry_template(&row.entry);
+                            let (sub_line, sub_color) =
+                                match state.save_knowledge.get(&row_key) {
+                                    Some(k) => {
+                                        let note = k.note.trim();
+                                        if !note.is_empty() {
+                                            (format!("✎ {note}"), accent())
+                                        } else if k.explained_at.is_some() {
+                                            if k.stale {
+                                                (
+                                                    "AI guess outdated — re-explain"
+                                                        .to_string(),
+                                                    yellow(),
+                                                )
+                                            } else if let Some(m) = k.meanings.first() {
+                                                (
+                                                    format!(
+                                                        "AI guess ({}): {}",
+                                                        m.confidence, m.label
+                                                    ),
+                                                    text_secondary(),
+                                                )
+                                            } else {
+                                                (
+                                                    "AI: not enough context to guess"
+                                                        .to_string(),
+                                                    text_faint(),
+                                                )
+                                            }
+                                        } else {
+                                            (String::new(), text_faint())
+                                        }
+                                    }
+                                    None => (String::new(), text_faint()),
+                                };
+                            let (type_label, type_color) = match kind {
+                                mima_core::SaveKind::Bool => ("bool", green()),
+                                mima_core::SaveKind::Int => ("int", accent()),
+                                mima_core::SaveKind::Float => ("float", yellow()),
+                                mima_core::SaveKind::Str => ("text", text_secondary()),
+                            };
+
+                            let value_cell: gpui::AnyElement = match kind {
+                                mima_core::SaveKind::Bool => {
+                                    let weak_click = weak.clone();
+                                    gpui::div()
+                                        .w(px(300.))
+                                        .flex()
+                                        .justify_start()
+                                        .child(
+                                            gpui::div()
+                                                .id(("save-bool", idx))
+                                                .min_w(px(86.))
+                                                .flex()
+                                                .justify_center()
+                                                .px_3()
+                                                .py_1()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .bg(if row.bool_value {
+                                                    rgb(accent())
+                                                } else {
+                                                    rgb(surface_alt())
+                                                })
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(if row.bool_value {
+                                                    rgb(0xFFFFFF)
+                                                } else {
+                                                    rgb(text_secondary())
+                                                })
+                                                .hover(|s| s.opacity(0.85))
+                                                .on_click(move |_ev: &gpui::ClickEvent,
+                                                               _w: &mut gpui::Window,
+                                                               cx: &mut App| {
+                                                    let _ = weak_click.update(
+                                                        cx,
+                                                        |state: &mut AppState, cx| {
+                                                            if let Some(r) =
+                                                                state.save_rows.get_mut(idx)
+                                                            {
+                                                                r.bool_value = !r.bool_value;
+                                                                r.dirty = true;
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    );
+                                                })
+                                                .child(if row.bool_value {
+                                                    "true"
+                                                } else {
+                                                    "false"
+                                                }),
+                                        )
+                                        .into_any_element()
+                                }
+                                _ => {
+                                    let focused = row.focus.is_focused(w);
+                                    let placeholder = if kind == mima_core::SaveKind::Str {
+                                        "(empty)"
+                                    } else {
+                                        ""
+                                    };
+                                    let weak_md = weak.clone();
+                                    let weak_mm = weak.clone();
+                                    let weak_mu = weak.clone();
+                                    let weak_key = weak.clone();
+                                    let mut input = gpui::div()
+                                        .id(("save-input", idx))
+                                        .flex()
+                                        .items_center()
+                                        .w_full()
+                                        .min_w_0()
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(surface_alt()))
+                                        .border_1()
+                                        .border_color(if focused {
+                                            rgb(accent())
+                                        } else {
+                                            rgb(border())
+                                        })
+                                        .text_sm()
+                                        .overflow_hidden()
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            move |ev: &gpui::MouseDownEvent,
+                                                  w: &mut gpui::Window,
+                                                  cx: &mut App| {
+                                                let _ = weak_md.update(
+                                                    cx,
+                                                    |state: &mut AppState, cx| {
+                                                        if let Some(r) =
+                                                            state.save_rows.get_mut(idx)
+                                                        {
+                                                            let index = line_edit_index_at_pos(
+                                                                w,
+                                                                &r.text,
+                                                                &r.edit,
+                                                                ev.position,
+                                                                14.0,
+                                                            );
+                                                            line_edit_begin_click(
+                                                                &mut r.edit,
+                                                                index,
+                                                                ev.modifiers.shift,
+                                                            );
+                                                            r.focus.focus(w);
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                );
+                                            },
+                                        )
+                                        .on_mouse_move(
+                                            move |ev: &gpui::MouseMoveEvent,
+                                                  w: &mut gpui::Window,
+                                                  cx: &mut App| {
+                                                let _ = weak_mm.update(
+                                                    cx,
+                                                    |state: &mut AppState, cx| {
+                                                        if let Some(r) =
+                                                            state.save_rows.get_mut(idx)
+                                                        {
+                                                            if r.edit.dragging {
+                                                                if ev.pressed_button
+                                                                    == Some(
+                                                                        gpui::MouseButton::Left,
+                                                                    )
+                                                                {
+                                                                    let index =
+                                                                        line_edit_index_at_pos(
+                                                                            w,
+                                                                            &r.text,
+                                                                            &r.edit,
+                                                                            ev.position,
+                                                                            14.0,
+                                                                        );
+                                                                    r.edit.cursor = index;
+                                                                } else {
+                                                                    line_edit_end_drag(
+                                                                        &mut r.edit,
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        )
+                                        .on_mouse_up(
+                                            gpui::MouseButton::Left,
+                                            move |_ev: &gpui::MouseUpEvent,
+                                                  _w: &mut gpui::Window,
+                                                  cx: &mut App| {
+                                                let _ = weak_mu.update(
+                                                    cx,
+                                                    |state: &mut AppState, cx| {
+                                                        if let Some(r) =
+                                                            state.save_rows.get_mut(idx)
+                                                        {
+                                                            if r.edit.dragging {
+                                                                line_edit_end_drag(&mut r.edit);
+                                                                cx.notify();
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        )
+                                        .on_key_down(
+                                            move |ev: &gpui::KeyDownEvent,
+                                                  _w: &mut gpui::Window,
+                                                  cx: &mut App| {
+                                                let _ = weak_key.update(
+                                                    cx,
+                                                    |state: &mut AppState, cx| {
+                                                        if state.save_browser.is_some()
+                                                            || state.pending_save_load.is_some()
+                                                            || state.save_field_modal.is_some()
+                                                            || state.save_fields_modal.is_some()
+                                                            || state.save_note_edit.is_some()
+                                                            || state.save_add_modal.is_some()
+                                                            || state.menu.is_some()
+                                                        {
+                                                            return;
+                                                        }
+                                                        let mut wants_save = false;
+                                                        let mut cancelled = false;
+                                                        let mut changed = false;
+                                                        if let Some(row) =
+                                                            state.save_rows.get_mut(idx)
+                                                        {
+                                                            let mode = match kind {
+                                                                mima_core::SaveKind::Int => {
+                                                                    LineEditMode::Int
+                                                                }
+                                                                mima_core::SaveKind::Float => {
+                                                                    LineEditMode::Float
+                                                                }
+                                                                mima_core::SaveKind::Str => {
+                                                                    LineEditMode::Str
+                                                                }
+                                                                mima_core::SaveKind::Bool => {
+                                                                    LineEditMode::Any
+                                                                }
+                                                            };
+                                                            match line_edit_key(
+                                                                &mut row.text,
+                                                                &mut row.edit,
+                                                                ev,
+                                                                mode,
+                                                                cx,
+                                                            ) {
+                                                                LineEditAction::Submitted => {
+                                                                    wants_save = true
+                                                                }
+                                                                LineEditAction::Cancelled => {
+                                                                    cancelled = true
+                                                                }
+                                                                LineEditAction::Edited => {
+                                                                    changed = true
+                                                                }
+                                                                LineEditAction::None => {}
+                                                            }
+                                                        }
+                                                        if cancelled {
+                                                            let restored = state
+                                                                .save_loaded
+                                                                .as_ref()
+                                                                .map(|loaded| {
+                                                                    let row =
+                                                                        &state.save_rows[idx];
+                                                                    mima_core::save_entry_text(
+                                                                        &loaded.root,
+                                                                        &row.entry,
+                                                                    )
+                                                                });
+                                                            if let Some(row) =
+                                                                state.save_rows.get_mut(idx)
+                                                            {
+                                                                if let Some(text) = restored {
+                                                                    row.edit.reset(&text);
+                                                                    row.text = text;
+                                                                }
+                                                                row.dirty = false;
+                                                            }
+                                                        } else if changed {
+                                                            let original = state
+                                                                .save_loaded
+                                                                .as_ref()
+                                                                .map(|loaded| {
+                                                                    let row =
+                                                                        &state.save_rows[idx];
+                                                                    mima_core::save_entry_text(
+                                                                        &loaded.root,
+                                                                        &row.entry,
+                                                                    )
+                                                                });
+                                                            if let Some(row) =
+                                                                state.save_rows.get_mut(idx)
+                                                            {
+                                                                row.dirty = original
+                                                                    .as_deref()
+                                                                    != Some(row.text.as_str());
+                                                            }
+                                                        }
+                                                        if wants_save {
+                                                            state.save_save_edits(cx);
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                );
+                                            },
+                                        )
+                                        .child(line_edit_canvas(
+                                            &row.text,
+                                            &row.edit,
+                                            focused,
+                                            placeholder,
+                                            14.0,
+                                            20.0,
+                                            rgb(text_primary()),
+                                        ));
+                                    input = input.track_focus(&row.focus);
+                                    gpui::div()
+                                        .w(px(300.))
+                                        .child(input)
+                                        .into_any_element()
+                                }
+                            };
+
+                            let weak_menu = weak.clone();
+                            gpui::div()
+                                .id(("save-row", idx))
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .px_4()
+                                .py_1()
+                                .h(px(52.))
+                                .w_full()
+                                .min_w_0()
+                                .border_b_1()
+                                .border_color(rgb(border_soft()))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Right,
+                                    move |ev: &gpui::MouseDownEvent,
+                                          _w: &mut gpui::Window,
+                                          cx: &mut App| {
+                                        let x: f32 = ev.position.x.into();
+                                        let y: f32 = ev.position.y.into();
+                                        let _ = weak_menu.update(
+                                            cx,
+                                            |state: &mut AppState, cx| {
+                                                if state.save_browser.is_some()
+                                                    || state.pending_save_load.is_some()
+                                                    || state.save_field_modal.is_some()
+                                                    || state.save_fields_modal.is_some()
+                                                    || state.save_note_edit.is_some()
+                                                    || state.save_add_modal.is_some()
+                                                {
+                                                    return;
+                                                }
+                                                state.menu = Some(ContextMenuState {
+                                                    target: MenuTarget::SaveKey(
+                                                        row_key.clone(),
+                                                    ),
+                                                    x,
+                                                    y,
+                                                    submenu_open: false,
+                                                });
+                                                cx.notify();
+                                            },
+                                        );
+                                    },
+                                )
+                                .child(
+                                    gpui::div()
+                                        .w(px(6.))
+                                        .h(px(6.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(if row.dirty {
+                                            rgb(accent())
+                                        } else {
+                                            rgb(border())
+                                        }),
+                                )
+                                .child(save_row_key_canvas(
+                                    &label,
+                                    &sub_line,
+                                    rgb(sub_color),
+                                ))
+                                .child(
+                                    gpui::div()
+                                        .w(px(84.))
+                                        .flex()
+                                        .justify_center()
+                                        .child(
+                                            gpui::div()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_sm()
+                                                .bg(rgb(surface_alt()))
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(rgb(type_color))
+                                                .child(type_label),
+                                        ),
+                                )
+                                .child(value_cell)
+                                    .into_any_element()
+                            }
+                        })
+                        .collect()
+                },
+            )
+            .w_full()
+            .h_full()
+            .track_scroll(self.save_scroll.clone());
+            list_panel = list_panel.child(
+                gpui::div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(list),
+            );
+        }
+        page = page.child(list_panel);
+
+        if self.save_tree.is_some() {
+            let sidebar = self.render_save_tree(cx);
+            gpui::div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .justify_center()
+                .child(
+                    gpui::div()
+                        .flex()
+                        .gap_4()
+                        .w_full()
+                        .max_w(px(1260.))
+                        .h_full()
+                        .min_h_0()
+                        .child(sidebar)
+                        .child(page),
+                )
+        } else {
+            gpui::div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .justify_center()
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .max_w(px(1180.))
+                        .h_full()
+                        .min_h_0()
+                        .child(page),
+                )
+        }
     }
 
     fn create_new_project(&mut self, cx: &mut gpui::Context<Self>) {
@@ -1942,6 +12061,28 @@ impl AppState {
         cx.notify();
     }
 
+    /// True when a translation is running for this project, either in this
+    /// window or in another Mima/MCP process sharing its cache.
+    fn project_translation_running(&self, entry: &ProjectEntry) -> bool {
+        if (self.ai_running || self.project_running)
+            && self.game_path.as_deref() == Some(entry.path.as_str())
+        {
+            return true;
+        }
+        if entry.id.is_empty() {
+            return false;
+        }
+        let location = self.settings.cache_target();
+        for loc in [location, location.other()] {
+            if let Some(cache) = cache_path_for(&entry.id, Some(&entry.path), loc) {
+                if mima_core::translation_lock_active(&cache) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// True when another process (the MCP server) is translating this project.
     fn external_translation_running(&self) -> bool {
         if self.translation_lock.is_some() {
@@ -2167,8 +12308,18 @@ impl AppState {
     fn toast(&mut self, kind: ToastKind, message: impl Into<String>, cx: &mut gpui::Context<Self>) {
         self.toast_seq += 1;
         let id = self.toast_seq;
+        let message = message.into();
+        // Long messages marquee once; keep the toast up long enough to read
+        // the scrolled portion instead of timing out mid-scroll.
+        let extra_chars = message.chars().count().saturating_sub(90);
+        let extra_secs = if extra_chars > 0 {
+            ((extra_chars as f32 * 6.8 / 42.0).ceil() as u64 + 2).min(25)
+        } else {
+            0
+        };
+        let timeout = std::time::Duration::from_secs(10 + extra_secs);
         self.toast = Some(Toast {
-            message: message.into(),
+            message,
             kind,
             id,
         });
@@ -2176,9 +12327,7 @@ impl AppState {
         cx.spawn(move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let mut cx = cx.clone();
             async move {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(10))
-                    .await;
+                cx.background_executor().timer(timeout).await;
                 let _ = this.update(&mut cx, |state: &mut Self, cx| {
                     if state.toast.as_ref().map(|t| t.id) == Some(id) {
                         state.toast = None;
@@ -7033,6 +17182,7 @@ impl AppState {
                         .timer(std::time::Duration::from_secs(1))
                         .await;
                     let _ = this.update(&mut cx, |state: &mut Self, cx| {
+                        state.poll_cheat_game_process(cx);
                         // Pick up projects created by the embedded MCP server
                         // (or another Mima instance) without a restart.
                         let projects_mtime = projects_file()
@@ -7046,6 +17196,15 @@ impl AppState {
                                 state.projects = disk;
                                 cx.notify();
                             }
+                        }
+                        let activity: Vec<bool> = state
+                            .projects
+                            .iter()
+                            .map(|entry| state.project_translation_running(entry))
+                            .collect();
+                        if state.project_activity != activity {
+                            state.project_activity = activity;
+                            cx.notify();
                         }
                         // Track MCP-started translation jobs so the editor
                         // header can show live progress and a cancel button.
@@ -7210,11 +17369,10 @@ impl AppState {
     }
 }
 
-// ─── Config (~/.config/Lynnux/Mima) ──────────────────────────────────────
+// ─── Config (~/.config/Mima) ──────────────────────────────────────
 
 fn config_dir() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let dir = PathBuf::from(home).join(".config/Lynnux/Mima");
+    let dir = mima_core::config_dir()?;
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }
@@ -7225,6 +17383,222 @@ fn projects_file() -> Option<PathBuf> {
 
 fn settings_file() -> Option<PathBuf> {
     Some(config_dir()?.join("settings.json"))
+}
+
+fn saves_file() -> Option<PathBuf> {
+    Some(config_dir()?.join("saves.jsonl"))
+}
+
+fn save_history_file() -> Option<PathBuf> {
+    Some(config_dir()?.join("save_history.json"))
+}
+
+const MAX_HISTORY_FILES: usize = 12;
+const MAX_HISTORY_FOLDERS: usize = 8;
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct SaveHistory {
+    #[serde(default)]
+    recent_files: Vec<String>,
+    #[serde(default)]
+    recent_folders: Vec<String>,
+}
+
+impl SaveHistory {
+    fn record_file(&mut self, path: &str) {
+        self.recent_files.retain(|p| p != path);
+        self.recent_files.insert(0, path.to_string());
+        self.recent_files.truncate(MAX_HISTORY_FILES);
+    }
+
+    fn record_folder(&mut self, path: &str) {
+        self.recent_folders.retain(|p| p != path);
+        self.recent_folders.insert(0, path.to_string());
+        self.recent_folders.truncate(MAX_HISTORY_FOLDERS);
+    }
+}
+
+fn normalize_history_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.len() > 1 {
+        trimmed.trim_end_matches('/').to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn load_save_history() -> SaveHistory {
+    let Some(file) = save_history_file() else {
+        return SaveHistory::default();
+    };
+    let mut history: SaveHistory = std::fs::read_to_string(file)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    history.recent_files.retain(|p| !p.trim().is_empty());
+    history.recent_folders.retain(|p| !p.trim().is_empty());
+    history
+}
+
+fn save_save_history(history: &SaveHistory) {
+    let Some(file) = save_history_file() else {
+        return;
+    };
+    if let Ok(json) = serde_json::to_string_pretty(history) {
+        let tmp = file.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &file);
+        }
+    }
+}
+
+/// One game folder remembered by the Cheats tab.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct CheatGameEntry {
+    path: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    engine: String,
+    /// Relative path of the chosen launcher inside the game folder.
+    #[serde(default)]
+    executable: Option<String>,
+    /// LANG/LC_ALL override such as `ja_JP.UTF-8`; None = system locale.
+    #[serde(default)]
+    locale: Option<String>,
+    /// Keep network access in the bubblewrap sandbox (`--online`).
+    #[serde(default)]
+    online: bool,
+    /// Launch outside bubblewrap (`--I-LIKE-IT-RAW` equivalent).
+    #[serde(default)]
+    raw: bool,
+    // Bubblewrap sandbox options (defaults match env.sh).
+    #[serde(default)]
+    bw_writable_home: bool,
+    #[serde(default)]
+    bw_share_tmp: bool,
+    #[serde(default = "cheat_default_true")]
+    bw_x11: bool,
+    #[serde(default = "cheat_default_true")]
+    bw_runtime: bool,
+    #[serde(default = "cheat_default_true")]
+    bw_unshare_pid: bool,
+    #[serde(default = "cheat_default_true")]
+    bw_new_session: bool,
+    #[serde(default = "cheat_default_true")]
+    bw_die_with_parent: bool,
+    #[serde(default)]
+    bw_unshare_ipc: bool,
+    #[serde(default)]
+    bw_unshare_uts: bool,
+    /// Use a separate Wine/Proton prefix for this game instead of the app default.
+    #[serde(default)]
+    use_own_prefix: bool,
+}
+
+fn cheat_default_true() -> bool {
+    true
+}
+
+/// Lightweight text tooltip used by Cheats launch options.
+struct CheatTooltip {
+    text: String,
+}
+
+impl gpui::Render for CheatTooltip {
+    fn render(
+        &mut self,
+        _w: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        gpui::div()
+            .max_w(px(360.))
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgb(cta()))
+            .border_1()
+            .border_color(rgb(border()))
+            .text_xs()
+            .text_color(rgb(cta_text()))
+            .child(self.text.clone())
+    }
+}
+
+struct CheatGameProcess {
+    executable: String,
+    child: std::process::Child,
+    pid: u32,
+    log_file: PathBuf,
+    closing_at: Option<std::time::Instant>,
+    kill_sent: bool,
+}
+
+const MAX_CHEAT_GAMES: usize = 50;
+
+const CHEAT_LOCALE_OPTIONS: &[(&str, Option<&str>)] = &[
+    ("System default", None),
+    ("English (US)", Some("en_US.UTF-8")),
+    ("English (UK)", Some("en_GB.UTF-8")),
+    ("日本語 (Japanese)", Some("ja_JP.UTF-8")),
+    ("简体中文 (Chinese)", Some("zh_CN.UTF-8")),
+    ("繁體中文 (Traditional)", Some("zh_TW.UTF-8")),
+    ("한국어 (Korean)", Some("ko_KR.UTF-8")),
+    ("Español (Spanish)", Some("es_ES.UTF-8")),
+    ("Français (French)", Some("fr_FR.UTF-8")),
+    ("Deutsch (German)", Some("de_DE.UTF-8")),
+    ("Português (Brasil)", Some("pt_BR.UTF-8")),
+    ("Русский (Russian)", Some("ru_RU.UTF-8")),
+];
+
+fn cheat_locale_label(locale: Option<&str>) -> String {
+    for (label, code) in CHEAT_LOCALE_OPTIONS {
+        if *code == locale {
+            return (*label).to_string();
+        }
+    }
+    locale.unwrap_or("System default").to_string()
+}
+
+fn cheat_history_file() -> Option<PathBuf> {
+    Some(config_dir()?.join("cheats.json"))
+}
+
+fn load_cheat_games() -> Vec<CheatGameEntry> {
+    let Some(file) = cheat_history_file() else {
+        return Vec::new();
+    };
+    let mut games: Vec<CheatGameEntry> = std::fs::read_to_string(file)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    games.retain(|g| !g.path.trim().is_empty());
+    games.truncate(MAX_CHEAT_GAMES);
+    games
+}
+
+fn save_cheat_games(games: &[CheatGameEntry]) {
+    let Some(file) = cheat_history_file() else {
+        return;
+    };
+    if let Ok(json) = serde_json::to_string_pretty(games) {
+        let tmp = file.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &file);
+        }
+    }
+}
+
+/// Display name for a game folder, using the parent when the picked folder is
+/// `www` or `Game`.
+fn cheat_game_name(root: &std::path::Path) -> String {
+    let file = root.file_name().map(|n| n.to_string_lossy().into_owned());
+    if matches!(file.as_deref(), Some("www") | Some("Game")) {
+        if let Some(parent) = root.parent().and_then(|p| p.file_name()) {
+            return parent.to_string_lossy().into_owned();
+        }
+    }
+    file.unwrap_or_else(|| "Game".into())
 }
 
 // ─── MCP server ──────────────────────────────────────────────────────────
@@ -7452,6 +17826,16 @@ fn scrollbar_geom(handle: &gpui::UniformListScrollHandle) -> Option<ScrollGeom> 
     let last = st.last_item_size?;
     let track: f32 = last.item.height.into();
     let content: f32 = last.contents.height.into();
+    scrollbar_geom_for_content(&handle.0.borrow(), content, track)
+}
+
+/// Scrollbar geometry when the content/track heights are known up front (so
+/// the thumb appears on the first frame, before layout has been measured).
+fn scrollbar_geom_for_content(
+    st: &gpui::UniformListScrollState,
+    content: f32,
+    track: f32,
+) -> Option<ScrollGeom> {
     if track <= 1.0 || content <= track + 1.0 {
         return None;
     }
@@ -7570,20 +17954,58 @@ fn menu_item(
     enabled: bool,
     handler: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    gpui::div()
+    menu_item_inner(id, None, label, enabled, handler)
+}
+
+fn menu_item_with_icon(
+    id: (&'static str, usize),
+    icon: &'static str,
+    label: &str,
+    enabled: bool,
+    handler: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    menu_item_inner(id, Some(icon), label, enabled, handler)
+}
+
+fn menu_item_inner(
+    id: (&'static str, usize),
+    icon: Option<&'static str>,
+    label: &str,
+    enabled: bool,
+    handler: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let item = gpui::div()
         .id(id)
         .px_3()
         .py_2()
-        .truncate()
         .text_sm()
         .text_color(if enabled { rgb(text_primary()) } else { rgb(text_faint()) })
-        .hover(move |s| if enabled { s.bg(rgb(surface_alt())) } else { s })
-        .child(label.to_string())
-        .on_click(move |ev, w, cx| {
-            if enabled {
-                handler(ev, w, cx);
-            }
-        })
+        .hover(move |s| if enabled { s.bg(rgb(surface_alt())) } else { s });
+    let item = if let Some(icon) = icon {
+        item.flex()
+            .items_center()
+            .gap_2()
+            .child(
+                gpui::img(icon)
+                    .w(px(22.))
+                    .h(px(22.))
+                    .flex_shrink_0(),
+            )
+            .child(
+                gpui::div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(label.to_string()),
+            )
+    } else {
+        item.truncate().child(label.to_string())
+    };
+    item.on_click(move |ev, w, cx| {
+        if enabled {
+            handler(ev, w, cx);
+        }
+    })
 }
 
 fn with_submenu_hover(
@@ -7844,6 +18266,12 @@ fn existing_backup_dir(
         return Some(alternate);
     }
     Some(preferred)
+}
+
+/// A project is usable only when its root folder exists and can be read.
+fn project_root_available(path: &str) -> bool {
+    let root = std::path::Path::new(path);
+    root.is_dir() && std::fs::read_dir(root).is_ok()
 }
 
 /// Detect engine and extract strings on a background thread, then apply the
@@ -9954,6 +20382,12 @@ impl gpui::Render for AppState {
             || self.project_settings.is_some()
             || self.area_rename.is_some()
             || self.text_style_edit.is_some()
+            || self.save_browser.is_some()
+            || self.pending_save_load.is_some()
+            || self.save_field_modal.is_some()
+            || self.save_fields_modal.is_some()
+            || self.save_note_edit.is_some()
+            || self.save_add_modal.is_some()
             || self.editing.is_some();
         if image_viewer_active && !image_keys_blocked {
             root = root.on_key_down(cx.listener(
@@ -10022,14 +20456,14 @@ impl gpui::Render for AppState {
         nav = nav.child(gpui::div().w_4());
 
         // nav items with icons
-        let nav_items: Vec<(&str, &str)> = vec![
-            ("📂", "Projects"),
-            ("💾", "Save Editor"),
-            ("🎮", "Cheats"),
-            ("⚙", "Settings"),
+        let nav_items: Vec<(&str, Option<&'static str>, &str)> = vec![
+            ("📂", Some("assets/svgs/projects-grid.svg"), "Projects"),
+            ("💾", Some("assets/svgs/floppy-pencil.svg"), "Save Editor"),
+            ("🎮", None, "Cheats"),
+            ("⚙", None, "Settings"),
         ];
 
-        for (ni, (icon, label)) in nav_items.iter().enumerate() {
+        for (ni, (icon, icon_path, label)) in nav_items.iter().enumerate() {
             let page = match ni {
                 0 => NavPage::Projects,
                 1 => NavPage::SaveEditor,
@@ -10037,6 +20471,24 @@ impl gpui::Render for AppState {
                 _ => NavPage::Settings,
             };
             let is_active = self.active_nav == page;
+            let content: gpui::AnyElement = if let Some(path) = icon_path {
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        gpui::img(*path)
+                            .w(px(26.))
+                            .h(px(26.))
+                            .flex_shrink_0(),
+                    )
+                    .child(*label)
+                    .into_any_element()
+            } else {
+                gpui::div()
+                    .child(format!("{icon} {label}"))
+                    .into_any_element()
+            };
 
             if is_active {
                 nav = nav.child(
@@ -10058,7 +20510,7 @@ impl gpui::Render for AppState {
                                 cx.notify();
                             },
                         ))
-                        .child(format!("{icon} {label}")),
+                        .child(content),
                 );
             } else {
                 nav = nav.child(
@@ -10079,7 +20531,7 @@ impl gpui::Render for AppState {
                                 cx.notify();
                             },
                         ))
-                        .child(format!("{icon} {label}")),
+                        .child(content),
                 );
             }
         }
@@ -11274,6 +21726,139 @@ impl gpui::Render for AppState {
                         .child("Projects and settings are stored as plain JSON — edit or back them up freely."),
                 );
 
+            // ── Games card ──
+            let games_prefix_focused = self.games_prefix_focus.is_focused(&*w);
+            let games_prefix_preview = mima_core::launcher::resolve_home_path(
+                self.games_prefix_input.trim(),
+            )
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+            let games_card = gpui::div()
+                .id("games-card")
+                .flex()
+                .flex_col()
+                .gap_3()
+                .w_full()
+                .max_w(px(960.))
+                .flex_shrink_0()
+                .px_4()
+                .py_4()
+                .bg(rgb(surface()))
+                .border_1()
+                .border_color(rgb(border()))
+                .rounded_lg()
+                .child(
+                    gpui::div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(text_faint()))
+                        .child("GAME PREFIXES"),
+                )
+                .child(
+                    gpui::div()
+                        .w_full()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(rgb(text_secondary()))
+                        .child("Default Wine/Proton prefix used when launching games from the Cheats tab unless a game enables its own prefix. `~` expands to your home folder."),
+                )
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .w_full()
+                        .child(
+                            gpui::div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(text_faint()))
+                                .child("DEFAULT PREFIX PATH"),
+                        )
+                        .child(
+                            gpui::div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .w_full()
+                                .child(settings_games_prefix_input(
+                                    &self.games_prefix_input,
+                                    &self.games_prefix_edit,
+                                    &self.games_prefix_focus,
+                                    games_prefix_focused,
+                                    cx,
+                                ))
+                                .child(
+                                    gpui::div()
+                                        .id("settings-games-prefix-apply")
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(cta()))
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(cta_text()))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(cta_hover())))
+                                        .on_click(cx.listener(
+                                            |state: &mut Self, _ev, _w, cx| {
+                                                state.apply_games_prefix(cx);
+                                            },
+                                        ))
+                                        .child("Apply"),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .id("settings-games-prefix-reset")
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(rgb(surface_alt()))
+                                        .border_1()
+                                        .border_color(rgb(border()))
+                                        .text_sm()
+                                        .text_color(rgb(text_secondary()))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(border())))
+                                        .on_click(cx.listener(
+                                            |state: &mut Self, _ev, _w, cx| {
+                                                state.reset_games_prefix_default(cx);
+                                            },
+                                        ))
+                                        .child("Reset"),
+                                ),
+                        )
+                        .child(
+                            gpui::div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(rgb(text_faint()))
+                                .child(format!(
+                                    "Resolved: {}",
+                                    games_prefix_preview
+                                        .unwrap_or_else(|| "(invalid path)".into())
+                                )),
+                        ),
+                )
+                .child(gpui::div().h(px(1.)).bg(rgb(border())))
+                .child(
+                    gpui::div()
+                        .w_full()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(rgb(text_secondary()))
+                        .child("In Cheats → Launch options each game can switch to its own prefix: ~/Games/Prefix/Mima/<game-id-or-name>. Mima uses a Steam app ID, DLsite code, or Mima project ID when available; otherwise it sanitizes the game name."),
+                )
+                .child(
+                    gpui::div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(rgb(text_faint()))
+                        .child("Changing the default does not move existing prefixes. Prefix folders are created automatically on first launch if missing."),
+                );
+
             // ── MCP card ──
             let (mcp_dot, mcp_label) = match &self.mcp_status {
                 McpStatus::Listening => (green(), "Listening"),
@@ -11328,7 +21913,7 @@ impl gpui::Render for AppState {
                         .min_w_0()
                         .text_sm()
                         .text_color(rgb(text_secondary()))
-                        .child("Read project data and start translations from AI clients while Mima is open."),
+                        .child("Read project data, inspect/edit direct save files (confirmed writes keep .bak), and start translations from AI clients while Mima is open."),
                 )
                 .child(
                     gpui::div()
@@ -11620,6 +22205,7 @@ impl gpui::Render for AppState {
                 (SettingsTab::Translation, "⇄", "Translation"),
                 (SettingsTab::Appearance, "◐", "Appearance"),
                 (SettingsTab::Storage, "▤", "Storage"),
+                (SettingsTab::Games, "🎮", "Games"),
                 (SettingsTab::Mcp, "⚡", "MCP Server"),
             ];
             for (index, (tab, icon, label)) in tabs.iter().copied().enumerate() {
@@ -11674,6 +22260,7 @@ impl gpui::Render for AppState {
                 SettingsTab::Translation => tr_card,
                 SettingsTab::Appearance => theme_card,
                 SettingsTab::Storage => storage_card,
+                SettingsTab::Games => games_card,
                 SettingsTab::Mcp => mcp_card,
             };
 
@@ -11701,47 +22288,11 @@ impl gpui::Render for AppState {
             );
             content = content.child(settings_view);
 
-        } else if self.active_nav == NavPage::SaveEditor || self.active_nav == NavPage::Cheats {
-            // ── PLACEHOLDER VIEW ──
-            let (icon, title) = if self.active_nav == NavPage::SaveEditor {
-                ("🛠", "Save Editor")
-            } else {
-                ("🎮", "Cheats")
-            };
+        } else if self.active_nav == NavPage::SaveEditor {
+            content = content.child(self.render_save_editor(w, cx));
 
-            content = content.child(
-                gpui::div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .w_full()
-                    .py_20()
-                    .bg(rgb(surface()))
-                    .border_1()
-                    .border_color(rgb(border()))
-                    .rounded_lg()
-                    .child(
-                        gpui::div()
-                            .text_2xl()
-                            .text_color(rgb(text_faint()))
-                            .child(icon),
-                    )
-                    .child(
-                        gpui::div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(text_primary()))
-                            .child(title),
-                    )
-                    .child(
-                        gpui::div()
-                            .text_sm()
-                            .text_color(rgb(text_faint()))
-                            .child("Coming soon — this section is on the roadmap."),
-                    ),
-            );
+        } else if self.active_nav == NavPage::Cheats {
+            content = content.child(self.render_cheats_page(w, cx));
 
         } else if !has_game || self.show_projects {
             // ── PROJECTS DASHBOARD VIEW ──
@@ -11898,6 +22449,19 @@ impl gpui::Render for AppState {
                     .w_full();
 
                 for (pi, entry) in self.projects.iter().enumerate() {
+                    let root_missing = !project_root_available(&entry.path);
+                    let translation_running = self.project_translation_running(entry);
+                    let translation_done =
+                        entry.strings > 0 && entry.translated >= entry.strings;
+                    let project_icon = if root_missing {
+                        "assets/svgs/folder-warning.svg"
+                    } else if translation_running {
+                        "assets/svgs/folder-open.svg"
+                    } else if translation_done {
+                        "assets/svgs/folder-check.svg"
+                    } else {
+                        "assets/svgs/folder-base.svg"
+                    };
                     let frac = if entry.strings > 0 {
                         entry.translated as f32 / entry.strings as f32
                     } else {
@@ -11936,6 +22500,17 @@ impl gpui::Render for AppState {
                                     }
                                     if let Some(e) = state.projects.get(pi) {
                                         let p = e.path.clone();
+                                        if !project_root_available(&p) {
+                                            state.toast(
+                                                ToastKind::Error,
+                                                format!(
+                                                    "Project root folder isn't found or reachable: {p}"
+                                                ),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                            return;
+                                        }
                                         state.open_path(PathBuf::from(p), cx);
                                         cx.notify();
                                     }
@@ -11969,10 +22544,10 @@ impl gpui::Render for AppState {
                                     .w_full()
                                     .min_w_0()
                                     .child(
-                                        gpui::div()
-                                            .text_sm()
-                                            .text_color(rgb(text_faint()))
-                                            .child("📁"),
+                                        gpui::img(project_icon)
+                                            .w(px(32.))
+                                            .h(px(32.))
+                                            .flex_shrink_0(),
                                     )
                                     .child(
                                         gpui::div()
@@ -14404,9 +24979,10 @@ impl gpui::Render for AppState {
                     ));
                 }
                 MenuTarget::Project(i) => {
-                    panel = panel.child(menu_item(
+                    panel = panel.child(menu_item_with_icon(
                         ("menu", 0),
-                        "📂 Open project",
+                        "assets/svgs/folder-open.svg@22",
+                        "Open project",
                         true,
                         cx.listener(
                             move |state: &mut Self,
@@ -14416,16 +24992,27 @@ impl gpui::Render for AppState {
                                 state.menu = None;
                                 if let Some(e) = state.projects.get(i) {
                                     let p = e.path.clone();
-                                    state.open_path(PathBuf::from(p), cx);
+                                    if !project_root_available(&p) {
+                                        state.toast(
+                                            ToastKind::Error,
+                                            format!(
+                                                "Project root folder isn't found or reachable: {p}"
+                                            ),
+                                            cx,
+                                        );
+                                    } else {
+                                        state.open_path(PathBuf::from(p), cx);
+                                    }
                                 }
                                 cx.notify();
                             },
                         ),
                     ));
                     panel = panel.child(menu_divider());
-                    panel = panel.child(menu_item(
+                    panel = panel.child(menu_item_with_icon(
                         ("menu", 1),
-                        "🗑 Remove from dashboard",
+                        "assets/svgs/project-remove.svg@22",
+                        "Remove from dashboard",
                         true,
                         cx.listener(
                             move |state: &mut Self,
@@ -14438,8 +25025,9 @@ impl gpui::Render for AppState {
                             },
                         ),
                     ));
-                    panel = panel.child(menu_item(
+                    panel = panel.child(menu_item_with_icon(
                         ("menu", 2),
+                        "assets/svgs/trash-bin.svg@22",
                         "Delete project data",
                         true,
                         cx.listener(
@@ -14452,6 +25040,101 @@ impl gpui::Render for AppState {
                                 cx.notify();
                             },
                         ),
+                    ));
+                }
+                MenuTarget::SaveKey(key) => {
+                    let knowledge = self.save_knowledge.get(&key).cloned();
+                    let has_note = knowledge
+                        .as_ref()
+                        .map(|k| !k.note.trim().is_empty())
+                        .unwrap_or(false);
+                    let explained = knowledge
+                        .as_ref()
+                        .and_then(|k| k.explained_at)
+                        .is_some();
+                    let job_busy = self.save_explain_job.is_some();
+                    let note_key = key.clone();
+                    panel = panel.child(menu_item(
+                        ("menu", 0),
+                        if has_note {
+                            "✎ Edit note…"
+                        } else {
+                            "✎ Add note…"
+                        },
+                        true,
+                        cx.listener(
+                            move |state: &mut Self,
+                                  _ev: &gpui::ClickEvent,
+                                  w: &mut gpui::Window,
+                                  cx| {
+                                state.menu = None;
+                                state.open_save_note_edit(note_key.clone(), w, cx);
+                            },
+                        ),
+                    ));
+                    let explain_key = key.clone();
+                    panel = panel.child(menu_item(
+                        ("menu", 1),
+                        if explained {
+                            "♻ Re-explain key"
+                        } else {
+                            "✦ Explain key"
+                        },
+                        !job_busy,
+                        cx.listener(
+                            move |state: &mut Self,
+                                  _ev: &gpui::ClickEvent,
+                                  _w,
+                                  cx| {
+                                state.menu = None;
+                                state.open_save_field_modal(
+                                    explain_key.clone(),
+                                    cx,
+                                );
+                                state.start_explain_key(
+                                    explain_key.clone(),
+                                    cx,
+                                );
+                            },
+                        ),
+                    ));
+                    if explained || has_note {
+                        let view_key = key.clone();
+                        panel = panel.child(menu_item(
+                            ("menu", 2),
+                            "ⓘ View field info",
+                            true,
+                            cx.listener(
+                                move |state: &mut Self,
+                                      _ev: &gpui::ClickEvent,
+                                      _w,
+                                      cx| {
+                                    state.menu = None;
+                                    state.open_save_field_modal(
+                                        view_key.clone(),
+                                        cx,
+                                    );
+                                },
+                            ),
+                        ));
+                    }
+                    panel = panel.child(menu_divider());
+                    let copy_key = key.clone();
+                    let copy_weak = cx.entity().downgrade();
+                    panel = panel.child(menu_item(
+                        ("menu", 3),
+                        "⧉ Copy key path",
+                        true,
+                        move |_ev: &gpui::ClickEvent,
+                              _w: &mut gpui::Window,
+                              cx: &mut App| {
+                            let _ = copy_weak.update(cx, |state: &mut AppState, _cx| {
+                                state.menu = None;
+                            });
+                            cx.write_to_clipboard(
+                                gpui::ClipboardItem::new_string(copy_key.clone()),
+                            );
+                        },
                     ));
                 }
             }
@@ -14564,6 +25247,71 @@ impl gpui::Render for AppState {
             };
             let toast_win_w: f32 = w.bounds().size.width.into();
             let toast_w = (toast_win_w - 120.0).clamp(280.0, 760.0);
+            let text_area_w = (toast_w - 44.0).max(80.0);
+            let font_size = gpui::rems(0.875).to_pixels(w.rem_size());
+            let mut text_style = w.text_style();
+            text_style.font_size = font_size.into();
+            let text_run = text_style.to_run(t.message.len());
+            let text_width: f32 = w
+                .text_system()
+                .layout_line(&t.message, font_size, &[text_run], None)
+                .width
+                .into();
+            let overflow = (text_width - text_area_w).max(0.0);
+            let toast_text: gpui::AnyElement = if overflow > 0.5 {
+                let pause_start = 1.2f32;
+                let pause_end = 1.2f32;
+                let speed = 42.0f32;
+                let travel = overflow / speed;
+                let cycle_secs = (pause_start + travel + pause_end).max(2.5);
+                let start_frac = pause_start / cycle_secs;
+                let end_frac = (pause_start + travel) / cycle_secs;
+                let move_frac = (end_frac - start_frac).max(f32::EPSILON);
+                let animation =
+                    gpui::Animation::new(std::time::Duration::from_secs_f32(cycle_secs))
+                        .repeat()
+                        .with_easing(move |delta| {
+                            if delta <= start_frac {
+                                0.0
+                            } else if delta >= end_frac {
+                                1.0
+                            } else {
+                                ((delta - start_frac) / move_frac).clamp(0.0, 1.0)
+                            }
+                        });
+                gpui::div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        gpui::div()
+                            .relative()
+                            .whitespace_nowrap()
+                            .text_sm()
+                            .text_color(rgb(text_primary()))
+                            .child(t.message.clone())
+                            .with_animation(
+                                ("toast-scroll", t.id),
+                                animation,
+                                move |el, progress| el.left(px(-overflow * progress)),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                gpui::div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        gpui::div()
+                            .whitespace_nowrap()
+                            .text_sm()
+                            .text_color(rgb(text_primary()))
+                            .child(t.message.clone()),
+                    )
+                    .into_any_element()
+            };
             root = root.child(
                 gpui::div()
                     .absolute()
@@ -14594,12 +25342,7 @@ impl gpui::Render for AppState {
                                 },
                             ))
                             .child(gpui::div().w_1().h_4().bg(color).rounded_sm())
-                            .child(
-                                gpui::div()
-                                    .text_sm()
-                                    .text_color(rgb(text_primary()))
-                                    .child(t.message.clone()),
-                            ),
+                            .child(toast_text),
                     ),
             );
         }
@@ -14643,6 +25386,9 @@ impl gpui::Render for AppState {
                                         ScrollTarget::Table => state.table_scroll.clone(),
                                         ScrollTarget::Files => state.files_scroll.clone(),
                                         ScrollTarget::Images => state.image_scroll.clone(),
+                                        ScrollTarget::CheatLocale => {
+                                            state.cheat_locale_scroll.clone()
+                                        }
                                     };
                                     handle.0.borrow().base_handle.set_offset(
                                         gpui::Point::new(px(0.), px(-pos)),
@@ -14950,6 +25696,108 @@ impl gpui::Render for AppState {
                 gpui::deferred(layer).with_priority(100),
             );
         }
+        if let Some((backdrop, panel)) = self.render_save_browser_modal(w, cx) {
+            root = root.child(
+                gpui::deferred(
+                    gpui::div()
+                        .id("modal-layer")
+                        .occlude()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .w_full()
+                        .h_full()
+                        .child(backdrop)
+                        .child(panel),
+                )
+                .with_priority(100),
+            );
+        }
+        if let Some((backdrop, panel)) = self.render_save_switch_modal(w, cx) {
+            root = root.child(
+                gpui::deferred(
+                    gpui::div()
+                        .id("modal-layer")
+                        .occlude()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .w_full()
+                        .h_full()
+                        .child(backdrop)
+                        .child(panel),
+                )
+                .with_priority(100),
+            );
+        }
+        if let Some((backdrop, panel)) = self.render_save_fields_modal(w, cx) {
+            root = root.child(
+                gpui::deferred(
+                    gpui::div()
+                        .id("modal-layer")
+                        .occlude()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .w_full()
+                        .h_full()
+                        .child(backdrop)
+                        .child(panel),
+                )
+                .with_priority(105),
+            );
+        }
+        if let Some((backdrop, panel)) = self.render_save_field_modal(w, cx) {
+            root = root.child(
+                gpui::deferred(
+                    gpui::div()
+                        .id("modal-layer")
+                        .occlude()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .w_full()
+                        .h_full()
+                        .child(backdrop)
+                        .child(panel),
+                )
+                .with_priority(105),
+            );
+        }
+        if let Some((backdrop, panel)) = self.render_save_add_modal(w, cx) {
+            root = root.child(
+                gpui::deferred(
+                    gpui::div()
+                        .id("modal-layer")
+                        .occlude()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .w_full()
+                        .h_full()
+                        .child(backdrop)
+                        .child(panel),
+                )
+                .with_priority(110),
+            );
+        }
+        if let Some((backdrop, panel)) = self.render_save_note_modal(w, cx) {
+            root = root.child(
+                gpui::deferred(
+                    gpui::div()
+                        .id("modal-layer")
+                        .occlude()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .w_full()
+                        .h_full()
+                        .child(backdrop)
+                        .child(panel),
+                )
+                .with_priority(110),
+            );
+        }
 
         if sim {
             eprintln!("[mima] render exit {:?}", self.selected_file);
@@ -14961,10 +25809,86 @@ impl gpui::Render for AppState {
 
 // ─── Main ────────────────────────────────────────────────────────────────
 
+struct MimaAssets;
+
+impl gpui::AssetSource for MimaAssets {
+    fn load(
+        &self,
+        path: &str,
+    ) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        // GPUI rasterizes SVG images at twice their intrinsic width/height.
+        // These icons are authored in a 48px viewBox but displayed at 26px
+        // (nav) or 32px (cards); keeping the intrinsic size at the display
+        // size makes the texture a clean 2x supersample instead of a blurry
+        // 3–4x downsample.
+        let (base_path, size_override) = match path.rsplit_once('@') {
+            Some((base, size)) => match size.parse::<u32>() {
+                Ok(size) if size > 0 => (base, Some(size)),
+                _ => (path, None),
+            },
+            None => (path, None),
+        };
+        let (svg, default_px): (&'static str, u32) = match base_path {
+            "assets/svgs/projects-grid.svg" => (
+                include_str!("../../../assets/svgs/projects-grid.svg"),
+                26,
+            ),
+            "assets/svgs/floppy-pencil.svg" => (
+                include_str!("../../../assets/svgs/floppy-pencil.svg"),
+                26,
+            ),
+            "assets/svgs/floppy-base.svg" => (
+                include_str!("../../../assets/svgs/floppy-base.svg"),
+                22,
+            ),
+            "assets/svgs/folder-base.svg" => (
+                include_str!("../../../assets/svgs/folder-base.svg"),
+                32,
+            ),
+            "assets/svgs/folder-warning.svg" => (
+                include_str!("../../../assets/svgs/folder-warning.svg"),
+                32,
+            ),
+            "assets/svgs/folder-open.svg" => (
+                include_str!("../../../assets/svgs/folder-open.svg"),
+                32,
+            ),
+            "assets/svgs/folder-check.svg" => (
+                include_str!("../../../assets/svgs/folder-check.svg"),
+                32,
+            ),
+            "assets/svgs/project-remove.svg" => (
+                include_str!("../../../assets/svgs/project-remove.svg"),
+                22,
+            ),
+            "assets/svgs/trash-bin.svg" => (
+                include_str!("../../../assets/svgs/trash-bin.svg"),
+                22,
+            ),
+            _ => return Ok(None),
+        };
+        let display_px = size_override.unwrap_or(default_px);
+        let needle = r#"width="48" height="48""#;
+        if svg.contains(needle) {
+            let sized = svg.replacen(
+                needle,
+                &format!(r#"width="{display_px}" height="{display_px}""#),
+                1,
+            );
+            return Ok(Some(std::borrow::Cow::Owned(sized.into_bytes())));
+        }
+        Ok(Some(std::borrow::Cow::Borrowed(svg.as_bytes())))
+    }
+
+    fn list(&self, _path: &str) -> anyhow::Result<Vec<gpui::SharedString>> {
+        Ok(Vec::new())
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    Application::new().run(move |cx: &mut App| {
+    Application::new().with_assets(MimaAssets).run(move |cx: &mut App| {
         let game_path = args.get(1).cloned();
 
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
@@ -15020,6 +25944,13 @@ fn main() {
                 if std::env::var("MIMA_SIM_GLOSSARY").is_ok() {
                     state.active_nav = NavPage::Glossary;
                 }
+                if std::env::var("MIMA_SIM_SAVE_EDITOR").is_ok() {
+                    state.active_nav = NavPage::SaveEditor;
+                }
+                state.ensure_save_tree_for_current(ctx);
+                if state.save_tree.is_none() {
+                    state.restore_recent_save_folder(ctx);
+                }
                 state.start_ollama_watch(ctx);
                 state.start_scroll_watch(ctx);
                 state.start_ui_tick(ctx);
@@ -15028,4 +25959,422 @@ fn main() {
         })
         .expect("failed to open window");
     });
+}
+
+#[cfg(test)]
+mod save_browser_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mima-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn scans_json_and_sav_saves_recursively_and_skips_other_files() {
+        let dir = temp_dir("save-scan");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("savedata1.json"), "{}").unwrap();
+        std::fs::write(dir.join("sub").join("savedata2.JSON"), "{}").unwrap();
+        std::fs::write(dir.join("BrothelLevel_AutoSave_1.sav"), "{}").unwrap();
+        std::fs::write(dir.join("sub").join("Slot_3.SAV"), "{}").unwrap();
+        std::fs::write(dir.join("data999.ksd"), "{}").unwrap();
+        std::fs::write(dir.join("sub").join("DATA0.KDT"), "{}").unwrap();
+        std::fs::write(dir.join("file1.rpgsave"), "{}").unwrap();
+        std::fs::write(dir.join("sub").join("GLOBAL.RPGSAVE"), "{}").unwrap();
+        std::fs::write(dir.join("1-1-LT1.save"), "{}").unwrap();
+        std::fs::write(dir.join("sub").join("AUTO-1.SAVE"), "{}").unwrap();
+        std::fs::write(dir.join("persistent"), "{}").unwrap();
+        std::fs::write(dir.join("file1.rpgsave.bak"), "{}").unwrap();
+        std::fs::write(dir.join("savedata1.json.bak"), "{}").unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a save").unwrap();
+        std::fs::write(dir.join(".hidden.json"), "{}").unwrap();
+        let files = scan_save_folder(&dir).unwrap();
+        let mut names: Vec<_> = files.iter().map(|f| f.rel_path.clone()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "1-1-LT1.save",
+                "BrothelLevel_AutoSave_1.sav",
+                "data999.ksd",
+                "file1.rpgsave",
+                "persistent",
+                "savedata1.json",
+                "sub/AUTO-1.SAVE",
+                "sub/DATA0.KDT",
+                "sub/GLOBAL.RPGSAVE",
+                "sub/Slot_3.SAV",
+                "sub/savedata2.JSON",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scans_openbor_save_files_and_ignores_unrelated_cfg() {
+        let dir = temp_dir("openbor-scan");
+        std::fs::write(dir.join("Femtazio.s00"), "void main() {}\n").unwrap();
+        std::fs::write(dir.join("Femtazio.s07"), "void main() {}\n").unwrap();
+        let mut hi = vec![0u8; 544];
+        hi[0..4].copy_from_slice(&0x0003_3747u32.to_le_bytes());
+        std::fs::write(dir.join("Femtazio.hi"), &hi).unwrap();
+        let mut cfg = vec![0u8; 324];
+        cfg[0..4].copy_from_slice(&0x0003_3748u32.to_le_bytes());
+        std::fs::write(dir.join("Femtazio.cfg"), &cfg).unwrap();
+        std::fs::write(dir.join("other.cfg"), b"not openbor").unwrap();
+        let files = scan_save_folder(&dir).unwrap();
+        let mut names: Vec<_> = files.iter().map(|f| f.rel_path.clone()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["Femtazio.cfg", "Femtazio.hi", "Femtazio.s00", "Femtazio.s07"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scans_and_labels_nrbf_and_es3_files() {
+        let dir = temp_dir("nrbf-scan");
+        let mut nrbf = vec![0u8; 32];
+        nrbf[..17].copy_from_slice(&[
+            0, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        std::fs::write(dir.join("Auto_0.sav"), &nrbf).unwrap();
+        std::fs::write(dir.join("plain.sav"), "{}").unwrap();
+        std::fs::write(dir.join("SaveFile.es3"), b"{}").unwrap();
+        std::fs::create_dir_all(dir.join("Save")).unwrap();
+        std::fs::write(
+            dir.join("Save").join("Save1.txt"),
+            br#"{"gold":{"__type":"System.Int32,mscorlib","value":5}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("Save").join("notes.txt"), "not a save").unwrap();
+        let files = scan_save_folder(&dir).unwrap();
+        let labels: std::collections::BTreeMap<_, _> = files
+            .iter()
+            .map(|f| (f.rel_path.clone(), f.format_label))
+            .collect();
+        assert_eq!(labels["Auto_0.sav"], ".NET BinaryFormatter save");
+        assert_eq!(labels["plain.sav"], "SAV save");
+        assert_eq!(labels["SaveFile.es3"], "Easy Save 3 save");
+        assert_eq!(labels["Save/Save1.txt"], "Easy Save 3 save");
+        assert!(!labels.contains_key("Save/notes.txt"));
+        assert_eq!(
+            save_file_format_label(&dir.join("Auto_0.sav").to_string_lossy()),
+            ".NET BinaryFormatter save"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_path_input_accepts_files_dirs_quotes_and_rejects_missing() {
+        let dir = temp_dir("save-path");
+        let file = dir.join("save.json");
+        std::fs::write(&file, "{}").unwrap();
+        let dir_str = dir.to_string_lossy().into_owned();
+        let file_str = file.to_string_lossy().into_owned();
+        assert_eq!(resolve_save_path_input(&dir_str).unwrap(), dir);
+        assert_eq!(resolve_save_path_input(&file_str).unwrap(), file);
+        assert_eq!(
+            resolve_save_path_input(&format!("  \"{file_str}\"  ")).unwrap(),
+            file
+        );
+        assert_eq!(
+            resolve_save_path_input(&format!("'{dir_str}'")).unwrap(),
+            dir
+        );
+        assert!(resolve_save_path_input("   ").is_err());
+        assert!(resolve_save_path_input(&format!("{dir_str}/missing.json")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_edit_insert_handles_filters_selection_and_undo() {
+        // Plain insertion at caret.
+        let mut text = "12".to_string();
+        let mut edit = LineEditState::default();
+        edit.cursor = 1;
+        assert!(line_edit_insert(&mut text, &mut edit, "3", LineEditMode::Int));
+        assert_eq!(text, "132");
+        assert_eq!(edit.cursor, 2);
+
+        // Int allows a leading minus only at the start.
+        let mut text = "12".to_string();
+        let mut edit = LineEditState::default();
+        edit.cursor = 0;
+        assert!(line_edit_insert(&mut text, &mut edit, "-", LineEditMode::Int));
+        assert_eq!(text, "-12");
+        edit.cursor = 1;
+        assert!(!line_edit_insert(&mut text, &mut edit, "-", LineEditMode::Int));
+        assert_eq!(text, "-12");
+
+        // Float allows signs after exponent.
+        let mut text = "1".to_string();
+        let mut edit = LineEditState::at_end(&text);
+        assert!(line_edit_insert(&mut text, &mut edit, "e-2", LineEditMode::Float));
+        assert_eq!(text, "1e-2");
+
+        // Single-line strings drop control characters.
+        let mut text = String::new();
+        let mut edit = LineEditState::default();
+        assert!(line_edit_insert(
+            &mut text,
+            &mut edit,
+            "a\nb\tc\r",
+            LineEditMode::Str
+        ));
+        assert_eq!(text, "abc");
+
+        // Selection replacement has a single undo step.
+        let mut text = "12345".to_string();
+        let mut edit = LineEditState::default();
+        edit.anchor = Some(1);
+        edit.cursor = 4;
+        assert!(line_edit_insert(&mut text, &mut edit, "9", LineEditMode::Int));
+        assert_eq!(text, "195");
+        assert_eq!(edit.cursor, 2);
+        assert_eq!(edit.anchor, None);
+        assert_eq!(edit.undo.pop(), Some(("12345".to_string(), 4)));
+
+        // Replacing a selection with identical text still collapses it.
+        let mut text = "abc".to_string();
+        let mut edit = LineEditState::default();
+        edit.anchor = Some(0);
+        edit.cursor = 3;
+        assert!(!line_edit_insert(&mut text, &mut edit, "abc", LineEditMode::Str));
+        assert_eq!(text, "abc");
+        assert_eq!(edit.anchor, None);
+        assert_eq!(edit.cursor, 3);
+    }
+
+    #[test]
+    fn build_save_tree_groups_files_into_directories() {
+        let entries = vec![
+            SaveFileEntry {
+                path: "/tmp/Runtime/missions.json".into(),
+                file_name: "missions.json".into(),
+                rel_path: "missions.json".into(),
+                size: 10,
+                modified: None,
+                format_label: "JSON save",
+            },
+            SaveFileEntry {
+                path: "/tmp/Runtime/PersonalDiary/diary.json".into(),
+                file_name: "diary.json".into(),
+                rel_path: "PersonalDiary/diary.json".into(),
+                size: 10,
+                modified: None,
+                format_label: "JSON save",
+            },
+            SaveFileEntry {
+                path: "/tmp/Runtime/a/b/deep.sav".into(),
+                file_name: "deep.sav".into(),
+                rel_path: "a/b/deep.sav".into(),
+                size: 10,
+                modified: None,
+                format_label: "SAV save",
+            },
+        ];
+        let tree = build_save_tree(&entries);
+        assert_eq!(tree.file_count(), 3);
+        assert_eq!(tree.files.len(), 1);
+        assert_eq!(tree.files[0].file_name, "missions.json");
+        let diary = tree.dirs.get("PersonalDiary").unwrap();
+        assert_eq!(diary.files[0].file_name, "diary.json");
+        let deep = tree.dirs.get("a").unwrap().dirs.get("b").unwrap();
+        assert_eq!(deep.files[0].file_name, "deep.sav");
+    }
+
+    #[test]
+    fn cheat_game_name_uses_parent_for_www_and_game_folders() {
+        let dir = temp_dir("cheat-name");
+        let game = dir.join("My Game");
+        std::fs::create_dir_all(game.join("www")).unwrap();
+        std::fs::create_dir_all(game.join("Game")).unwrap();
+        assert_eq!(cheat_game_name(&game), "My Game");
+        assert_eq!(cheat_game_name(&game.join("www")), "My Game");
+        assert_eq!(cheat_game_name(&game.join("Game")), "My Game");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cheat_locale_labels_map_codes_and_fallbacks() {
+        assert_eq!(cheat_locale_label(None), "System default");
+        assert_eq!(cheat_locale_label(Some("ja_JP.UTF-8")), "日本語 (Japanese)");
+        assert_eq!(cheat_locale_label(Some("zh_CN.UTF-8")), "简体中文 (Chinese)");
+        assert_eq!(cheat_locale_label(Some("en_US.UTF-8")), "English (US)");
+        assert_eq!(cheat_locale_label(Some("xx_XX.UTF-8")), "xx_XX.UTF-8");
+        let old: CheatGameEntry =
+            serde_json::from_str(r#"{"path":"/tmp/x","name":"x","engine":"Ren'Py"}"#).unwrap();
+        assert!(old.executable.is_none());
+        assert!(old.locale.is_none());
+        assert!(!old.online && !old.raw);
+        assert!(old.bw_x11 && old.bw_runtime && old.bw_unshare_pid);
+        assert!(old.bw_new_session && old.bw_die_with_parent);
+        assert!(!old.bw_writable_home && !old.bw_share_tmp);
+        assert!(!old.bw_unshare_ipc && !old.bw_unshare_uts);
+        assert!(!old.use_own_prefix);
+    }
+
+    #[test]
+    fn settings_default_games_prefix_and_old_settings_migration() {
+        let default_settings = Settings::default();
+        assert_eq!(default_settings.games_prefix, "~/Games/Prefix/Mima/default");
+        let old: Settings = serde_json::from_str("{\"ollama_port\":11434}").unwrap();
+        assert_eq!(old.games_prefix, "~/Games/Prefix/Mima/default");
+        let custom: Settings = serde_json::from_str(
+            "{\"games_prefix\":\"~/Games/Prefix/Mima/custom\"}",
+        )
+        .unwrap();
+        assert_eq!(custom.games_prefix, "~/Games/Prefix/Mima/custom");
+    }
+
+    #[test]
+    fn save_kind_filter_only_matches_its_type() {
+        assert!(SaveKindFilter::All.matches(mima_core::SaveKind::Str));
+        assert!(SaveKindFilter::Int.matches(mima_core::SaveKind::Int));
+        assert!(!SaveKindFilter::Int.matches(mima_core::SaveKind::Float));
+        assert!(!SaveKindFilter::Bool.matches(mima_core::SaveKind::Str));
+    }
+
+    #[test]
+    fn infers_array_object_template_defaults_and_unique_ids() {
+        let items = vec![
+            serde_json::json!({"id":"a","scope":0,"target":50.0,"rankSlot":false,"name":"A"}),
+            serde_json::json!({"id":"b","scope":0,"target":75.0,"rankSlot":false,"name":"B"}),
+            serde_json::json!({"id":"c","scope":0,"target":6.0,"rankSlot":false,"name":"C"}),
+        ];
+        let template = infer_array_item_template(&items).unwrap();
+        let keys: Vec<&str> = template.fields.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(keys, vec!["id", "scope", "target", "rankSlot", "name"]);
+        let id = template.fields.iter().find(|f| f.key == "id").unwrap();
+        assert!(id.unique);
+        assert_eq!(id.value, Value::String(String::new()));
+        let scope = template.fields.iter().find(|f| f.key == "scope").unwrap();
+        assert!(!scope.unique);
+        assert_eq!(scope.value, Value::from(0));
+        let target = template.fields.iter().find(|f| f.key == "target").unwrap();
+        assert!(!target.unique);
+        assert_eq!(target.value, serde_json::json!(0.0));
+        let rank = template.fields.iter().find(|f| f.key == "rankSlot").unwrap();
+        assert_eq!(rank.value, Value::Bool(false));
+        let name = template.fields.iter().find(|f| f.key == "name").unwrap();
+        assert_eq!(name.value, Value::String(String::new()));
+        assert!(matches!(template.value, Value::Object(_)));
+    }
+
+    #[test]
+    fn infers_scalar_array_defaults_and_empty_array() {
+        assert!(infer_array_item_template(&[]).is_none());
+        let strings = vec![
+            Value::String("a".into()),
+            Value::String("b".into()),
+        ];
+        let t = infer_array_item_template(&strings).unwrap();
+        assert_eq!(t.value, Value::String(String::new()));
+        let bools = vec![Value::Bool(true), Value::Bool(true), Value::Bool(false)];
+        let t = infer_array_item_template(&bools).unwrap();
+        assert_eq!(t.value, Value::Bool(true));
+        let floats = vec![serde_json::json!(1.5), serde_json::json!(2.5)];
+        let t = infer_array_item_template(&floats).unwrap();
+        assert!(matches!(t.value, Value::Number(_)));
+        assert_eq!(t.value.as_f64(), Some(0.0));
+    }
+
+    #[test]
+    fn suggests_missing_fields_from_sibling_objects() {
+        let root = serde_json::json!({
+            "list": [
+                {"id": "a", "x": 1},
+                {"id": "b", "x": 2, "new_flag": false},
+                {"id": "c", "x": 3, "new_flag": true}
+            ]
+        });
+        let scope = vec![
+            mima_core::SaveKey::Key("list".into()),
+            mima_core::SaveKey::Index(0),
+        ];
+        let current = root["list"][0].as_object().unwrap();
+        let suggestions = infer_object_field_suggestions(&root, &scope, current);
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].key, "new_flag");
+        assert_eq!(suggestions[0].occurrences, 2);
+        assert_eq!(suggestions[0].total, 2);
+        assert_eq!(suggestions[0].value, Value::Bool(false));
+    }
+
+
+    #[test]
+    fn rpgmaker_inference_ignores_jsonex_metadata_and_unwraps_arrays() {
+        let items = vec![
+            serde_json::json!({
+                "@c": 10,
+                "@": "Game_Item",
+                "name": "Potion",
+                "tags": {"@c": 11, "@a": ["heal"]}
+            }),
+            serde_json::json!({
+                "@c": 12,
+                "@": "Game_Item",
+                "name": "Ether",
+                "tags": {"@c": 13, "@a": ["mana"]}
+            }),
+        ];
+        let template = infer_array_item_template(&items).unwrap();
+        let keys: Vec<&str> = template.fields.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(keys, vec!["name", "tags"]);
+        assert!(keys.iter().all(|k| !k.starts_with('@')));
+        let tags = template.fields.iter().find(|f| f.key == "tags").unwrap();
+        assert!(tags.value.is_array());
+        assert!(matches!(template.value, Value::Object(_)));
+
+        let root = serde_json::json!({
+            "party": {
+                "@c": 1,
+                "_actors": {"@c": 2, "@a": [
+                    {"@c": 3, "@": "Actor", "name": "A"},
+                    {"@c": 4, "@": "Actor", "name": "B", "nickname": ""}
+                ]},
+                "@": "Game_Party"
+            }
+        });
+        let scope = vec![
+            mima_core::SaveKey::Key("party".into()),
+            mima_core::SaveKey::Key("_actors".into()),
+            mima_core::SaveKey::Index(0),
+        ];
+        let current = root["party"]["_actors"]["@a"][0].as_object().unwrap();
+        let suggestions = infer_object_field_suggestions(&root, &scope, current);
+        let keys: Vec<&str> = suggestions.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(keys, vec!["nickname"]);
+    }
+
+    #[test]
+    fn save_history_dedupes_and_caps_recent_entries() {
+        let mut history = SaveHistory::default();
+        history.record_file("/saves/a.json");
+        history.record_file("/saves/b.json");
+        history.record_file("/saves/a.json");
+        assert_eq!(
+            history.recent_files,
+            vec!["/saves/a.json", "/saves/b.json"]
+        );
+        for i in 0..20 {
+            history.record_folder(&format!("/save/folder{i}"));
+        }
+        assert_eq!(history.recent_folders.len(), MAX_HISTORY_FOLDERS);
+        assert_eq!(history.recent_folders[0], "/save/folder19");
+        assert_eq!(normalize_history_path("/a/b/"), "/a/b");
+        assert_eq!(normalize_history_path("/"), "/");
+    }
+
 }

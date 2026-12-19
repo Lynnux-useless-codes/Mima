@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" role="img" aria-label="Floppy disk with heart">
+  <title>Floppy disk with heart label</title>
+  <!-- floppy body -->
+  <rect x="8" y="8" width="32" height="32" rx="4" fill="#3B82F6"/>
+  <!-- shutter -->
+  <rect x="18" y="9" width="12" height="10" rx="1" fill="#CBD5E1"/>
+  <rect x="26.5" y="12" width="4" height="4" rx="1" fill="#2563EB"/>
+  <!-- label -->
+  <rect x="14" y="24" width="20" height="11" rx="1.5" fill="#FFFFFF"/>
+  <!-- heart on the label -->
+  <path d="M24 35.5s-5.5-3.6-7.4-6.4c-1.3-2.1-.2-5.1 2.3-5.1 1.6 0 2.9.9 3.6 2.1.7-1.2 2-2.1 3.6-2.1 2.5 0 3.6 3 2.3 5.1C29.5 31.9 24 35.5 24 35.5z" fill="#EF4444"/>
+</svg>

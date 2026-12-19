@@ -126,6 +126,54 @@ the original entry bytes are backed up for Undo. Fonts are read from `fonts/`,
 `game/fonts/`, and `.rpa` archives, falling back to installed system CJK fonts
 when the game ships none.
 
+## Cheats
+
+The **Cheats** tab keeps a searchable history of game folders you add. Click
+**Add game** in its sidebar, pick a game folder, and Mima detects the engine
+and shows installable cheats for it:
+
+- **RPG Maker MV/MZ** — an in-game cheat menu (F8: gold, max gold, heal party,
+  party level +5, all items x99, walk-through toggle), walk-through walls, no
+  random encounters, and max gold on new game. Installed as one
+  `js/plugins/MimaCheats.js` plugin registered in `plugins.js`.
+- **Ren'Py** — Python debug console + developer menu, skip unseen text, and
+  unlimited rollback. Installed as `game/mima_cheats.rpy`; the bundled
+  **0x52 URM Cheat Mod** archive is embedded in Mima and installed as
+  `game/0x52_URM.rpa` (no external Downloads folder needed).
+- **KiriKiri / other engines** — no generic installable cheats yet; the Save
+  Editor hop still works when a supported save file is present.
+
+Each cheat has its own **Install / Uninstall** button; uninstalling the last
+cheat removes Mima's generated plugin/script and restores backed-up originals
+from the game folder's `.mima/cheats/backup` directory. Restart the game after
+changing cheats. If Mima finds a save file inside the game folder (common save
+folders such as `save/`, `www/save/`, `game/saves/`, `Save/`, or direct root save
+files), the game's main panel shows **Open in Save Editor ↗** to jump straight
+to that save. Game history and launch options are stored in `~/.config/Mima/cheats.json`.
+
+### Game launcher
+
+**Settings → Games** sets the default Wine/Proton prefix path (default
+`~/Games/Prefix/Mima/default`; `~` expands to your home folder). Each game's
+Launch options can instead switch to its **own prefix**, shown as
+`~/Games/Prefix/Mima/<game-id-or-name>`: Mima prefers a Steam app ID
+(`steam_appid.txt`), DLsite code (`RJ…`/`VJ…`), or matching Mima project ID,
+and otherwise sanitizes the game name. Missing prefix folders are created on
+first launch. The selected game's **Launch** card has a **▶ Launch game** button that turns
+into **■ Close game** while the process is running. **▾ Launch options** exposes
+an executable dropdown (`.exe`, `.sh`, `.py`, AppImage/native launchers found in
+the game folder), a locale dropdown (`LANG`/`LC_ALL`: English US/UK, Japanese,
+Simplified/Traditional Chinese, Korean, Spanish, French, German, Portuguese,
+Russian, or system default), plus offline/online sandbox and bubblewrap/raw
+toggles, and a **Bubblewrap options** group: writable home, shared host `/tmp`,
+X11 socket, XDG runtime socket (Wayland/Pulse/D-Bus), `--unshare-pid`,
+`--new-session`, `--die-with-parent`, `--unshare-ipc`, and `--unshare-uts`.
+This is a Rust port of `~/Games/Prefix/env.sh`: `.exe` files run via
+`umu-run` under the GE-Proton prefix, all launchers use bubblewrap by default,
+NW.js `package.json` Chromium flags are patched when present, and output goes
+to `~/Games/Prefix/latest.log`. Closing a game terminates its process group
+(with a SIGKILL fallback after two seconds).
+
 ## KiriKiri
 
 ### Strings
@@ -240,13 +288,16 @@ The desktop app hosts the server automatically in a background thread and
 shows the endpoint (plus copy-ready configs for OpenCode, Claude Code,
 Antigravity, and ChatGPT/Codex) in **Settings → MCP Server**. The port is
 editable there and persisted as `mcp_port` in
-`~/.config/Lynnux/Mima/settings.json` (default `11205`). The standalone
-binary uses `--port` or `MIMA_MCP_PORT` instead.
+`~/.config/Mima/settings.json` (default `11205`). The standalone
+binary uses `--port` or `MIMA_MCP_PORT` instead. AI clients can also load,
+inspect, and stage edits for Save Editor files (direct file paths only; folders
+are rejected) and write them back after confirmation, with the usual `.bak`
+backup.
 
 Per-project cache storage can be switched in **Settings → Storage → Cache
 location**:
 
-- **App config** — `~/.config/Lynnux/Mima/cache/projects/<id>` (default)
+- **App config** — `~/.config/Mima/cache/projects/<id>` (default)
 - **Project folder** — `<game root>/.mima`
 
 Existing caches are copied lazily to the selected location when a project is
@@ -282,6 +333,13 @@ MCP endpoint: `http://127.0.0.1:11205/mcp` (health check: `/health`).
 | `translate_strings` | Translate selected lines/ranges or exact keys in one file, e.g. `lines: ["5-9", "12"]`. |
 | `translation_status` | Poll the current/last job: status, counts, failures, current file, elapsed time. |
 | `translation_cancel` | Stop after the in-flight batch; completed strings stay saved. |
+| `load_save` | Load one direct save file (not a folder) into the session: JSON/SAV, KiriKiri, RPG Maker MV, Ren'Py, OpenBOR, Unity `.NET` BinaryFormatter, or Easy Save 3 `.es3`/`.txt`. Returns format, field counts, types, top-level keys, and pending state. |
+| `get_save_info` | Summary for a direct save file (loading it if needed): format, field/kind counts, top-level keys, and staged pending changes. |
+| `list_save_fields` | Paginated/searchable editable save fields with exact `path`, `kind`, `value`, and normalized `template` (filter by `query` and/or `kind`). |
+| `get_save_field` | One save field by exact path, including deterministic field context/examples and saved notes/explanations from `saves.jsonl`. |
+| `set_save_values` | Stage value edits in memory for an existing field (does **not** write disk); returns old/new pending changes to review. |
+| `write_save` | Write staged changes back to the save file in its original format, keeping `<file>.bak`. Requires `confirm: true` after the user confirms the pending changes; refuses if the file changed on disk since load. |
+| `discard_save_changes` | Drop unsaved staged save edits and reload the file from disk. |
 
 Translation jobs use the app's configured Ollama model, prompt and glossary.
 Only one job runs at a time (the app and MCP share a project lock), progress is
@@ -292,9 +350,13 @@ embedded server); jobs from a separate `mima-mcp` process show an indeterminate
 “MCP translation running…” badge. Keep Mima (or the `mima-mcp` process) running
 until the job completes.
 Read tools never modify a project; `create_project` updates `projects.json` and
-the project cache, and translation tools update `strings.jsonl`. Extraction
-started by `create_project` runs in the background; poll `list_projects` or
-`get_project` until its `extracting` flag is false before translating.
+the project cache, and translation tools update `strings.jsonl`. Save tools only
+accept direct save file paths (folders are rejected and never scanned);
+`set_save_values` stages edits in memory, and only `write_save` with
+`confirm: true` modifies a save file on disk (always keeping a `.bak` backup).
+Extraction started by `create_project` runs in the background; poll
+`list_projects` or `get_project` until its `extracting` flag is false before
+translating.
 
 Projects are identified by id, exact name/path, or a unique substring;
 `project` may be omitted when Mima knows exactly one project.
@@ -373,5 +435,5 @@ That's the core metaphor behind the tool: Mima "possesses" a game — slipping i
 
 Beyond the theme, it stuck for practical reasons:
 
-- **Ergonomic:** Short and easy to type as the `mima` binary and clean in config paths (`~/.config/Lynnux/Mima`).
+- **Ergonomic:** Short and easy to type as the `mima` binary and clean in config paths (`~/.config/Mima`).
 - **On-brand:** Memorable for a niche tool built for the same crowd that plays RPG Maker and Touhou fan games, rather than a generic name like `GameTranslator`.
