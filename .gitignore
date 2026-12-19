@@ -1,0 +1,31 @@
+# Rust / Cargo build output
+/target/
+**/*.rs.bk
+
+# Nix / direnv
+/result
+/result-*
+.direnv/
+.envrc
+
+# Local Mima project caches and translator artifacts
+.mima/
+**/.mima/
+
+# Logs and temporary output
+*.log
+*.tmp
+/outputs/
+
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Editors and OS noise
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

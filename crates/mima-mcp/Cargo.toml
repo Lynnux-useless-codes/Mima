@@ -1,0 +1,14 @@
+[package]
+name = "mima-mcp"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "mima-mcp"
+path = "src/main.rs"
+
+[dependencies]
+mima-core = { path = "../mima-core" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

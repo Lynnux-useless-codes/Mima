@@ -1,0 +1,19 @@
+[package]
+name = "mima-ui"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "mima"
+path = "src/main.rs"
+
+[dependencies]
+mima-core = { path = "../mima-core" }
+mima-mcp = { path = "../mima-mcp" }
+gpui = "0.2.2"
+rfd = "0.15"
+anyhow.workspace = true
+async-channel = "2"
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true

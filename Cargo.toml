@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = ["crates/mima-core", "crates/mima-ui", "crates/mima-mcp"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+libc = "0.2.152"
+tlg-rs = { version = "1.1.0", default-features = false, features = ["image"] }
+
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
+# Local fix: don't panic when Vulkan surface reconfiguration fails (e.g.
+# moving the window between monitors on some drivers).
+blade-graphics = { path = "vendor/blade-graphics" }
+
+# GPUI's text stack (cosmic-text, swash, font rasterization) is unusably slow
+# when built at opt-level 0: scrolling drops to ~30fps. Optimize dependencies
+# in dev builds; our own crates stay debuggable.
+[profile.dev.package."*"]
+opt-level = 3
+
+# tlg-rs does byte-parallel pixel math that relies on wrapping u32 arithmetic,
+# but doesn't use wrapping_* operations. Disable overflow checks for it in dev.
+[profile.dev.package.tlg-rs]
+overflow-checks = false
