@@ -1,7 +1,9 @@
 //! Engine-specific installable cheats for the Cheats tab.
 //!
 //! RPG Maker MV/MZ cheats install one `MimaCheats.js` plugin (registered in
-//! `js/plugins.js`) whose flags select the enabled features. Ren'Py cheats
+//! `js/plugins.js`) whose flags select the enabled features. The bundled
+//! paramonos RPG Maker MV/MZ Cheat UI is installed separately as
+//! `<www>/cheat/` plus a `js/main.js` loader hook. Ren'Py cheats
 //! install a small `game/mima_cheats.rpy` init file. Installed state and
 //! original-file backups live under `<game>/.mima/cheats/` so uninstalling
 //! restores the game files.
@@ -11,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CheatInfo {
@@ -29,6 +32,12 @@ struct CheatDef {
 }
 
 const RPGM_CHEATS: &[CheatDef] = &[
+    CheatDef {
+        id: "rpgm_cheat_ui",
+        title: "RPG Maker Cheat UI (C)",
+        description: "Installs the bundled paramonos RPG Maker MV/MZ Cheat UI v2.3.0 window: edit items, skills, stats, switches and variables, teleport on a map minimap, control battles, change game speed, view message logs and more.",
+        note: "Press C in-game to open the cheat window (Esc closes); Ctrl+K searches features, M opens the minimap, H opens the message log. Bundled in Mima; restart the game after installing or uninstalling.",
+    },
     CheatDef {
         id: "rpgm_cheat_menu",
         title: "In-game Cheat Menu",
@@ -227,6 +236,29 @@ const RPGM_JS: &str = r#"// MimaCheats.js — installed by Mima's Cheats tab.
 
 const RPGM_PLUGIN_NAME: &str = "MimaCheats";
 const RPGM_PLUGIN_DESC: &str = "Mima Cheats";
+
+/// Bundled paramonos RPG Maker MV/MZ Cheat UI v2.3.0. Embedded in Mima so
+/// installing it never depends on the original Downloads folder or network.
+const RPGM_CHEAT_UI_FILES: &[(&str, &[u8])] = &[
+    (
+        "cheat.css",
+        include_bytes!("../assets/cheats/rpgm-cheat-ui/cheat/cheat.css"),
+    ),
+    (
+        "cheat.js",
+        include_bytes!("../assets/cheats/rpgm-cheat-ui/cheat/cheat.js"),
+    ),
+    (
+        "init/import.js",
+        include_bytes!("../assets/cheats/rpgm-cheat-ui/cheat/init/import.js"),
+    ),
+    (
+        "LICENSES.txt",
+        include_bytes!("../assets/cheats/rpgm-cheat-ui/cheat/LICENSES.txt"),
+    ),
+];
+const RPGM_CHEAT_UI_VERSION_JSON: &[u8] =
+    include_bytes!("../assets/cheats/rpgm-cheat-ui/cheat-version-description.json");
 
 fn catalog(engine: EngineId) -> &'static [CheatDef] {
     match engine {
@@ -433,6 +465,193 @@ fn rpgm_params(installed: &[String]) -> [(&'static str, bool); 4] {
     ]
 }
 
+fn remove_path(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            std::fs::remove_dir_all(path)
+                .map_err(|e| format!("cannot remove folder {}: {e}", path.display()))
+        }
+        Ok(_) => std::fs::remove_file(path)
+            .map_err(|e| format!("cannot remove file {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot inspect {}: {e}", path.display())),
+    }
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("cannot create folder {}: {e}", dst.display()))?;
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("cannot read folder {}: {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read folder {}: {e}", src.display()))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("cannot inspect {}: {e}", from.display()))?;
+        if ft.is_dir() {
+            copy_tree(&from, &to)?;
+        } else if ft.is_file() {
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create folder {}: {e}", parent.display()))?;
+            }
+            std::fs::copy(&from, &to)
+                .map_err(|e| format!("cannot copy {} to {}: {e}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn backup_tree_if_missing(root: &Path, rel: &str) -> Result<(), String> {
+    let src = root.join(rel);
+    if !src.is_dir() {
+        return Ok(());
+    }
+    let dst = backup_dir(root).join(rel);
+    if dst.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create cheat backup folder: {e}"))?;
+    }
+    copy_tree(&src, &dst)
+}
+
+fn restore_tree_or_remove(root: &Path, rel: &str) -> Result<(), String> {
+    let target = root.join(rel);
+    let backup = backup_dir(root).join(rel);
+    if backup.is_dir() {
+        remove_path(&target)?;
+        copy_tree(&backup, &target)
+    } else {
+        remove_path(&target)
+    }
+}
+
+fn patch_rpgm_mz_main(text: &str) -> Result<String, String> {
+    if text.contains("cheat/init/import.js") {
+        return Ok(text.to_string());
+    }
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut done = false;
+    for line in text.split_inclusive('\n') {
+        out.push_str(line);
+        if !done && line.trim_start().starts_with("const scriptUrls = [") {
+            if !line.ends_with('\n') {
+                out.push_str(nl);
+            }
+            out.push_str("    \"cheat/init/import.js\",");
+            out.push_str(nl);
+            done = true;
+        }
+    }
+    if !done {
+        return Err("could not find `const scriptUrls = [` in js/main.js".into());
+    }
+    Ok(out)
+}
+
+fn patch_rpgm_mv_main(text: &str) -> Result<String, String> {
+    if text.contains("cheat/init/import.js") {
+        return Ok(text.to_string());
+    }
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = String::with_capacity(text.len() + 160);
+    let mut done = false;
+    for line in text.split_inclusive('\n') {
+        out.push_str(line);
+        if !done && line.trim_start().starts_with("PluginManager.setup($plugins);") {
+            let indent: String = line
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect();
+            if !line.ends_with('\n') {
+                out.push_str(nl);
+            }
+            out.push_str(&indent);
+            out.push_str("// auto generated for cheat");
+            out.push_str(nl);
+            out.push_str(&indent);
+            out.push_str("PluginManager._path = 'js/plugins/';");
+            out.push_str(nl);
+            out.push_str(&indent);
+            out.push_str("PluginManager.loadScript('../../cheat/init/import.js');");
+            out.push_str(nl);
+            done = true;
+        }
+    }
+    if !done {
+        return Err("could not find `PluginManager.setup($plugins);` in js/main.js".into());
+    }
+    Ok(out)
+}
+
+fn apply_rpgm_cheat_ui(
+    root: &Path,
+    base: &Path,
+    engine: EngineId,
+    active: bool,
+) -> Result<(), String> {
+    let prefix = rel_prefix(root, base);
+    let main_rel = format!("{prefix}js/main.js");
+    let cheat_rel = format!("{prefix}cheat");
+    let desc_rel = format!("{prefix}cheat-version-description.json");
+    let main_path = root.join(&main_rel);
+    let backup_main = backup_dir(root).join(&main_rel);
+
+    if active {
+        let text = std::fs::read_to_string(&main_path).map_err(|e| {
+            format!(
+                "cannot read {} (Cheat UI requires an unpacked js/main.js): {e}",
+                main_path.display()
+            )
+        })?;
+        let patched = match engine {
+            EngineId::RpgMakerMv => patch_rpgm_mv_main(&text)?,
+            EngineId::RpgMakerMz => patch_rpgm_mz_main(&text)?,
+            _ => return Err("Cheat UI is only available for RPG Maker MV/MZ".into()),
+        };
+        // main.js backup also marks that Mima owns the Cheat UI install.
+        // Only capture pre-existing files the first time; re-applying while
+        // updating other cheats must not back up our own generated files.
+        if !backup_main.is_file() {
+            backup_tree_if_missing(root, &cheat_rel)?;
+            backup_if_missing(root, &desc_rel)?;
+            backup_if_missing(root, &main_rel)?;
+        }
+
+        let cheat_dir = root.join(&cheat_rel);
+        remove_path(&cheat_dir)?;
+        std::fs::create_dir_all(&cheat_dir)
+            .map_err(|e| format!("cannot create folder {}: {e}", cheat_dir.display()))?;
+        for (rel, data) in RPGM_CHEAT_UI_FILES {
+            let path = cheat_dir.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create folder {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&path, data)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        }
+        let desc_path = root.join(&desc_rel);
+        std::fs::write(&desc_path, RPGM_CHEAT_UI_VERSION_JSON)
+            .map_err(|e| format!("cannot write {}: {e}", desc_path.display()))?;
+        if patched != text {
+            std::fs::write(&main_path, patched)
+                .map_err(|e| format!("cannot write {}: {e}", main_path.display()))?;
+        }
+    } else if backup_main.is_file() {
+        restore_or_remove(root, &main_rel)?;
+        restore_tree_or_remove(root, &cheat_rel)?;
+        restore_or_remove(root, &desc_rel)?;
+    }
+    Ok(())
+}
+
 fn apply_rpgm(root: &Path, engine: EngineId, installed: &[String]) -> Result<(), String> {
     let base = rpgm_base(root, engine)
         .ok_or_else(|| "cannot find the RPG Maker game folder".to_string())?;
@@ -443,6 +662,7 @@ fn apply_rpgm(root: &Path, engine: EngineId, installed: &[String]) -> Result<(),
     let plugins_path = root.join(&plugins_rel);
     let params = rpgm_params(installed);
     let any_active = params.iter().any(|(_, active)| *active);
+    let cheat_ui_active = installed.iter().any(|id| id == "rpgm_cheat_ui");
 
     let original_plugins = std::fs::read_to_string(&plugins_path).ok();
     let mut parsed = match &original_plugins {
@@ -531,6 +751,7 @@ fn apply_rpgm(root: &Path, engine: EngineId, installed: &[String]) -> Result<(),
             std::fs::write(&plugins_path, header)
                 .map_err(|e| format!("cannot write {}: {e}", plugins_path.display()))?;
         }
+        apply_rpgm_cheat_ui(root, &base, engine, cheat_ui_active)?;
         return Ok(());
     }
 
@@ -558,7 +779,8 @@ fn apply_rpgm(root: &Path, engine: EngineId, installed: &[String]) -> Result<(),
             }
         }
     }
-    restore_or_remove(root, &plugin_rel)
+    restore_or_remove(root, &plugin_rel)?;
+    apply_rpgm_cheat_ui(root, &base, engine, cheat_ui_active)
 }
 
 fn render_renpy_script(installed: &[String]) -> Option<String> {
@@ -635,6 +857,21 @@ fn apply_renpy(root: &Path, installed: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether any installable cheat for `engine` matches a sidebar search term
+/// (id, title, description, or note). Used by the Cheats game-history search.
+pub fn catalog_matches(engine: EngineId, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    catalog(engine).iter().any(|def| {
+        def.id.to_lowercase().contains(&query)
+            || def.title.to_lowercase().contains(&query)
+            || def.description.to_lowercase().contains(&query)
+            || def.note.to_lowercase().contains(&query)
+    })
 }
 
 /// List installable cheats for an engine with their current installed state.
@@ -748,6 +985,447 @@ pub fn find_game_save_file(root: &Path) -> Option<PathBuf> {
     });
     found.dedup();
     found.into_iter().next()
+}
+
+fn normalize_game_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_generic_game_token(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let norm = normalize_game_token(trimmed);
+    if norm.len() < 4 || !trimmed.chars().any(|c| c.is_alphabetic()) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    if bytes.len() > 1 && bytes[0] == b'v' && bytes[1].is_ascii_digit() {
+        return true;
+    }
+    matches!(
+        norm.as_str(),
+        "game"
+            | "games"
+            | "data"
+            | "www"
+            | "bin"
+            | "binaries"
+            | "win64"
+            | "win32"
+            | "steam"
+            | "xlibrary"
+            | "demo"
+            | "build"
+            | "release"
+            | "windows"
+            | "linux"
+            | "pc"
+            | "mima"
+            | "prefix"
+            | "default"
+            | "drivec"
+            | "programfiles"
+            | "programfilesx86"
+            | "users"
+            | "steamuser"
+            | "localappdata"
+            | "appdata"
+            | "roaming"
+            | "locallow"
+            | "temp"
+            | "saves"
+            | "save"
+    )
+}
+
+/// Collect normalized identifiers for a game: product/exe/folder names
+/// (strong) and companies (weak, from Unity app.info).
+fn collect_game_save_tokens(root: &Path) -> (HashSet<String>, HashSet<String>) {
+    let mut strong = HashSet::new();
+    let mut company = HashSet::new();
+    let mut add_strong = |raw: &str| {
+        if !is_generic_game_token(raw) {
+            strong.insert(normalize_game_token(raw));
+        }
+    };
+    let mut add_company = |raw: &str| {
+        if !is_generic_game_token(raw) {
+            let norm = normalize_game_token(raw);
+            if norm.len() >= 3 {
+                company.insert(norm);
+            }
+        }
+    };
+    if let Some(name) = root.file_name() {
+        add_strong(&name.to_string_lossy());
+    }
+    let mut ancestor = root.parent();
+    for _ in 0..2 {
+        let Some(parent) = ancestor else { break };
+        if let Some(name) = parent.file_name() {
+            add_strong(&name.to_string_lossy());
+        }
+        ancestor = parent.parent();
+    }
+    for exe in crate::launcher::find_executables(root) {
+        if let Some(stem) = exe.file_stem() {
+            add_strong(&stem.to_string_lossy());
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with("_data") && name.len() > 5 {
+                add_strong(&name[..name.len() - 5]);
+                if let Ok(info) = std::fs::read_to_string(path.join("app.info")) {
+                    let lines: Vec<&str> = info
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    if let Some(company_line) = lines.first() {
+                        add_company(company_line);
+                    }
+                    if let Some(product_line) = lines.get(1) {
+                        add_strong(product_line);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(root.join("package.json")) {
+        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            if let Some(name) = value.get("name").and_then(Value::as_str) {
+                add_strong(name);
+            }
+            if let Some(title) = value
+                .get("window")
+                .and_then(|w| w.get("title"))
+                .and_then(Value::as_str)
+            {
+                add_strong(title);
+            }
+        }
+    }
+    (strong, company)
+}
+
+fn prefix_component_score(
+    component: &str,
+    strong: &HashSet<String>,
+    company: &HashSet<String>,
+) -> i32 {
+    let norm = normalize_game_token(component);
+    if norm.len() < 3 {
+        return 0;
+    }
+    if strong.contains(&norm) {
+        return 12;
+    }
+    if company.contains(&norm) {
+        return 2;
+    }
+    if norm.len() >= 6 {
+        for token in strong {
+            if token.len() >= 6 && (norm.starts_with(token) || norm.ends_with(token)) {
+                return 5;
+            }
+        }
+    }
+    0
+}
+
+struct PrefixSaveCandidate {
+    score: i32,
+    mtime: u128,
+    path: PathBuf,
+}
+
+fn prefix_save_file_score(path: &Path, path_score: i32) -> i32 {
+    let mut score = path_score;
+    let full = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if full.contains("/gamedata/runtime") {
+        score += 18;
+    }
+    for marker in [
+        "/save/",
+        "/saves/",
+        "/savedata/",
+        "/save data/",
+        "/saved games/",
+        "/savefiles/",
+        "/save_files/",
+        "/slots/",
+        "/persistent/",
+    ] {
+        if full.contains(marker) {
+            score += 14;
+        }
+    }
+    if full.contains("/runtime/") {
+        score += 6;
+    }
+    for bad in [
+        "/steamcloud",
+        "/cielos_state",
+        "/mediastate",
+        "/cache/",
+        "/logs/",
+        "/crash",
+        "/shadercache",
+        "/settings/",
+        "/config/",
+        "/preferences/",
+    ] {
+        if full.contains(bad) {
+            score -= 28;
+        }
+    }
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        ext.as_str(),
+        "sav" | "rpgsave" | "rmmzsave" | "es3" | "ksd" | "kdt" | "save"
+    ) {
+        score += 8;
+    }
+    for needle in [
+        "save",
+        "autosave",
+        "quicksave",
+        "savegame",
+        "progression",
+        "progress",
+        "slot",
+        "player",
+        "playerdata",
+        "stats",
+        "missions",
+        "diary",
+        "inventory",
+        "world",
+        "profile",
+        "persistent",
+        "file",
+    ] {
+        if stem.contains(needle) {
+            score += 10;
+            break;
+        }
+    }
+    if stem == "progression"
+        || stem.starts_with("save")
+        || stem.starts_with("autosave")
+        || stem.starts_with("slot")
+    {
+        score += 4;
+    }
+    for needle in [
+        "config",
+        "settings",
+        "preferences",
+        "manifest",
+        "metadata",
+        "state",
+        "sync",
+        "prewarm",
+        "index",
+        "cache",
+        "readme",
+    ] {
+        if stem.contains(needle) {
+            score -= 16;
+            break;
+        }
+    }
+    score
+}
+
+const PREFIX_SKIP_DIRS: &[&str] = &[
+    "cache",
+    "caches",
+    "crashdumps",
+    "shadercache",
+    "gpucache",
+    "logs",
+    "temp",
+    "tmp",
+    "inetcache",
+    "history",
+    "microsoft",
+    "windows",
+    "dxvk",
+    "nvidia",
+    "connecteddevicesplatform",
+    "packages",
+    "programs",
+    "comms",
+    "templates",
+    "google",
+    "mozilla",
+    "node_modules",
+    "gtk-3.0",
+    "gstreamer-1.0",
+    "d3dscache",
+];
+
+fn walk_prefix_save_dir(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    path_score: i32,
+    strong_hit: bool,
+    strong: &HashSet<String>,
+    company: &HashSet<String>,
+    out: &mut Vec<PrefixSaveCandidate>,
+) {
+    if depth > max_depth || out.len() >= 5000 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let lower = name.to_ascii_lowercase();
+            if PREFIX_SKIP_DIRS.contains(&lower.as_str()) {
+                continue;
+            }
+            let component_score = prefix_component_score(&name, strong, company);
+            let child_score = path_score + component_score;
+            let child_strong = strong_hit || component_score >= 5;
+            walk_prefix_save_dir(
+                &entry.path(),
+                depth + 1,
+                max_depth,
+                child_score,
+                child_strong,
+                strong,
+                company,
+                out,
+            );
+        } else if file_type.is_file() && strong_hit {
+            let path = entry.path();
+            if !is_save_candidate(&path) {
+                continue;
+            }
+            let score = prefix_save_file_score(&path, path_score);
+            let mtime = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            out.push(PrefixSaveCandidate {
+                score,
+                mtime,
+                path,
+            });
+        }
+    }
+}
+
+/// Find the game's most likely save file inside a Wine/Proton prefix. Matches
+/// product/folder/executable (and Unity `app.info`) names against AppData,
+/// Documents, Saved Games and ProgramData paths, then prefers save-like files
+/// over config/state/log files. Used when a Windows game stores saves outside
+/// its install folder (e.g. `AppData/LocalLow/<Company>/<Game>`).
+pub fn find_game_save_file_in_prefix(game_root: &Path, prefix: &Path) -> Option<PathBuf> {
+    if !game_root.is_dir() || !prefix.is_dir() {
+        return None;
+    }
+    let prefix_root = if prefix.join("drive_c").is_dir() {
+        prefix.to_path_buf()
+    } else if prefix.join("pfx").join("drive_c").is_dir() {
+        prefix.join("pfx")
+    } else {
+        return None;
+    };
+    let (strong, company) = collect_game_save_tokens(game_root);
+    if strong.is_empty() {
+        return None;
+    }
+    let mut found: Vec<PrefixSaveCandidate> = Vec::new();
+    let users_dir = prefix_root.join("drive_c").join("users");
+    if let Ok(users) = std::fs::read_dir(&users_dir) {
+        for user in users.flatten() {
+            let Ok(file_type) = user.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let user_root = user.path();
+            for sub in [
+                "AppData/LocalLow",
+                "AppData/Roaming",
+                "AppData/Local",
+                "Documents",
+                "My Documents",
+                "Saved Games",
+            ] {
+                let base = user_root.join(sub);
+                if base.is_dir() {
+                    walk_prefix_save_dir(
+                        &base,
+                        0,
+                        7,
+                        0,
+                        false,
+                        &strong,
+                        &company,
+                        &mut found,
+                    );
+                }
+            }
+        }
+    }
+    let program_data = prefix_root.join("drive_c").join("ProgramData");
+    if program_data.is_dir() {
+        walk_prefix_save_dir(
+            &program_data,
+            0,
+            6,
+            0,
+            false,
+            &strong,
+            &company,
+            &mut found,
+        );
+    }
+    if found.is_empty() {
+        return None;
+    }
+    found.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.mtime.cmp(&a.mtime))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    found.dedup_by(|a, b| a.path == b.path);
+    found.into_iter().next().map(|candidate| candidate.path)
 }
 
 fn collect_save_candidates(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -898,7 +1576,7 @@ mod tests {
         let original = std::fs::read_to_string(&plugins_path).unwrap();
 
         let list = available_cheats(&root, EngineId::RpgMakerMv);
-        assert_eq!(list.len(), 4);
+        assert_eq!(list.len(), 5);
         assert!(list.iter().all(|c| !c.installed));
 
         install_cheat(&root, EngineId::RpgMakerMv, "rpgm_cheat_menu").unwrap();
@@ -956,6 +1634,116 @@ mod tests {
         );
         assert!(install_cheat(&root, EngineId::RpgMakerMv, "bogus").is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rpgm_cheat_ui_installs_mz_and_restores_original_files() {
+        let root = temp_dir("cheat-ui-mz");
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(root.join("js")).unwrap();
+        std::fs::write(root.join("data/System.json"), "{}").unwrap();
+        std::fs::write(root.join("js/rmmz_core.js"), "// core").unwrap();
+        let main_path = root.join("js/main.js");
+        let original_main = "const scriptUrls = [\n    \"js/libs/pixi.js\",\n    \"js/rmmz_core.js\"\n];\n";
+        std::fs::write(&main_path, original_main).unwrap();
+        // Pre-existing user Cheat UI files must be backed up and restored.
+        std::fs::create_dir_all(root.join("cheat")).unwrap();
+        std::fs::write(root.join("cheat/custom.txt"), "user custom").unwrap();
+        std::fs::write(root.join("cheat-version-description.json"), "{\"version\":\"old\"}").unwrap();
+        std::fs::write(
+            root.join("js/plugins.js"),
+            "var $plugins = [{\"name\":\"Other\",\"status\":true,\"description\":\"\",\"parameters\":{}}];\n",
+        )
+        .unwrap();
+
+        install_cheat(&root, EngineId::RpgMakerMz, "rpgm_cheat_ui").unwrap();
+        let main = std::fs::read_to_string(&main_path).unwrap();
+        assert!(main.contains("    \"cheat/init/import.js\",\n    \"js/libs/pixi.js\","));
+        assert_eq!(main.matches("cheat/init/import.js").count(), 1);
+        assert_eq!(
+            std::fs::read(root.join("cheat/cheat.js")).unwrap(),
+            RPGM_CHEAT_UI_FILES[1].1
+        );
+        assert!(root.join("cheat/init/import.js").is_file());
+        assert_eq!(
+            std::fs::read(root.join("cheat-version-description.json")).unwrap(),
+            RPGM_CHEAT_UI_VERSION_JSON
+        );
+        assert!(!root.join("cheat/custom.txt").exists());
+        assert!(!root.join("js/plugins/MimaCheats.js").exists());
+        // Install another RPG Maker cheat; Cheat UI stays installed once.
+        install_cheat(&root, EngineId::RpgMakerMz, "rpgm_walk_through").unwrap();
+        let main = std::fs::read_to_string(&main_path).unwrap();
+        assert_eq!(main.matches("cheat/init/import.js").count(), 1);
+        assert!(root.join("js/plugins/MimaCheats.js").is_file());
+
+        uninstall_cheat(&root, EngineId::RpgMakerMz, "rpgm_cheat_ui").unwrap();
+        assert_eq!(std::fs::read_to_string(&main_path).unwrap(), original_main);
+        assert_eq!(
+            std::fs::read_to_string(root.join("cheat/custom.txt")).unwrap(),
+            "user custom"
+        );
+        assert!(!root.join("cheat/cheat.js").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("cheat-version-description.json")).unwrap(),
+            "{\"version\":\"old\"}"
+        );
+        // The unrelated MimaCheats plugin is still active and untouched.
+        assert!(root.join("js/plugins/MimaCheats.js").is_file());
+        uninstall_cheat(&root, EngineId::RpgMakerMz, "rpgm_walk_through").unwrap();
+        assert!(!root.join("js/plugins/MimaCheats.js").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rpgm_cheat_ui_installs_mv_and_removes_its_files() {
+        let root = temp_dir("cheat-ui-mv");
+        std::fs::create_dir_all(root.join("www/data")).unwrap();
+        std::fs::create_dir_all(root.join("www/js")).unwrap();
+        std::fs::write(root.join("www/data/System.json"), "{}").unwrap();
+        std::fs::write(root.join("www/js/rpg_core.js"), "// core").unwrap();
+        let main_path = root.join("www/js/main.js");
+        let original_main = "var $plugins = [];\nPluginManager.setup($plugins);\n";
+        std::fs::write(&main_path, original_main).unwrap();
+
+        install_cheat(&root, EngineId::RpgMakerMv, "rpgm_cheat_ui").unwrap();
+        let main = std::fs::read_to_string(&main_path).unwrap();
+        assert!(main.contains(
+            "PluginManager.setup($plugins);\n// auto generated for cheat\nPluginManager._path = 'js/plugins/';\nPluginManager.loadScript('../../cheat/init/import.js');\n"
+        ));
+        assert!(root.join("www/cheat/init/import.js").is_file());
+        assert!(root.join("www/cheat/cheat.css").is_file());
+        assert!(root.join("www/cheat-version-description.json").is_file());
+        // Calling install again is idempotent.
+        install_cheat(&root, EngineId::RpgMakerMv, "rpgm_cheat_ui").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&main_path)
+                .unwrap()
+                .matches("cheat/init/import.js")
+                .count(),
+            1
+        );
+
+        uninstall_cheat(&root, EngineId::RpgMakerMv, "rpgm_cheat_ui").unwrap();
+        assert_eq!(std::fs::read_to_string(&main_path).unwrap(), original_main);
+        assert!(!root.join("www/cheat").exists());
+        assert!(!root.join("www/cheat-version-description.json").exists());
+        assert!(!root.join(".mima/cheats/manifest.json").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rpgm_main_patch_helpers_preserve_crlf_and_skip_existing_marker() {
+        let mz = "const scriptUrls = [\r\n    \"js/rmmz_core.js\"\r\n];\r\n";
+        let patched = patch_rpgm_mz_main(mz).unwrap();
+        assert!(patched.starts_with("const scriptUrls = [\r\n    \"cheat/init/import.js\",\r\n"));
+        assert_eq!(patch_rpgm_mz_main(&patched).unwrap(), patched);
+        let mv = "PluginManager.setup($plugins);\r\n";
+        let patched_mv = patch_rpgm_mv_main(mv).unwrap();
+        assert!(patched_mv.contains("PluginManager.loadScript('../../cheat/init/import.js');\r\n"));
+        assert_eq!(patch_rpgm_mv_main(&patched_mv).unwrap(), patched_mv);
+        assert!(patch_rpgm_mz_main("no marker").is_err());
+        assert!(patch_rpgm_mv_main("no marker").is_err());
     }
 
     #[test]
@@ -1047,6 +1835,56 @@ mod tests {
         assert!(!root.join(".mima/cheats/manifest.json").exists());
         assert!(install_cheat(&root, EngineId::RenPy, "rpgm_cheat_menu").is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_unity_save_inside_wine_prefix() {
+        let dir = temp_dir("prefix-save");
+        let game = dir.join("Project Exhibitionist/v3.0.1 Steam");
+        std::fs::create_dir_all(game.join("Project Exhibitionist_Data")).unwrap();
+        std::fs::write(
+            game.join("Project Exhibitionist_Data/app.info"),
+            "JoystickyLabs\nProject Exhibitionist",
+        )
+        .unwrap();
+        std::fs::write(game.join("Project Exhibitionist.exe"), b"MZ").unwrap();
+
+        let prefix = dir.join("prefix");
+        let app = prefix.join(
+            "drive_c/users/steamuser/AppData/LocalLow/JoystickyLabs/Project Exhibitionist",
+        );
+        let runtime = app.join("ProjectExhibitionist/GameData/Runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::write(runtime.join("missions.json"), "{\"missions\":[]}").unwrap();
+        std::fs::write(runtime.join("progression.json"), "{\"level\":3}").unwrap();
+        std::fs::write(runtime.join("story_progress.json"), "{\"version\":1}").unwrap();
+        std::fs::create_dir_all(app.join("SteamCloud/76561197960287930")).unwrap();
+        std::fs::write(
+            app.join("SteamCloud/76561197960287930/state.json"),
+            "{\"format\":1}",
+        )
+        .unwrap();
+        std::fs::create_dir_all(app.join("CielOS_State")).unwrap();
+        std::fs::write(
+            app.join("CielOS_State/phone-media-sync.json"),
+            "{\"photos\":[]}",
+        )
+        .unwrap();
+        // An unrelated company/game in the same prefix must not be chosen.
+        let other = prefix.join(
+            "drive_c/users/steamuser/AppData/LocalLow/OtherStudio/OtherGame",
+        );
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("save.json"), "{}").unwrap();
+
+        // The game folder itself has no save; the prefix scan finds the
+        // ProjectExhibitionist runtime progression save.
+        assert!(find_game_save_file(&game).is_none());
+        assert_eq!(
+            find_game_save_file_in_prefix(&game, &prefix),
+            Some(runtime.join("progression.json"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -132,9 +132,15 @@ The **Cheats** tab keeps a searchable history of game folders you add. Click
 **Add game** in its sidebar, pick a game folder, and Mima detects the engine
 and shows installable cheats for it:
 
-- **RPG Maker MV/MZ** — an in-game cheat menu (F8: gold, max gold, heal party,
-  party level +5, all items x99, walk-through toggle), walk-through walls, no
-  random encounters, and max gold on new game. Installed as one
+- **RPG Maker MV/MZ** — the bundled **paramonos RPG Maker MV/MZ Cheat UI
+  v2.3.0** (press `C` in-game: items, skills, stats, switches, variables,
+  teleport, minimap, battles, game speed, message log and more; `Ctrl+K`
+  searches, `M` toggles the minimap, `H` opens the message log). Installed as
+  `<www>/cheat/` + `cheat-version-description.json` with a reversible
+  `js/main.js` loader hook; original files are backed up first. Also an
+  in-game cheat menu (F8: gold, max gold, heal party, party level +5, all
+  items x99, walk-through toggle), walk-through walls, no random encounters,
+  and max gold on new game. Those flags install as one
   `js/plugins/MimaCheats.js` plugin registered in `plugins.js`.
 - **Ren'Py** — Python debug console + developer menu, skip unseen text, and
   unlimited rollback. Installed as `game/mima_cheats.rpy`; the bundled
@@ -146,10 +152,24 @@ and shows installable cheats for it:
 Each cheat has its own **Install / Uninstall** button; uninstalling the last
 cheat removes Mima's generated plugin/script and restores backed-up originals
 from the game folder's `.mima/cheats/backup` directory. Restart the game after
-changing cheats. If Mima finds a save file inside the game folder (common save
-folders such as `save/`, `www/save/`, `game/saves/`, `Save/`, or direct root save
-files), the game's main panel shows **Open in Save Editor ↗** to jump straight
-to that save. Game history and launch options are stored in `~/.config/Mima/cheats.json`.
+changing cheats. Mima looks for saves inside the game folder first (common save
+folders such as `save/`, `www/save/`, `game/saves/`, `Save/`, or direct root
+save files), then inside the selected game's Wine/Proton prefix
+(`drive_c/users/*/AppData/LocalLow`, `Roaming`, `Local`, `Documents`,
+`Saved Games`, and `ProgramData`). Prefix matching uses the game/exe/folder
+names and Unity `app.info` product/company names, so games such as **V3.0.1
+Steam** (`AppData/LocalLow/JoystickyLabs/Project Exhibitionist`) are found
+automatically; config/log/cloud-state files are avoided in favor of save-like
+files. When a save is found the game's main panel shows a `save found:` /
+`prefix save:` label and **Open in Save Editor ↗** to jump straight to it (the
+Save Editor sidebar then scans the save's folder). The game history sidebar supports favorites (star pins a game to
+the top), engine filter chips, and search across names, paths, engines and
+installable cheat names/descriptions. Hover a game row for quick
+**Launch / Stop**, **Open folder** (or **Relink** when the folder is missing),
+**Open log** and **Remove from history** actions. If a game folder is moved or
+renamed, select it and use **Relink folder…** to keep its launch options and
+cheat state. Game history and launch options are stored in
+`~/.config/Mima/cheats.json`.
 
 ### Game launcher
 
@@ -160,7 +180,11 @@ Launch options can instead switch to its **own prefix**, shown as
 (`steam_appid.txt`), DLsite code (`RJ…`/`VJ…`), or matching Mima project ID,
 and otherwise sanitizes the game name. Missing prefix folders are created on
 first launch. The selected game's **Launch** card has a **▶ Launch game** button that turns
-into **■ Close game** while the process is running. **▾ Launch options** exposes
+into **■ Close game** while the process is running. Launching shows
+**Starting…** until Mima sees the game window appear, then **Running** with the
+window title (or **No window detected** if none appears within 60 seconds). An
+unexpected exit is reported in the Launch card with the game's exit code and
+the tail of `~/Games/Prefix/latest.log`. **▾ Launch options** exposes
 an executable dropdown (`.exe`, `.sh`, `.py`, AppImage/native launchers found in
 the game folder), a locale dropdown (`LANG`/`LC_ALL`: English US/UK, Japanese,
 Simplified/Traditional Chinese, Korean, Spanish, French, German, Portuguese,
@@ -171,8 +195,9 @@ X11 socket, XDG runtime socket (Wayland/Pulse/D-Bus), `--unshare-pid`,
 This is a Rust port of `~/Games/Prefix/env.sh`: `.exe` files run via
 `umu-run` under the GE-Proton prefix, all launchers use bubblewrap by default,
 NW.js `package.json` Chromium flags are patched when present, and output goes
-to `~/Games/Prefix/latest.log`. Closing a game terminates its process group
-(with a SIGKILL fallback after two seconds).
+to `~/Games/Prefix/latest.log`. Closing a game signals the whole process tree
+Mima spawned — including children detached into their own session by
+`--new-session` — and falls back to SIGKILL after two seconds.
 
 ## KiriKiri
 

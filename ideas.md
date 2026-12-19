@@ -1,217 +1,125 @@
-# Save Editor — Local AI Ideas
+# Games & Cheats — Ideas
 
-Brainstorm for using local Ollama models to improve the Save Editor while keeping it fully usable without AI.
+Fresh brainstorm for the Cheats tab, game launcher, prefixes and cheat management.
+(Save Editor ideas are done and removed.)
 
-## Guiding principle
+## 1. High-impact launcher reliability
 
-**AI is an optional layer on top of a fully deterministic Save Editor.**
-AI must never be the thing that parses, validates, or writes save files.
+### A. Launch diagnostics panel
 
-Every AI action should end as a normal, previewable edit (or filter/diff/query) that could have been done manually.
+When a game is selected, add a **Diagnostics** drawer next to Launch options:
 
----
+- Resolved executable, working directory, prefix/proton path, locale, offline/online mode
+- Whether display (`DISPLAY`/`WAYLAND_DISPLAY`), X11 socket, runtime dir, PulseAudio socket and system audio libs are visible
+- Exact generated bubblewrap + `umu-run` command (copy button)
+- Log tail (`latest.log`) with a copy/open button and highlighted common failures:
+  - `cannot open shared object file` (missing runtime lib)
+  - `Audio and video init failed` / NAS / PulseAudio errors
+  - `mkdirat: No such file or directory` (stale temp dirs)
+  - Wine prefix errors / missing executable
+- Last exit code and uptime
 
-## 1. Low-risk, high-payoff ideas
+Turns “it launches but something is wrong” into a quick concrete clue.
 
-### A. Explain a field / key path
+### B. “Did a window appear?” state — **implemented**
 
-Select a row and open an "Explain" side panel:
+- `Starting…` → `Running` window detection via Hyprland; `No window detected` after 60s.
+- Early/non-zero exits show exit code + log tail in the Launch card.
+- **Close game** snapshots and signals the entire descendant tree (including `--new-session` children) with SIGKILL fallback.
 
-- What this key likely represents (`player.gold`, `progression.level`, `mission.entries[3].objectNameId`)
-- Whether it looks like a flag, enum, ID, count, timestamp, bitmask, or settings value
-- What nearby sibling keys suggest
-- Example values and typical ranges
+### C. Launch presets
 
-Example: select `personalDiary.unlockedEntries[4]` → "Likely an unlock flag for a diary entry; bools in this array probably correspond to diary IDs."
+Per-game sandbox/mode presets with clear names:
 
-Important: phrase it as *evidence + confidence*, not as truth. Small local models will guess, so show the actual path and values they're basing it on.
+- **Default / isolated / compatibility / raw**
+- Reset to defaults button
+- Show a short human summary: “Offline · isolated PID/IPC/UTS · shared X11 + runtime”
+- Optional per-game preset override of the global default.
 
-### B. "Explain this save" overview
+## 2. Stronger cheat management
 
-A compact summary panel at the top of the Save Editor:
+### D. “Install recommended set” and grouped cheats
 
-- Sections/files and what they seem to contain
-- Counts by type (already have this)
-- Notable values: highest progression, cash/money-like fields, unlocked counts, suspicious values
-- For folders like `Runtime/`, summarize across `missions.json`, `progression.json`, `stats.json`, `diary.json` with clickable links to jump straight to a field
+For RPG Maker and Ren'Py:
 
-This helps in huge saves (like the 9,500-value one) where the tree is overwhelming.
+- Group built-ins (`Bundled cheat UI`, `Mima basics`, `URM archive`) with badges
+- **Install recommended** / **Uninstall all** actions
+- Verify / repair generated files (detect edited or missing `MimaCheats.js`, `cheat/` files, `plugins.js` entry)
+- Show bundled version (e.g. Cheat UI v2.3.0) and last installed date
+- Warn for old NW.js versions or packed games where cheats can't be installed.
 
-### C. Semantic search — "where's my money?"
+### E. Cheat backups browser
 
-Natural-language search over the loaded file **and the pinned folder**:
+A small list under installed cheats:
 
-- "where is money"
-- "relationship level"
-- "mission completion flags"
-- "anything about the brothel level"
-- "strings that look like player names"
+- Show what original files were backed up (main.js, plugins.js, cheat folder)
+- “Restore original files” or “Remove Mima backup” after uninstall
+- Open backup folder in file manager
 
-Implementation options:
+### F. Cheat shortcuts and notes
 
-- **No AI needed first:** improve deterministic substring search + aliases, maybe path-aware scoring.
-- **With AI:** embeddings index over key paths, file names, string values, and maybe nearby JSON context; local LLM reranks top matches.
-- Results show exact file/key/value; clicking opens that file and maybe highlights the row.
+- Show keybinds on the cheat card (`C`, `Ctrl+K`, `M`, `H`, `F8`) as small key chips.
+- Quick actions: install + launch game, open game folder, open cheat config/log folder.
+- Per-game cheat notes (“works in chapter 2+”, “use with Online off”).
 
-This is a great use of the folder tree: search across files in the workspace, not just the current one.
+## 3. Prefix, Proton and runtime management
 
-### D. Natural-language → filter
+### G. Prefix manager
 
-Examples: "Show all floats over 100", "ints that are zero", "keys related to items", "true booleans".
+In Settings → Games and per game:
 
-Pipeline:
+- List known Mima prefixes with size, last used, Proton version
+- **Move to own prefix / migrate prefix** action
+- Open prefix folder, reset/delete unused prefix (with confirmation)
+- Show whether a prefix is initialized and whether it exists yet.
 
-1. LLM turns the question into a **structured filter plan**.
-2. App validates it against the file.
-3. UI shows it as editable filter chips (e.g. `type: float`, `value > 100`), so the user can tweak it.
-4. Actual filtering runs deterministically.
+### H. Proton & GAMEID selection
 
-The deterministic filter UI should also grow numeric comparators (`>`, `<`, `=`, `!=`) anyway — that makes AI translation much safer and is useful without AI.
+- Detect installed Proton versions under `compatibilitytools.d` and let the user pick one globally or per game (default GE-Proton11-1).
+- Derive a better `GAMEID` per game:
+  - Steam app ID from `steam_appid.txt`
+  - UMU/protonfixes ID if known
+  - fallback `umu-unity-shared`
+- Optional per-game environment variables and arguments fields.
 
-### E. Save comparison + AI diff summary
+### I. Sandbox preview
 
-The tree already has multiple saves (`AutoSave_1.sav`, `AutoSave_2.sav`, etc.). Add "Compare with current":
+- Expandable “Show sandbox command” with copy button.
+- Preset buttons for common cases:
+  - “X11 + runtime on” (default)
+  - “Pure Wayland + audio” (X11 off)
+  - “Full compat” (writable home + shared /tmp)
+- Optional “Test display/audio” check before launching.
 
-- **Deterministic structured diff:** added/removed/changed paths, numeric deltas, formatting ignored.
-- **Optional AI summary:** "Gained 250 gold, completed mission 3, relationship with X increased by 2…".
-- AI should summarize from the *computed diff* only, never from raw files; the exact diff is always shown below.
+## 4. Game library and workflow polish
 
-Probably one of the most useful features for multi-save folders and works perfectly without AI.
+### J. Better game history UX — **implemented**
 
----
+- Hover actions: Launch / Stop, Open folder (Relink when missing), Open log, Remove from history.
+- Favorites (star) pin games to the top; recent order preserved inside groups.
+- Engine filter chips: All / RPG Maker / Ren'Py / KiriKiri / Other.
+- Search matches name, path, engine and installable cheats.
+- Missing folders can be relinked while preserving launch options/cheat state.
 
-## 2. Editing assistants (higher value, more guardrails)
+### K. Engine and game metadata
 
-### F. Natural-language edit commands → proposed changes
+- Read title/version from `package.json` / `renpy` metadata instead of only folder name.
+- Show engine icon plus detected details (NW.js version, Ren'Py version, packed/unpacked, main.js present).
+- Warn when engine is unsupported or when a Cheat UI / save format needs an unpacked game.
 
-An "Ask to edit" box:
+### L. Open-in and logs
 
-- "Set gold to 5000"
-- "Unlock all diary entries"
-- "Max out all relationship values"
-- "Set every shop item's price to 1"
+- Buttons to open game folder, save folder, latest log, prefix folder.
+- Keep the last N launch logs per game (`latest.log` + previous), or archive per game under `.mima/logs/`.
+- Copy diagnostics to clipboard for bug reports.
 
-The LLM's only job is to propose a **structured change plan** referencing existing key paths. The app:
+### M. Settings backup / import
 
-1. Validates every path exists.
-2. Validates types/ranges using existing save parsing.
-3. Shows a review table: old → new for each proposed row.
-4. User approves selected proposals.
-5. Applies them through the existing dirty-row / save / `.bak` pipeline.
+- Export/import cheats + launch options + game history (`cheats.json` + settings) for moving to another machine.
+- Optional automatic backup before changing launch options.
 
-If the model invents a key path or isn't sure, the proposal is rejected or flagged for manual selection. No autonomous write access.
+## Suggested order
 
-### G. Guided presets / recipes
-
-A "Recipes" menu:
-
-- "Max money"
-- "Unlock missions"
-- "Reset stats"
-- Fill in values through a small form, then preview matches
-
-AI could generate a draft recipe from a description, e.g. "all missions marked incomplete", which uses semantic search + path patterns. Then the user saves it as a reusable local preset. Without AI, users can build the same recipes manually.
-
-### H. Batch edits with preview
-
-Even without AI, "edit all matching filtered rows" is powerful:
-
-- Filter: `type: int`, `key contains: level`
-- Batch action: set to value / add / multiply / clamp
-- Preview every affected row before applying
-
-AI can suggest batch actions from natural language, but the batch engine itself stays deterministic.
-
----
-
-## 3. Safety / insight ideas
-
-### I. Risk warnings
-
-Flag things that look dangerous to edit:
-
-- Checksum/hash/signature-looking keys
-- Version/build fields
-- Arrays where removing items might shift indices
-- Values that look like enums or bitmasks
-- Cross-file references (`objectNameId`, GUIDs)
-
-Deterministic heuristics can do a lot here; AI can add plain-language explanations and confidence. Very useful for saving users from bricking saves.
-
-### J. Anomaly detection
-
-Deterministic scan for:
-
-- `NaN`/infinity, negative counts, absurd integers
-- Floats where siblings are ints
-- Empty strings, duplicate keys, huge arrays
-- Fields changed far outside neighboring values
-
-AI can prioritize and summarize the anomalies: "These 3 fields look suspicious because…". Keep raw findings visible.
-
-### K. Local knowledge / alias learning
-
-If the user repeatedly tags paths:
-
-- `brothelLevelState.cash` → "money"
-- `entries[].objectNameId` → "shop item ID"
-
-Store local aliases/notes. Search and explain use them later. This gives a deterministic, user-controlled knowledge layer that AI can consume, and helps avoid hallucinations.
-
-### L. Cross-file reference resolution
-
-In a folder like `Runtime/`, values in one file may refer to IDs/names in another:
-
-- Use other JSON files in the pinned folder as context
-- Show likely labels: `objectNameId: 17` → maybe name from another data file
-- AI can help map/infer descriptions, but deterministic lookup first
-
----
-
-## 4. What NOT to do
-
-- Don't let the LLM rewrite/serialize the whole JSON file.
-- Don't pass 500KB / 10k fields into context and hope it finds the right key.
-- Don't auto-apply AI edits without preview/confirmation.
-- Don't make search or editing depend on Ollama being available.
-- Don't present guesses as facts — always show the exact key path, old/new value, and where the suggestion came from.
-- Don't run AI during animations/typing; queue background requests with cancel + caching.
-
----
-
-## 5. UI placement ideas
-
-- **File tree sidebar:** add "Search folder…" and right-click / compare actions.
-- **Filter bar:** add an "AI" toggle or sparkle button for semantic search / NL filter; when off, it's the normal manual filters.
-- **Selected row:** "Explain" button opening a lightweight side panel.
-- **Header/command box:** "Ask AI…" for summaries or proposed edit plans, opening a proposal drawer.
-- **Settings:** reuse existing Ollama config; toggle "Enable Save Editor AI assistance"; model picker; maybe "embeddings model"; show "Local AI · processing locally".
-- **No Ollama:** all AI buttons hidden or disabled with a quiet "Local AI unavailable — manual editing still works" note.
-
----
-
-## 6. Technical shape
-
-- **Deterministic core:** parse/validate/edit/diff/filter/scan/backup — all reusable without AI.
-- **Index:** flatten save + folder into records `{file, path, key, type, value, snippet, modified}`. Cache by file hash + model.
-- **LLM tasks with structured output:**
-  - Classify/rerank search hits
-  - Translate NL → filter AST or edit plan
-  - Summarize computed diffs
-  - Explain selected key path + adjacent context
-- **Validate everything:** key paths must exist; edits go through existing `parse_save_edit`; diffs go through existing flattening; no raw JSON generation accepted.
-- **Context limits:** send only the selected key + nearby siblings + top-K search candidates/diff chunks — not the whole save.
-- **Local-first:** all requests to local Ollama; cache results; cancel on file switch/new query; avoid blocking file loading.
-- **Embeddings optional:** semantic search works best with an embedding model, but LLM reranking over deterministic candidate matches is a decent fallback.
-
----
-
-## Recommended starting lineup
-
-1. **Deterministic save diff** between tree files (instant value, no AI risk)
-2. **Folder-wide semantic/key search** with optional LLM rerank
-3. **Field explainer** side panel using nearby keys + sibling files
-4. **Natural-language → visible filter** (AI translates; filters stay editable)
-5. **Proposal-based AI edits** last, with strict review table
-
-This order gives visible usefulness quickly while keeping manual editing 100% reliable and making the AI parts feel like a helpful assistant rather than an unsafe autopilot.
+1. **Launch diagnostics + log tail** — immediate debugging value.
+2. **Cheat UI grouping/repair + key chips** — makes the new bundled cheats nicer to use.
+3. **Prefix manager + Proton/GAMEID picker** — deeper launcher control.

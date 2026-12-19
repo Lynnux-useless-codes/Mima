@@ -3020,6 +3020,41 @@ fn cheat_search_input(
         ))
 }
 
+fn cheat_row_action(
+    id: gpui::SharedString,
+    glyph: &'static str,
+    tip: &'static str,
+    color: u32,
+    cx: &mut gpui::Context<AppState>,
+    handler: impl Fn(&mut AppState, &mut gpui::Context<AppState>) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let tip = tip.to_string();
+    gpui::div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(20.))
+        .h(px(20.))
+        .flex_shrink_0()
+        .rounded_sm()
+        .text_xs()
+        .text_color(rgb(color))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(border())))
+        .on_click(cx.listener(
+            move |state: &mut AppState, _ev: &gpui::ClickEvent, _w, cx| {
+                cx.stop_propagation();
+                handler(state, cx);
+            },
+        ))
+        .tooltip(move |_w, cx| {
+            let text = tip.clone();
+            cx.new(move |_| CheatTooltip { text }).into()
+        })
+        .child(glyph)
+}
+
 /// Single-line input for Settings → Games default prefix path.
 fn settings_games_prefix_input(
     value: &str,
@@ -3734,7 +3769,11 @@ struct AppState {
     cheat_selected: Option<String>,
     cheat_selected_engine: EngineId,
     cheat_selected_save: Option<String>,
+    cheat_selected_save_from_prefix: bool,
     cheat_selected_exists: bool,
+    cheat_hovered: Option<String>,
+    cheat_engine_filter: CheatEngineFilter,
+    cheat_last_launch: Option<CheatLaunchReport>,
     cheat_executables: Vec<String>,
     cheat_launch_options_open: bool,
     cheat_exe_dropdown_open: bool,
@@ -3898,7 +3937,11 @@ impl AppState {
             cheat_selected: None,
             cheat_selected_engine: EngineId::Unsupported,
             cheat_selected_save: None,
+            cheat_selected_save_from_prefix: false,
             cheat_selected_exists: false,
+            cheat_hovered: None,
+            cheat_engine_filter: CheatEngineFilter::All,
+            cheat_last_launch: None,
             cheat_executables: Vec::new(),
             cheat_launch_options_open: false,
             cheat_exe_dropdown_open: false,
@@ -7912,6 +7955,7 @@ impl AppState {
                 bw_unshare_ipc: false,
                 bw_unshare_uts: false,
                 use_own_prefix: false,
+                favorite: false,
             },
         );
         self.cheat_games.truncate(MAX_CHEAT_GAMES);
@@ -7969,12 +8013,37 @@ impl AppState {
                 }
             }
             self.cheat_selected_engine = engine;
-            self.cheat_selected_save = mima_core::cheats::find_game_save_file(&path_buf)
-                .map(|p| p.to_string_lossy().into_owned());
+            let game_save = mima_core::cheats::find_game_save_file(&path_buf);
+            if let Some(save) = game_save {
+                self.cheat_selected_save = Some(save.to_string_lossy().into_owned());
+                self.cheat_selected_save_from_prefix = false;
+            } else {
+                let entry = self.cheat_games.iter().find(|g| g.path == path);
+                let own_prefix = self.cheat_own_prefix(
+                    &path,
+                    entry.map(|e| e.name.as_str()).unwrap_or(""),
+                );
+                let prefix_raw = if entry.map(|e| e.use_own_prefix).unwrap_or(false) {
+                    own_prefix
+                } else {
+                    self.settings.games_prefix.clone()
+                };
+                let prefix_path =
+                    mima_core::launcher::resolve_home_path(prefix_raw.trim()).ok();
+                let prefix_save = prefix_path
+                    .as_deref()
+                    .and_then(|prefix| {
+                        mima_core::cheats::find_game_save_file_in_prefix(&path_buf, prefix)
+                    });
+                self.cheat_selected_save_from_prefix = prefix_save.is_some();
+                self.cheat_selected_save =
+                    prefix_save.map(|p| p.to_string_lossy().into_owned());
+            }
             self.cheat_selected_exists = true;
         } else {
             self.cheat_selected_engine = EngineId::Unsupported;
             self.cheat_selected_save = None;
+            self.cheat_selected_save_from_prefix = false;
             self.cheat_selected_exists = false;
         }
         self.cheat_executables = executables;
@@ -7995,6 +8064,217 @@ impl AppState {
         }
     }
 
+    fn toggle_cheat_favorite(&mut self, path: String, cx: &mut gpui::Context<Self>) {
+        let mut favorite = false;
+        if let Some(entry) = self.cheat_games.iter_mut().find(|g| g.path == path) {
+            entry.favorite = !entry.favorite;
+            favorite = entry.favorite;
+        }
+        save_cheat_games(&self.cheat_games);
+        cx.notify();
+        let _ = favorite;
+    }
+
+    fn remove_cheat_game(&mut self, path: String, cx: &mut gpui::Context<Self>) {
+        if self
+            .cheat_game_process
+            .as_ref()
+            .map(|p| p.game_path == path)
+            .unwrap_or(false)
+        {
+            self.toast(
+                ToastKind::Error,
+                "Close the running game before removing it from history",
+                cx,
+            );
+            return;
+        }
+        let Some(pos) = self.cheat_games.iter().position(|g| g.path == path) else {
+            return;
+        };
+        let entry = self.cheat_games.remove(pos);
+        let name = if entry.name.trim().is_empty() {
+            std::path::Path::new(&entry.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entry.path.clone())
+        } else {
+            entry.name.clone()
+        };
+        if self.cheat_hovered.as_deref() == Some(path.as_str()) {
+            self.cheat_hovered = None;
+        }
+        if self.cheat_selected.as_deref() == Some(path.as_str()) {
+            self.cheat_selected = None;
+            self.cheat_selected_engine = EngineId::Unsupported;
+            self.cheat_selected_save = None;
+            self.cheat_selected_save_from_prefix = false;
+            self.cheat_selected_exists = false;
+            self.cheat_last_launch = None;
+            self.cheat_executables.clear();
+            self.cheat_launch_options_open = false;
+            self.cheat_exe_dropdown_open = false;
+            self.cheat_locale_dropdown_open = false;
+            if let Some(next) = self.cheat_games.first().map(|g| g.path.clone()) {
+                self.select_cheat_game(next, false, cx);
+            }
+        }
+        save_cheat_games(&self.cheat_games);
+        self.log(format!("Cheats: removed {name} from history"));
+        self.toast(ToastKind::Info, format!("Removed {name} from history"), cx);
+        cx.notify();
+    }
+
+    fn choose_relink_cheat_game(
+        &mut self,
+        old_path: String,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let mut dialog = rfd::AsyncFileDialog::new().set_title("Relink game folder");
+        if let Some(parent) = std::path::Path::new(&old_path)
+            .parent()
+            .filter(|p| p.is_dir())
+        {
+            dialog = dialog.set_directory(parent);
+        }
+        let dialog = dialog.pick_folder();
+        cx.spawn(move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            let old_path = old_path.clone();
+            async move {
+                let Some(folder) = dialog.await else { return };
+                let new_path = folder.path().to_path_buf();
+                let _ = this.update(&mut cx, |state: &mut Self, cx| {
+                    state.relink_cheat_game(old_path.clone(), new_path.clone(), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn relink_cheat_game(
+        &mut self,
+        old_path: String,
+        new_path: PathBuf,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self
+            .cheat_game_process
+            .as_ref()
+            .map(|p| p.game_path == old_path)
+            .unwrap_or(false)
+        {
+            self.toast(
+                ToastKind::Error,
+                "Close the running game before relinking it",
+                cx,
+            );
+            return;
+        }
+        let canonical = std::fs::canonicalize(&new_path).unwrap_or(new_path);
+        if !canonical.is_dir() {
+            self.toast(
+                ToastKind::Error,
+                format!("Folder not found: {}", canonical.display()),
+                cx,
+            );
+            return;
+        }
+        let new_str = canonical.to_string_lossy().into_owned();
+        if new_str == old_path {
+            return;
+        }
+        // Avoid duplicate history entries for the same folder.
+        self.cheat_games.retain(|g| g.path != new_str);
+        let exes: Vec<String> = mima_core::launcher::find_executables(&canonical)
+            .iter()
+            .filter_map(|p| p.strip_prefix(&canonical).ok())
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .collect();
+        let engine = detect_engine(&canonical);
+        let new_name = cheat_game_name(&canonical);
+        let Some(entry) = self.cheat_games.iter_mut().find(|g| g.path == old_path) else {
+            self.toast(
+                ToastKind::Error,
+                "That game is no longer in the history",
+                cx,
+            );
+            return;
+        };
+        entry.path = new_str.clone();
+        entry.name = new_name.clone();
+        entry.engine = engine.label().to_string();
+        let valid = entry
+            .executable
+            .as_ref()
+            .map(|exe| exes.iter().any(|candidate| candidate == exe))
+            .unwrap_or(false);
+        if !valid {
+            entry.executable = exes.first().cloned();
+        }
+        save_cheat_games(&self.cheat_games);
+        if self.cheat_hovered.as_deref() == Some(old_path.as_str()) {
+            self.cheat_hovered = None;
+        }
+        let was_selected = self.cheat_selected.as_deref() == Some(old_path.as_str());
+        if was_selected || self.cheat_selected.as_deref() == Some(new_str.as_str()) {
+            self.select_cheat_game(new_str.clone(), false, cx);
+        } else {
+            cx.notify();
+        }
+        self.log(format!("Cheats: relinked {new_name} → {new_str}"));
+        self.toast(ToastKind::Info, format!("Relinked {new_name}"), cx);
+        cx.notify();
+    }
+
+    fn quick_launch_cheat_game(&mut self, path: String, cx: &mut gpui::Context<Self>) {
+        if let Some(proc) = &self.cheat_game_process {
+            if proc.game_path == path {
+                return;
+            }
+            let running = proc.executable.clone();
+            self.toast(
+                ToastKind::Error,
+                format!("A game is already running ({running}). Close it first."),
+                cx,
+            );
+            return;
+        }
+        self.select_cheat_game(path, true, cx);
+        self.launch_cheat_game(cx);
+    }
+
+    fn open_cheat_game_folder(&mut self, path: String, cx: &mut gpui::Context<Self>) {
+        let folder = std::path::Path::new(&path);
+        if !folder.is_dir() {
+            self.choose_relink_cheat_game(path, cx);
+            return;
+        }
+        if let Err(e) = open_external_path(folder) {
+            self.toast(ToastKind::Error, e, cx);
+        }
+    }
+
+    fn open_cheat_game_log(&mut self, path: String, cx: &mut gpui::Context<Self>) {
+        let log_path = self
+            .cheat_game_process
+            .as_ref()
+            .filter(|p| p.game_path == path)
+            .map(|p| p.log_file.clone())
+            .unwrap_or_else(default_launch_log_file);
+        if !log_path.is_file() {
+            self.toast(
+                ToastKind::Info,
+                format!("No log file yet: {}", log_path.display()),
+                cx,
+            );
+            return;
+        }
+        if let Err(e) = open_external_path(&log_path) {
+            self.toast(ToastKind::Error, e, cx);
+        }
+    }
+
     fn apply_games_prefix(&mut self, cx: &mut gpui::Context<Self>) {
         let raw = self.games_prefix_input.trim().to_string();
         if raw.is_empty() {
@@ -8012,6 +8292,9 @@ impl AppState {
                 self.games_prefix_edit.reset(&raw);
                 save_settings(&self.settings);
                 self.log(format!("Default game prefix set to {raw}"));
+                if self.cheat_selected.is_some() {
+                    self.refresh_cheat_selection(cx);
+                }
                 self.toast(ToastKind::Info, "Default game prefix saved", cx);
                 cx.notify();
             }
@@ -8103,8 +8386,17 @@ impl AppState {
     /// Launch the selected game's chosen executable, or close it when the
     /// launched process is still running.
     fn launch_or_close_cheat_game(&mut self, cx: &mut gpui::Context<Self>) {
-        if self.cheat_game_process.is_some() {
-            self.close_cheat_game(cx);
+        if let Some(proc) = &self.cheat_game_process {
+            if self.cheat_selected.as_deref() == Some(proc.game_path.as_str()) {
+                self.close_cheat_game(cx);
+            } else {
+                let running = proc.executable.clone();
+                self.toast(
+                    ToastKind::Error,
+                    format!("A game is already running ({running}). Close it first."),
+                    cx,
+                );
+            }
         } else {
             self.launch_cheat_game(cx);
         }
@@ -8173,13 +8465,19 @@ impl AppState {
                     &log_file,
                     &format!("[Mima] Launching {exe_rel} ({}).", spawned.command),
                 );
+                self.cheat_last_launch = None;
                 self.cheat_game_process = Some(CheatGameProcess {
+                    game_path: path.clone(),
                     executable: exe_rel.clone(),
                     child: spawned.child,
                     pid: spawned.pid,
                     log_file: log_file.clone(),
+                    started_at: std::time::Instant::now(),
+                    phase: CheatLaunchPhase::Starting,
+                    window_title: None,
                     closing_at: None,
                     kill_sent: false,
+                    kill_targets: Vec::new(),
                 });
                 self.log(format!(
                     "Cheats: launched {exe_rel} (pid {}) — log {}",
@@ -8204,11 +8502,18 @@ impl AppState {
             if proc.closing_at.is_some() {
                 return;
             }
+            // Snapshot the whole descendant tree before signalling anything:
+            // --new-session puts children in separate sessions/groups, and
+            // once the outer bwrap exits surviving descendants get reparented
+            // to init.
+            let targets = mima_core::launcher::process_tree(proc.pid);
+            mima_core::launcher::signal_process_tree(&targets, libc::SIGTERM);
             let pid = proc.pid as i32;
             unsafe {
                 libc::kill(pid, libc::SIGTERM);
                 libc::kill(-pid, libc::SIGTERM);
             }
+            proc.kill_targets = targets;
             proc.closing_at = Some(std::time::Instant::now());
             (proc.pid, proc.executable.clone())
         };
@@ -8216,19 +8521,33 @@ impl AppState {
         cx.notify();
     }
 
-    /// Poll the launched game process once per UI tick; clears the running
-    /// state when the game exits (and SIGKILLs a stuck closing sandbox).
+    /// Poll the launched game process once per UI tick: detect the game window
+    /// (Starting… → Running), clear state when it exits, report early exits
+    /// with log tail, and SIGKILL every tracked descendant if closing stalls.
     fn poll_cheat_game_process(&mut self, cx: &mut gpui::Context<Self>) {
-        let mut exited: Option<(String, std::process::ExitStatus, u32, bool)> = None;
+        let mut exited: Option<(
+            String,
+            String,
+            std::process::ExitStatus,
+            u32,
+            bool,
+            CheatLaunchPhase,
+            PathBuf,
+        )> = None;
         let mut poll_error: Option<String> = None;
+        let mut window_event: Option<String> = None;
+        let mut state_changed = false;
         if let Some(proc) = self.cheat_game_process.as_mut() {
             match proc.child.try_wait() {
                 Ok(Some(status)) => {
                     exited = Some((
+                        proc.game_path.clone(),
                         proc.executable.clone(),
                         status,
                         proc.pid,
                         proc.closing_at.is_some(),
+                        proc.phase,
+                        proc.log_file.clone(),
                     ));
                 }
                 Ok(None) => {
@@ -8236,12 +8555,33 @@ impl AppState {
                         if started.elapsed() >= std::time::Duration::from_secs(2)
                             && !proc.kill_sent
                         {
+                            let mut all = proc.kill_targets.clone();
+                            for target in mima_core::launcher::process_tree(proc.pid) {
+                                if !all.iter().any(|t| t.pid == target.pid) {
+                                    all.push(target);
+                                }
+                            }
+                            mima_core::launcher::signal_process_tree(&all, libc::SIGKILL);
                             let pid = proc.pid as i32;
                             unsafe {
                                 libc::kill(pid, libc::SIGKILL);
                                 libc::kill(-pid, libc::SIGKILL);
                             }
+                            proc.kill_targets = all;
                             proc.kill_sent = true;
+                            state_changed = true;
+                        }
+                    } else if proc.phase == CheatLaunchPhase::Starting {
+                        if let Some(title) =
+                            mima_core::launcher::detect_game_window(proc.pid)
+                        {
+                            proc.phase = CheatLaunchPhase::Running;
+                            proc.window_title = Some(title.clone());
+                            window_event = Some(title);
+                            state_changed = true;
+                        } else if proc.started_at.elapsed() >= CHEAT_WINDOW_TIMEOUT {
+                            proc.phase = CheatLaunchPhase::RunningNoWindow;
+                            state_changed = true;
                         }
                     }
                 }
@@ -8249,6 +8589,9 @@ impl AppState {
                     poll_error = Some(format!("cannot poll game process: {e}"));
                 }
             }
+        }
+        if let Some(title) = window_event {
+            self.log(format!("Cheats: game window appeared — {title}"));
         }
         if let Some(err) = poll_error {
             if let Some(proc) = self.cheat_game_process.take() {
@@ -8259,24 +8602,69 @@ impl AppState {
             cx.notify();
             return;
         }
-        if let Some((exe, status, pid, requested_close)) = exited {
+        if let Some((
+            game_path,
+            exe,
+            status,
+            pid,
+            requested_close,
+            phase,
+            log_file,
+        )) = exited
+        {
             self.cheat_game_process = None;
             let detail = match status.code() {
                 Some(code) => format!("exit code {code}"),
                 None => "terminated".into(),
             };
-            let message = if requested_close {
-                format!("Game closed: {exe}")
+            if requested_close {
+                self.cheat_last_launch = None;
+                let message = format!("Game closed: {exe}");
+                self.log(format!("Cheats: {message} (pid {pid})"));
+                self.toast(ToastKind::Info, message, cx);
             } else {
-                format!("Game exited: {exe} ({detail})")
-            };
-            self.log(format!("Cheats: {message} (pid {pid})"));
-            let kind = if !requested_close && !status.success() {
-                ToastKind::Error
-            } else {
-                ToastKind::Info
-            };
-            self.toast(kind, message, cx);
+                let early = phase == CheatLaunchPhase::Starting;
+                let failed = !status.success();
+                if early || failed {
+                    let (heading, sentence) = if early && failed {
+                        (
+                            "Game exited before opening a window",
+                            format!("{exe} exited before a window appeared ({detail})"),
+                        )
+                    } else if early {
+                        (
+                            "Game exited before opening a window",
+                            format!("{exe} exited before a window appeared ({detail})"),
+                        )
+                    } else {
+                        (
+                            "Game exited with an error",
+                            format!("{exe} exited with {detail}"),
+                        )
+                    };
+                    let log_tail = read_cheat_log_tail(&log_file, 12);
+                    self.cheat_last_launch = Some(CheatLaunchReport {
+                        game_path,
+                        heading: heading.into(),
+                        detail: sentence.clone(),
+                        log_tail,
+                        is_error: true,
+                    });
+                    self.log(format!("Cheats: {sentence} (pid {pid})"));
+                    self.toast(
+                        ToastKind::Error,
+                        format!("{heading}: {sentence} — log tail shown in Launch card"),
+                        cx,
+                    );
+                } else {
+                    self.cheat_last_launch = None;
+                    let message = format!("Game exited: {exe} ({detail})");
+                    self.log(format!("Cheats: {message} (pid {pid})"));
+                    self.toast(ToastKind::Info, message, cx);
+                }
+            }
+            cx.notify();
+        } else if state_changed {
             cx.notify();
         }
     }
@@ -8454,12 +8842,60 @@ impl AppState {
                 .child(cheat_search_input(
                     &self.cheat_search,
                     &self.cheat_search_edit,
-                    "Search games…",
+                    "Search games, paths, cheats…",
                     &self.cheat_search_focus,
                     focused,
                     cx,
                 )),
         );
+        let mut filter_bar = gpui::div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .w_full()
+            .px_3()
+            .pt_3()
+            .pb_1();
+        for filter in CheatEngineFilter::ALL {
+            let active = self.cheat_engine_filter == filter;
+            filter_bar = filter_bar.child(
+                gpui::div()
+                    .id(gpui::SharedString::new(format!(
+                        "cheat-engine-filter:{}",
+                        filter.label()
+                    )))
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded_full()
+                    .bg(rgb(if active { accent() } else { surface_alt() }))
+                    .border_1()
+                    .border_color(rgb(if active { accent() } else { border() }))
+                    .text_xs()
+                    .font_weight(if active {
+                        gpui::FontWeight::MEDIUM
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(rgb(if active { 0xFFFFFF } else { text_secondary() }))
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        if active {
+                            s.opacity(0.9)
+                        } else {
+                            s.bg(rgb(border()))
+                        }
+                    })
+                    .on_click(cx.listener(
+                        move |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                            state.cheat_engine_filter = filter;
+                            state.cheat_hovered = None;
+                            cx.notify();
+                        },
+                    ))
+                    .child(filter.label()),
+            );
+        }
+        sidebar = sidebar.child(filter_bar);
         sidebar = sidebar.child(
             gpui::div()
                 .flex()
@@ -8484,17 +8920,17 @@ impl AppState {
                 ),
         );
 
-        let query = self.cheat_search.trim().to_lowercase();
-        let visible: Vec<&CheatGameEntry> = self
+        let mut visible: Vec<&CheatGameEntry> = self
             .cheat_games
             .iter()
             .filter(|game| {
-                query.is_empty()
-                    || game.name.to_lowercase().contains(&query)
-                    || game.path.to_lowercase().contains(&query)
-                    || game.engine.to_lowercase().contains(&query)
+                self.cheat_engine_filter.matches(&game.engine)
+                    && cheat_game_matches_query(game, &self.cheat_search)
             })
             .collect();
+        // Favorites stay pinned at the top, preserving recent order inside
+        // each group (stable sort).
+        visible.sort_by_key(|game| !game.favorite);
         let mut game_list = gpui::div()
             .id("cheats-game-list")
             .flex()
@@ -8522,13 +8958,21 @@ impl AppState {
                     .py_3()
                     .text_xs()
                     .text_color(rgb(text_faint()))
-                    .child("No games match this search."),
+                    .child("No games match this search or engine filter."),
             );
         } else {
             for game in visible {
                 let selected = self.cheat_selected.as_deref() == Some(game.path.as_str());
                 let missing = !std::path::Path::new(&game.path).is_dir();
                 let click_path = game.path.clone();
+                let hover_enter = game.path.clone();
+                let hover_leave = game.path.clone();
+                let hovered = self.cheat_hovered.as_deref() == Some(game.path.as_str());
+                let is_running = self
+                    .cheat_game_process
+                    .as_ref()
+                    .map(|p| p.game_path == game.path && p.closing_at.is_none())
+                    .unwrap_or(false);
                 let name = if game.name.trim().is_empty() {
                     std::path::Path::new(&game.path)
                         .file_name()
@@ -8542,11 +8986,11 @@ impl AppState {
                 } else {
                     game.engine.clone()
                 };
-                let row = gpui::div()
+                let mut row = gpui::div()
                     .id(gpui::SharedString::new(format!("cheat-game:{}", game.path)))
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
                     .w_full()
                     .min_w_0()
                     .px_2()
@@ -8565,26 +9009,137 @@ impl AppState {
                     })
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(surface_alt())))
+                    .on_hover(cx.listener(
+                        move |state: &mut Self,
+                              hovered: &bool,
+                              _w,
+                              cx| {
+                            let changed = if *hovered {
+                                if state.cheat_hovered.as_deref()
+                                    != Some(hover_enter.as_str())
+                                {
+                                    state.cheat_hovered = Some(hover_enter.clone());
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else if state.cheat_hovered.as_deref()
+                                == Some(hover_leave.as_str())
+                            {
+                                state.cheat_hovered = None;
+                                true
+                            } else {
+                                false
+                            };
+                            if changed {
+                                cx.notify();
+                            }
+                        },
+                    ))
                     .on_click(cx.listener(
                         move |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
                             state.select_cheat_game(click_path.clone(), true, cx);
                         },
-                    ))
-                    .child(
-                        gpui::div()
-                            .text_sm()
-                            .text_color(rgb(text_faint()))
-                            .child("🎮"),
-                    )
-                    .child(save_row_key_canvas(
-                        &name,
-                        &subtitle,
-                        rgb(if missing {
-                            red()
-                        } else {
-                            text_faint()
-                        }),
                     ));
+                let fav_path = game.path.clone();
+                row = row.child(cheat_row_action(
+                    gpui::SharedString::new(format!("cheat-fav:{}", game.path)),
+                    if game.favorite { "★" } else { "☆" },
+                    if game.favorite {
+                        "Unpin favorite"
+                    } else {
+                        "Pin favorite"
+                    },
+                    if game.favorite { yellow() } else { text_faint() },
+                    cx,
+                    move |state, cx| {
+                        state.toggle_cheat_favorite(fav_path.clone(), cx);
+                    },
+                ));
+                row = row.child(
+                    gpui::div()
+                        .text_sm()
+                        .text_color(rgb(text_faint()))
+                        .child("🎮"),
+                );
+                row = row.child(save_row_key_canvas(
+                    &name,
+                    &subtitle,
+                    rgb(if missing { red() } else { text_faint() }),
+                ));
+                if hovered {
+                    let launch_path = game.path.clone();
+                    let (launch_glyph, launch_tip, launch_color) = if is_running {
+                        ("■", "Stop game", red())
+                    } else {
+                        ("▶", "Launch game", accent())
+                    };
+                    row = row.child(cheat_row_action(
+                        gpui::SharedString::new(format!(
+                            "cheat-row-launch:{}",
+                            game.path
+                        )),
+                        launch_glyph,
+                        launch_tip,
+                        launch_color,
+                        cx,
+                        move |state, cx| {
+                            if is_running {
+                                state.close_cheat_game(cx);
+                            } else {
+                                state.quick_launch_cheat_game(launch_path.clone(), cx);
+                            }
+                        },
+                    ));
+                    let folder_path = game.path.clone();
+                    let go_relink = missing;
+                    row = row.child(cheat_row_action(
+                        gpui::SharedString::new(format!(
+                            "cheat-row-folder:{}",
+                            game.path
+                        )),
+                        if missing { "🔗" } else { "📁" },
+                        if missing {
+                            "Relink folder…"
+                        } else {
+                            "Open folder"
+                        },
+                        text_secondary(),
+                        cx,
+                        move |state, cx| {
+                            if go_relink {
+                                state.choose_relink_cheat_game(folder_path.clone(), cx);
+                            } else {
+                                state.open_cheat_game_folder(folder_path.clone(), cx);
+                            }
+                        },
+                    ));
+                    let log_path = game.path.clone();
+                    row = row.child(cheat_row_action(
+                        gpui::SharedString::new(format!("cheat-row-log:{}", game.path)),
+                        "📄",
+                        "Open log",
+                        text_secondary(),
+                        cx,
+                        move |state, cx| {
+                            state.open_cheat_game_log(log_path.clone(), cx);
+                        },
+                    ));
+                    let remove_path = game.path.clone();
+                    row = row.child(cheat_row_action(
+                        gpui::SharedString::new(format!(
+                            "cheat-row-remove:{}",
+                            game.path
+                        )),
+                        "✕",
+                        "Remove from history",
+                        red(),
+                        cx,
+                        move |state, cx| {
+                            state.remove_cheat_game(remove_path.clone(), cx);
+                        },
+                    ));
+                }
                 game_list = game_list.child(row);
             }
         }
@@ -8615,6 +9170,8 @@ impl AppState {
                         .unwrap_or_else(|| selected_path.to_string())
                 });
             if !self.cheat_selected_exists {
+                let relink_path = selected_path.to_string();
+                let remove_path = selected_path.to_string();
                 main = main.child(
                     gpui::div()
                         .flex()
@@ -8624,6 +9181,7 @@ impl AppState {
                         .gap_3()
                         .w_full()
                         .py_16()
+                        .px_6()
                         .bg(rgb(surface()))
                         .border_1()
                         .border_color(rgb(border()))
@@ -8647,6 +9205,77 @@ impl AppState {
                                 .text_color(rgb(text_faint()))
                                 .cjk_font_for(selected_path)
                                 .child(selected_path.to_string()),
+                        )
+                        .child(
+                            gpui::div()
+                                .max_w(px(520.))
+                                .text_center()
+                                .text_xs()
+                                .text_color(rgb(text_faint()))
+                                .child("The folder may have been moved or renamed. Relink it to keep its launch options, favorite status and history entry."),
+                        )
+                        .child(
+                            gpui::div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    gpui::div()
+                                        .id("cheats-relink-game")
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_4()
+                                        .py(px(7.))
+                                        .rounded_md()
+                                        .bg(rgb(accent()))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(
+                                            move |state: &mut Self,
+                                                  _ev: &gpui::ClickEvent,
+                                                  _w,
+                                                  cx| {
+                                                state.choose_relink_cheat_game(
+                                                    relink_path.clone(),
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                        .child("🔗 Relink folder…"),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .id("cheats-remove-missing-game")
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_4()
+                                        .py(px(7.))
+                                        .rounded_md()
+                                        .bg(rgb(surface_alt()))
+                                        .border_1()
+                                        .border_color(rgb(border()))
+                                        .text_xs()
+                                        .text_color(rgb(text_secondary()))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(border())))
+                                        .on_click(cx.listener(
+                                            move |state: &mut Self,
+                                                  _ev: &gpui::ClickEvent,
+                                                  _w,
+                                                  cx| {
+                                                state.remove_cheat_game(
+                                                    remove_path.clone(),
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                        .child("Remove from history"),
+                                ),
                         ),
                 );
             } else {
@@ -8735,10 +9364,23 @@ impl AppState {
                         .child("↻ Refresh engine / saves"),
                 );
                 if let Some(save) = save_hop {
-                    let save_name = std::path::Path::new(&save)
+                    let save_path = std::path::Path::new(&save);
+                    let save_name = save_path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| save.clone());
+                    let save_label = if self.cheat_selected_save_from_prefix {
+                        let parent = save_path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().into_owned());
+                        match parent {
+                            Some(parent) => format!("prefix save: {parent}/{save_name}"),
+                            None => format!("prefix save: {save_name}"),
+                        }
+                    } else {
+                        format!("save found: {save_name}")
+                    };
                     action_row = action_row.child(
                         gpui::div()
                             .flex()
@@ -8753,8 +9395,8 @@ impl AppState {
                                     .truncate()
                                     .text_xs()
                                     .text_color(rgb(text_faint()))
-                                    .cjk_font_for(&save_name)
-                                    .child(format!("save found: {save_name}")),
+                                    .cjk_font_for(&save_label)
+                                    .child(save_label),
                             )
                             .child(
                                 gpui::div()
@@ -8788,7 +9430,7 @@ impl AppState {
                             .flex_1()
                             .text_xs()
                             .text_color(rgb(text_faint()))
-                            .child("No supported save file found inside this game folder."),
+                            .child("No supported save file found inside this game folder or its Wine/Proton prefix."),
                     );
                 }
                 header_card = header_card.child(action_row);
@@ -8807,10 +9449,12 @@ impl AppState {
                 let selected_locale = selected_entry.as_ref().and_then(|e| e.locale.clone());
                 let online = selected_entry.as_ref().map(|e| e.online).unwrap_or(false);
                 let raw = selected_entry.as_ref().map(|e| e.raw).unwrap_or(false);
-                let running = self.cheat_game_process.is_some();
-                let closing = self
+                let selected_process = self
                     .cheat_game_process
                     .as_ref()
+                    .filter(|p| p.game_path == selected_path);
+                let running = selected_process.is_some();
+                let closing = selected_process
                     .map(|p| p.closing_at.is_some())
                     .unwrap_or(false);
                 let exe_label = selected_exe
@@ -8843,10 +9487,14 @@ impl AppState {
                         .text_color(rgb(text_faint()))
                         .child("Closing…")
                 } else if running {
-                    let proc_label = self
-                        .cheat_game_process
-                        .as_ref()
-                        .map(|p| p.executable.clone())
+                    let proc_label = selected_process
+                        .map(|p| {
+                            if p.phase == CheatLaunchPhase::Starting {
+                                format!("{} · Starting…", p.executable)
+                            } else {
+                                p.executable.clone()
+                            }
+                        })
                         .unwrap_or_default();
                     gpui::div()
                         .id("cheats-launch-game")
@@ -8973,6 +9621,216 @@ impl AppState {
                             )
                             .child(launch_button),
                     );
+
+                if let Some(proc) = selected_process {
+                    let (status_label, status_color) = match proc.phase {
+                        CheatLaunchPhase::Starting => ("Starting…", yellow()),
+                        CheatLaunchPhase::Running => ("Running", green()),
+                        CheatLaunchPhase::RunningNoWindow => {
+                            ("No window detected", yellow())
+                        }
+                    };
+                    let detail = match proc.phase {
+                        CheatLaunchPhase::Starting => format!(
+                            "{} — waiting for a game window (pid {})",
+                            proc.executable, proc.pid
+                        ),
+                        CheatLaunchPhase::Running => match proc
+                            .window_title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|title| !title.is_empty())
+                        {
+                            Some(title) => format!(
+                                "{} — window: {title}",
+                                proc.executable
+                            ),
+                            None => format!(
+                                "{} — window detected (pid {})",
+                                proc.executable, proc.pid
+                            ),
+                        },
+                        CheatLaunchPhase::RunningNoWindow => format!(
+                            "{} — process alive, no window detected after {}s (pid {})",
+                            proc.executable,
+                            CHEAT_WINDOW_TIMEOUT.as_secs(),
+                            proc.pid
+                        ),
+                    };
+                    launch_card = launch_card.child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .min_w_0()
+                            .px_2()
+                            .py(px(6.))
+                            .rounded_md()
+                            .bg(rgb(surface_alt()))
+                            .child(
+                                gpui::div()
+                                    .px_2()
+                                    .py(px(1.))
+                                    .rounded_full()
+                                    .bg(rgb(status_color))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child(status_label),
+                            )
+                            .child(
+                                gpui::div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(text_secondary()))
+                                    .cjk_font_for(&detail)
+                                    .child(detail),
+                            ),
+                    );
+                }
+
+                if let Some(report) = self
+                    .cheat_last_launch
+                    .as_ref()
+                    .filter(|report| report.game_path == selected_path)
+                {
+                    let selected_log_path = selected_path.to_string();
+                    let report_color = if report.is_error { red() } else { border() };
+                    let mut report_box = gpui::div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .w_full()
+                        .p_3()
+                        .rounded_md()
+                        .bg(rgb(surface_alt()))
+                        .border_1()
+                        .border_color(rgb(report_color))
+                        .child(
+                            gpui::div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .w_full()
+                                .min_w_0()
+                                .child(
+                                    gpui::div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            gpui::div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(if report.is_error {
+                                                    red()
+                                                } else {
+                                                    text_primary()
+                                                }))
+                                                .child(report.heading.clone()),
+                                        )
+                                        .child(
+                                            gpui::div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(rgb(text_secondary()))
+                                                .cjk_font_for(&report.detail)
+                                                .child(report.detail.clone()),
+                                        ),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .id("cheats-report-open-log")
+                                        .px_2()
+                                        .py(px(4.))
+                                        .rounded_md()
+                                        .bg(rgb(surface()))
+                                        .border_1()
+                                        .border_color(rgb(border()))
+                                        .text_xs()
+                                        .text_color(rgb(text_secondary()))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(border())))
+                                        .on_click(cx.listener(
+                                            move |state: &mut Self,
+                                                  _ev: &gpui::ClickEvent,
+                                                  _w,
+                                                  cx| {
+                                                state.open_cheat_game_log(
+                                                    selected_log_path.clone(),
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                        .child("Open log"),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .id("cheats-report-dismiss")
+                                        .px_2()
+                                        .py(px(4.))
+                                        .rounded_md()
+                                        .bg(rgb(surface()))
+                                        .border_1()
+                                        .border_color(rgb(border()))
+                                        .text_xs()
+                                        .text_color(rgb(text_faint()))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(border())))
+                                        .on_click(cx.listener(
+                                            |state: &mut Self,
+                                             _ev: &gpui::ClickEvent,
+                                             _w,
+                                             cx| {
+                                                state.cheat_last_launch = None;
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child("Dismiss"),
+                                ),
+                        );
+                    if report.log_tail.is_empty() {
+                        report_box = report_box.child(
+                            gpui::div()
+                                .text_xs()
+                                .text_color(rgb(text_faint()))
+                                .child("Log is empty."),
+                        );
+                    } else {
+                        let mut tail = gpui::div()
+                            .id("cheats-exit-log-tail")
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .w_full()
+                            .max_h(px(180.))
+                            .overflow_y_scroll()
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgb(surface()))
+                            .border_1()
+                            .border_color(rgb(border()));
+                        for line in &report.log_tail {
+                            tail = tail.child(
+                                gpui::div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(rgb(text_secondary()))
+                                    .cjk_font_for(line)
+                                    .child(line.clone()),
+                            );
+                        }
+                        report_box = report_box.child(tail);
+                    }
+                    launch_card = launch_card.child(report_box);
+                }
 
                 if self.cheat_launch_options_open {
                     // Executable dropdown.
@@ -9340,6 +10198,7 @@ impl AppState {
                                 state.update_selected_cheat_game(cx, |entry| {
                                     entry.use_own_prefix = false;
                                 });
+                                state.refresh_cheat_selection(cx);
                             },
                         ))
                         .tooltip(move |_w, cx| {
@@ -9380,6 +10239,7 @@ impl AppState {
                                 state.update_selected_cheat_game(cx, |entry| {
                                     entry.use_own_prefix = true;
                                 });
+                                state.refresh_cheat_selection(cx);
                             },
                         ))
                         .tooltip(move |_w, cx| {
@@ -9661,13 +10521,14 @@ impl AppState {
                             .text_color(rgb(text_faint()))
                             .child(".exe runs through umu-run + Proton; .sh/.py/native launchers run directly. Writes log to ~/Games/Prefix/latest.log. Raw mode above ignores bubblewrap options."),
                     );
-                    if let Some(proc) = &self.cheat_game_process {
+                    if let Some(proc) = selected_process {
                         launch_card = launch_card.child(
                             gpui::div()
                                 .text_xs()
                                 .text_color(rgb(text_faint()))
                                 .child(format!(
-                                    "Running: {} (pid {}) — log {}",
+                                    "{}: {} (pid {}) — log {}",
+                                    proc.phase.label(),
                                     proc.executable,
                                     proc.pid,
                                     proc.log_file.display()
@@ -17494,6 +18355,9 @@ struct CheatGameEntry {
     /// Use a separate Wine/Proton prefix for this game instead of the app default.
     #[serde(default)]
     use_own_prefix: bool,
+    /// Pinned to the top of the Cheats game history.
+    #[serde(default)]
+    favorite: bool,
 }
 
 fn cheat_default_true() -> bool {
@@ -17525,14 +18389,92 @@ impl gpui::Render for CheatTooltip {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheatEngineFilter {
+    All,
+    RpgMaker,
+    RenPy,
+    Kirikiri,
+    Other,
+}
+
+impl CheatEngineFilter {
+    const ALL: [Self; 5] = [
+        Self::All,
+        Self::RpgMaker,
+        Self::RenPy,
+        Self::Kirikiri,
+        Self::Other,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::RpgMaker => "RPG Maker",
+            Self::RenPy => "Ren'Py",
+            Self::Kirikiri => "KiriKiri",
+            Self::Other => "Other",
+        }
+    }
+
+    fn matches(self, engine: &str) -> bool {
+        let engine = engine.to_lowercase();
+        let rpg = engine.contains("rpg maker");
+        let renpy = engine.contains("ren'py") || engine.contains("renpy");
+        let kirikiri = engine.contains("kirikiri");
+        match self {
+            Self::All => true,
+            Self::RpgMaker => rpg,
+            Self::RenPy => renpy,
+            Self::Kirikiri => kirikiri,
+            Self::Other => !rpg && !renpy && !kirikiri,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheatLaunchPhase {
+    Starting,
+    Running,
+    RunningNoWindow,
+}
+
+impl CheatLaunchPhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "Starting…",
+            Self::Running => "Running",
+            Self::RunningNoWindow => "Running (no window detected)",
+        }
+    }
+}
+
+/// Persistent result panel shown after a launch exits before a window appears
+/// (or exits non-zero), including the end of the game log.
+#[derive(Clone)]
+struct CheatLaunchReport {
+    game_path: String,
+    heading: String,
+    detail: String,
+    log_tail: Vec<String>,
+    is_error: bool,
+}
+
 struct CheatGameProcess {
+    game_path: String,
     executable: String,
     child: std::process::Child,
     pid: u32,
     log_file: PathBuf,
+    started_at: std::time::Instant,
+    phase: CheatLaunchPhase,
+    window_title: Option<String>,
     closing_at: Option<std::time::Instant>,
     kill_sent: bool,
+    kill_targets: Vec<mima_core::launcher::TrackedProcess>,
 }
+
+const CHEAT_WINDOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 const MAX_CHEAT_GAMES: usize = 50;
 
@@ -17562,6 +18504,79 @@ fn cheat_locale_label(locale: Option<&str>) -> String {
 
 fn cheat_history_file() -> Option<PathBuf> {
     Some(config_dir()?.join("cheats.json"))
+}
+
+fn engine_id_from_label(label: &str) -> EngineId {
+    match label.trim() {
+        "RPG Maker MV" => EngineId::RpgMakerMv,
+        "RPG Maker MZ" => EngineId::RpgMakerMz,
+        "Ren'Py" => EngineId::RenPy,
+        "KiriKiri" => EngineId::Kirikiri,
+        _ => EngineId::Unsupported,
+    }
+}
+
+/// Sidebar search: game name, path, engine, and installable cheat catalog.
+fn cheat_game_matches_query(game: &CheatGameEntry, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    if game.name.to_lowercase().contains(&query)
+        || game.path.to_lowercase().contains(&query)
+        || game.engine.to_lowercase().contains(&query)
+    {
+        return true;
+    }
+    mima_core::cheats::catalog_matches(engine_id_from_label(&game.engine), &query)
+}
+
+fn read_cheat_log_tail(path: &std::path::Path, max_lines: usize) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let start = bytes.len().saturating_sub(16 * 1024);
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    let lines: Vec<&str> = text.lines().collect();
+    let skip = lines.len().saturating_sub(max_lines);
+    lines[skip..]
+        .iter()
+        .map(|line| {
+            let line = line.trim_end();
+            let count = line.chars().count();
+            if count > 240 {
+                format!("{}…", line.chars().take(240).collect::<String>())
+            } else {
+                line.to_string()
+            }
+        })
+        .collect()
+}
+
+fn open_external_path(path: &std::path::Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("not found: {}", path.display()));
+    }
+    std::process::Command::new("xdg-open")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))
+}
+
+fn default_launch_log_file() -> PathBuf {
+    if let Some(value) = std::env::var_os("LOG_FILE") {
+        if !value.is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join("Games/Prefix/latest.log")
 }
 
 fn load_cheat_games() -> Vec<CheatGameEntry> {
@@ -26223,6 +27238,58 @@ mod save_browser_tests {
         assert!(!old.bw_writable_home && !old.bw_share_tmp);
         assert!(!old.bw_unshare_ipc && !old.bw_unshare_uts);
         assert!(!old.use_own_prefix);
+        assert!(!old.favorite);
+    }
+
+    #[test]
+    fn cheat_history_filter_and_search_include_cheat_catalog() {
+        let renpy: CheatGameEntry = serde_json::from_str(
+            r#"{"path":"/tmp/r","name":"Fancy Night","engine":"Ren'Py"}"#,
+        )
+        .unwrap();
+        assert!(cheat_game_matches_query(&renpy, "fancy"));
+        assert!(cheat_game_matches_query(&renpy, "/tmp/r"));
+        assert!(cheat_game_matches_query(&renpy, "renpy"));
+        assert!(cheat_game_matches_query(&renpy, "urm"));
+        assert!(cheat_game_matches_query(&renpy, "skip unseen"));
+        assert!(!cheat_game_matches_query(&renpy, "rpgm"));
+        assert!(CheatEngineFilter::RenPy.matches(&renpy.engine));
+        assert!(!CheatEngineFilter::RpgMaker.matches(&renpy.engine));
+
+        let rpg: CheatGameEntry = serde_json::from_str(
+            r#"{"path":"/tmp/g","name":"G","engine":"RPG Maker MZ"}"#,
+        )
+        .unwrap();
+        assert!(cheat_game_matches_query(&rpg, "cheat ui"));
+        assert!(cheat_game_matches_query(&rpg, "walk through walls"));
+        assert!(!cheat_game_matches_query(&rpg, "console"));
+        assert!(CheatEngineFilter::RpgMaker.matches(&rpg.engine));
+        assert!(!CheatEngineFilter::RenPy.matches(&rpg.engine));
+
+        assert!(CheatEngineFilter::Kirikiri.matches("KiriKiri"));
+        assert!(CheatEngineFilter::Other.matches("Unsupported"));
+        assert!(!CheatEngineFilter::Other.matches("RPG Maker MV"));
+        assert!(CheatEngineFilter::All.matches("anything"));
+    }
+
+    #[test]
+    fn cheat_log_tail_keeps_last_lines_and_truncates_long_ones() {
+        let dir = temp_dir("cheat-tail");
+        let path = dir.join("latest.log");
+        let mut text = String::new();
+        for i in 1..=20 {
+            text.push_str(&format!("line {i}\n"));
+        }
+        text.push_str(&format!("{}\n", "x".repeat(300)));
+        std::fs::write(&path, text).unwrap();
+        let tail = read_cheat_log_tail(&path, 5);
+        assert_eq!(tail.len(), 5);
+        assert_eq!(tail[0], "line 17");
+        assert_eq!(tail[3], "line 20");
+        assert!(tail[4].starts_with(&"x".repeat(240)));
+        assert!(tail[4].ends_with('…'));
+        assert_eq!(tail[4].chars().count(), 241);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

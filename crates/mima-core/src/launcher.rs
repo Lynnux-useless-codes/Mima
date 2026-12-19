@@ -470,6 +470,37 @@ pub fn game_prefix_id(game_dir: &Path, name: &str, project_id: Option<&str>) -> 
         .unwrap_or_else(|| "game".into())
 }
 
+/// Direct (non-Proton) games such as Ren'Py's `.sh` launcher use SDL audio,
+/// which dlopens libpulse-simple/libpipewire/libasound at runtime. On NixOS
+/// those libraries are not in the default loader search path, so add the
+/// system profile's lib directory to the launch environment.
+fn launch_ld_library_path() -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
+        for part in existing.split(':') {
+            let part = part.trim();
+            if !part.is_empty() && !parts.iter().any(|p| p == part) {
+                parts.push(part.to_string());
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let system_lib = Path::new("/run/current-system/sw/lib");
+        if system_lib.is_dir() {
+            let text = system_lib.to_string_lossy().into_owned();
+            if !parts.iter().any(|p| p == &text) {
+                parts.push(text);
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(":"))
+    }
+}
+
 /// Build the shell-equivalent launch plan for a `.exe`, `.sh`, `.py`, or
 /// native game executable without spawning anything.
 pub fn build_launch_plan(req: &LaunchRequest) -> Result<LaunchPlan, String> {
@@ -528,6 +559,9 @@ pub fn build_launch_plan(req: &LaunchRequest) -> Result<LaunchPlan, String> {
         ("TEMPDIR".into(), "/tmp".into()),
     ];
     apply_locale_env(&mut env, req.locale.as_deref());
+    if let Some(ld_path) = launch_ld_library_path() {
+        env.push(("LD_LIBRARY_PATH".into(), ld_path));
+    }
 
     let ext = executable
         .extension()
@@ -816,6 +850,165 @@ pub fn modified_time(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// A PID plus its Linux `/proc/<pid>/stat` start time, so a later signal never
+/// hits an unrelated process that reused the PID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrackedProcess {
+    pub pid: u32,
+    pub start_time: u64,
+}
+
+/// Read the Linux process start time (field 22 of `/proc/<pid>/stat`).
+#[cfg(target_os = "linux")]
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = text.rfind(')')?;
+    let rest = text.get(close + 1..)?.trim_start();
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // After comm: state(3) is fields[0], so starttime(22) is fields[19].
+    fields.get(19)?.parse::<u64>().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn process_start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_stat(pid: u32) -> Option<(u32, u64)> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = text.rfind(')')?;
+    let rest = text.get(close + 1..)?.trim_start();
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let ppid = fields.get(1)?.parse::<u32>().ok()?;
+    let start_time = fields.get(19)?.parse::<u64>().ok()?;
+    Some((ppid, start_time))
+}
+
+/// Snapshot every process in the tree rooted at `root_pid`, deepest first so
+/// graceful signals can reach children before their launcher exits. This walks
+/// `/proc` PPid links directly, so it also finds children that called
+/// `setsid()` (`--new-session`) and are no longer in the launcher's process
+/// group.
+#[cfg(target_os = "linux")]
+pub fn process_tree(root_pid: u32) -> Vec<TrackedProcess> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    let mut stats: HashMap<u32, (u32, u64)> = HashMap::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(text) = name.to_str() else { continue };
+            let Ok(pid) = text.parse::<u32>() else { continue };
+            if let Some(ppid_start) = read_proc_stat(pid) {
+                stats.insert(pid, ppid_start);
+            }
+        }
+    }
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&pid, &(ppid, _)) in &stats {
+        children.entry(ppid).or_default().push(pid);
+    }
+    let mut order: Vec<(u32, u64)> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    queue.push_back(root_pid);
+    while let Some(pid) = queue.pop_front() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        if let Some(&(_, start_time)) = stats.get(&pid) {
+            order.push((pid, start_time));
+        }
+        if let Some(kids) = children.get(&pid) {
+            for &kid in kids {
+                if !seen.contains(&kid) {
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+    // Breadth-first order has ancestors before descendants; reverse it.
+    order.reverse();
+    order
+        .into_iter()
+        .map(|(pid, start_time)| TrackedProcess { pid, start_time })
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn process_tree(_root_pid: u32) -> Vec<TrackedProcess> {
+    Vec::new()
+}
+
+/// Send `signal` to every tracked process that is still the same process
+/// (matching start time). Ignores processes that already exited.
+pub fn signal_process_tree(targets: &[TrackedProcess], signal: i32) {
+    #[cfg(unix)]
+    for target in targets {
+        if process_start_time(target.pid) == Some(target.start_time) {
+            unsafe {
+                libc::kill(target.pid as i32, signal);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (targets, signal);
+}
+
+/// Ask Hyprland for a mapped window owned by any process in the tree rooted
+/// at `root_pid`. Returns its title (or class when the title is empty).
+/// Returns None when no window has appeared yet or `hyprctl` is unavailable.
+pub fn detect_game_window(root_pid: u32) -> Option<String> {
+    let tracked = process_tree(root_pid);
+    if tracked.is_empty() {
+        return None;
+    }
+    let pids: std::collections::HashSet<u32> = tracked.into_iter().map(|t| t.pid).collect();
+    let output = Command::new("hyprctl")
+        .args(["clients", "-j"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let clients: Vec<Value> = serde_json::from_slice(&output.stdout).ok()?;
+    for client in clients {
+        let Some(pid) = client.get("pid").and_then(Value::as_u64).map(|p| p as u32) else {
+            continue;
+        };
+        if !pids.contains(&pid) {
+            continue;
+        }
+        if client.get("mapped").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        if client.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let title = client
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !title.is_empty() {
+            return Some(title.to_string());
+        }
+        let class = client
+            .get("class")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !class.is_empty() {
+            return Some(class.to_string());
+        }
+        return Some("game window".into());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -927,6 +1120,36 @@ mod tests {
         let plan = build_launch_plan(&raw).unwrap();
         assert!(plan.program.ends_with("umu-run"), "{}", plan.program);
         assert_eq!(plan.args[0], exe.canonicalize().unwrap().to_string_lossy());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_env_exposes_system_audio_libraries_for_direct_games() {
+        if !Path::new("/run/current-system/sw/lib").is_dir() {
+            return;
+        }
+        let dir = temp_dir("audio-env");
+        let sh = dir.join("Launch.sh");
+        write_exec(&sh, "#!/bin/sh\nexit 0\n");
+        let req = LaunchRequest {
+            game_dir: dir.clone(),
+            executable: sh,
+            args: vec![],
+            locale: None,
+            online: false,
+            raw: false,
+            prefix: None,
+            bwrap: BwrapOptions::default(),
+        };
+        let plan = build_launch_plan(&req).unwrap();
+        let env: std::collections::HashMap<_, _> = plan.env.into_iter().collect();
+        let ld = env
+            .get("LD_LIBRARY_PATH")
+            .expect("LD_LIBRARY_PATH set for direct launches");
+        assert!(
+            ld.split(':').any(|p| p == "/run/current-system/sw/lib"),
+            "missing system lib dir in {ld}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1210,5 +1433,55 @@ mod tests {
         // Running again is idempotent.
         assert!(!patch_nwjs_chromium_args(&dir).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_tree_snapshots_and_signals_children() {
+        #[cfg(target_os = "linux")]
+        {
+            if !Path::new("/bin/sh").is_file() {
+                return;
+            }
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "sleep 30 & wait"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let root = child.id();
+            let mut tree = Vec::new();
+            for _ in 0..40 {
+                tree = process_tree(root);
+                if tree.len() >= 2 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert!(tree.len() >= 2, "expected shell + sleep in {tree:?}");
+            assert!(tree.iter().any(|t| t.pid == root));
+            assert!(tree.iter().any(|t| t.pid != root));
+            // Children are listed before the root so graceful signals can be
+            // delivered before the launcher exits.
+            assert_eq!(tree.last().map(|t| t.pid), Some(root));
+            signal_process_tree(&tree, libc::SIGTERM);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut status = None;
+            while std::time::Instant::now() < deadline {
+                if let Some(st) = child.try_wait().unwrap() {
+                    status = Some(st);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if status.is_none() {
+                signal_process_tree(&tree, libc::SIGKILL);
+                unsafe {
+                    libc::kill(root as i32, libc::SIGKILL);
+                }
+                let _ = child.wait();
+                panic!("process tree did not exit after SIGTERM");
+            }
+        }
     }
 }
