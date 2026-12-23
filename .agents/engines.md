@@ -99,4 +99,8 @@
 - Launcher builds Wine/Proton/umu + bwrap command lines, default/per-game
   prefixes, locale/offline toggles, snapshots/signals process trees, captures
   logs, and detects window appearance where available.
+- `system_check.rs` probes launcher dependencies (including a real bwrap
+  offline probe), active provider health/model, CJK fonts and config writes;
+  missing Bubblewrap disables sandbox controls with a `(disabled: ...)` note
+  and blocks sandboxed launches while Raw mode stays available.
 - Keep backups/restores exact and don't modify games outside explicit actions.

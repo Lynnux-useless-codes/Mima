@@ -39,12 +39,19 @@ When working in this repository:
      OCR uses deny-all tools for OpenCode sessions.
    - Analytics tokens: exact where provider reports (`UsageTokens`,
      `estimated: false`), estimates clearly marked otherwise.
-6. **Test with the Nix shell**
+6. **Handle missing local dependencies**
+   - Cheats offline/sandbox launch requires Bubblewrap (`bwrap`); missing tools
+     must show disabled controls/notes such as
+     `(disabled: Bubblewrap not found)` instead of failing cryptically.
+   - System Check (`mima-core/src/system_check.rs` + Settings → System Check)
+     reports launcher/provider/font/storage dependencies with fix hints; keep
+     provider health checks user-triggered there.
+7. **Test with the Nix shell**
    - `nix develop --command cargo test --workspace`
    - `nix develop --command cargo check --workspace --all-targets`
    - Add unit tests (mock HTTP server for provider flows, temp dirs for files).
    - Clean up temp/manual tests and debug artifacts.
-7. **Finish**
+8. **Finish**
    - `git diff --check`
    - Rebuild debug + release when the user expects binaries:
      `nix develop --command cargo build --workspace` and

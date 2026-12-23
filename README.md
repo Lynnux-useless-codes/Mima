@@ -217,7 +217,10 @@ This is a Rust port of `~/Games/Prefix/env.sh`: `.exe` files run via
 NW.js `package.json` Chromium flags are patched when present, and output goes
 to `~/Games/Prefix/latest.log`. Closing a game signals the whole process tree
 Mima spawned — including children detached into their own session by
-`--new-session` — and falls back to SIGKILL after two seconds.
+`--new-session` — and falls back to SIGKILL after two seconds. If Bubblewrap
+is not installed, offline/sandbox controls are disabled and labeled
+**(disabled: Bubblewrap not found)**; Raw mode remains available, and **Open
+System Check** explains what is missing.
 
 ## KiriKiri
 
@@ -321,13 +324,21 @@ context menu also has a **Translate with model** submenu for one-off model
 overrides. MCP translation jobs read the same `provider` selection from
 `~/.config/Mima/settings.json`.
 
-- **Cheats & launch dependencies** — **Settings → System Check** validates
-  Bubblewrap (including an offline sandbox probe), umu-run, Proton, shell and
-  Python launchers, Hyprland window detection, the active AI provider and
-  model, Japanese/CJK fonts, and config-folder writes. If Bubblewrap is
-  missing, Cheats shows **(disabled: Bubblewrap not found)** on sandbox/offline
-  controls, blocks sandboxed launches with a clear message, and keeps Raw mode
-  available.
+### System Check
+
+**Settings → System Check** validates launcher/provider/font/storage
+dependencies with status rows, details, fix hints, and **Run checks**:
+
+- **Cheats & Launcher** — Bubblewrap path/version and an actual offline sandbox
+  probe, `umu-run`, Proton runtime, `sh`, `python3`, and `hyprctl` window
+  detection.
+- **AI Provider** — active provider health and selected model.
+- **Images & Fonts** — system Japanese/CJK font and `fc-match`.
+- **Storage** — config-folder writability.
+
+Missing optional tools only disable the features that need them; for example
+Cheats disables sandbox/offline controls when Bubblewrap is unavailable while
+keeping Raw mode usable.
 
 ### Analytics (local-only)
 

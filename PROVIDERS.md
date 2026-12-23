@@ -116,6 +116,11 @@ Direct Anthropic Messages API (`https://api.anthropic.com` by default).
 UI and MCP code all talk to `ProviderHandler`/`ProviderConfig`, never directly
 to a provider protocol.
 
+**Settings → System Check** (`mima-core/src/system_check.rs`) calls the active
+provider's `health()` and checks that a model is selected; this is only run when
+the user opens/refreshes System Check (in the background), not for other
+providers.
+
 Current trait surface (`ProviderBackend`):
 
 ```rust

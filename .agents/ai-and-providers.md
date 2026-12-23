@@ -30,6 +30,12 @@ Key points:
 - OpenCode local service auto-discovery: `~/.local/state/opencode/service.json`
   (URL + password; HTTP Basic username `opencode`). Custom URL/password can be
   set in Settings.
+- Claude uses Anthropic `/v1/messages` (`x-api-key`, `anthropic-version`),
+  paginated `/v1/models`, exact token/cache counts, vision image blocks and
+  `stop_reason: "refusal"`/content-policy denial handling.
+- Settings → System Check runs the active backend's `health()` plus a model
+  check on demand (background); it does not call other providers or add
+  background calls beyond existing user-triggered/footer health checks.
 
 ## Translation pipeline (`translate.rs`)
 

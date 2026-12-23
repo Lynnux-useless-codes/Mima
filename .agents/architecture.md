@@ -31,6 +31,7 @@ first access; see `mima-core/src/paths.rs`).
 | `~/.config/Mima/prompts/` | Editable prompt templates seeded from defaults (`rpgmaker.txt`, `generic.txt`, `image_text.txt`, etc.). |
 | `~/.config/Mima/custom.theme` | Custom theme hex values. |
 | `~/.config/Mima/cheats.json` | Cheats/launcher game history, options, favorites, prefixes. |
+| `~/.config/Mima/demo-sessions/mima-demo-<pid>-<stamp>/Mima Demo Game/www` | Ephemeral `mima --demo` fixture, cache and backups; removed on window close/startup (legacy `demo-game/` cleaned too). |
 | `~/.config/Mima/cache/projects/<id>/strings.jsonl` | Project string cache (or `<game>/.mima/strings.jsonl` when cache location is `project`). |
 | `~/.config/Mima/cache/projects/<id>/Images.jsonl` | Per-image OCR regions, styles, check/hide masks. |
 | `~/.config/Mima/cache/projects/<id>/glossary.json` | Project glossary. |
@@ -74,7 +75,9 @@ Typical flow:
 - `NavPage` selects top-level pages: Projects, SaveEditor, Cheats, Analytics,
   Settings, Glossary. The main `render` method dispatches pages near the bottom.
 - Settings has internal tabs (`SettingsTab`): AI Engine, Translation,
-  Appearance, Storage, Games, MCP Server.
+  Appearance, Storage, Games, System Check, MCP Server. System Check is fed by
+  `mima_core::system_check`; Cheats uses its Bubblewrap state to disable
+  sandbox/offline controls and label why.
 - Long-lived background work uses `cx.spawn` + `cx.background_spawn` and
   `async_channel` for incremental results (translation batches, OCR, save
   explanations). Always guard stale results with paths/generation counters.
