@@ -40,6 +40,10 @@ pub struct StringTable {
     pub game_name: String,
     pub engine: String,
     pub language: String,
+    /// Detected on-disk archive protection, e.g. `Protected XP3`.
+    /// `None` for unencrypted games.
+    #[serde(default)]
+    pub encryption: Option<String>,
     pub strings: Vec<GameString>,
 }
 

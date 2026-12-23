@@ -1,9 +1,11 @@
 //! Mima core: engine-agnostic game translation pipeline.
 
 pub mod adapter;
+pub mod analytics;
 pub mod apply;
 pub mod cache;
 pub mod cheats;
+pub mod demo;
 pub mod es3_save;
 pub mod extract;
 pub mod glossary;
@@ -20,21 +22,33 @@ pub mod model;
 pub mod nrbf;
 pub mod openbor_save;
 pub mod paths;
+pub mod provider;
 pub mod renpy;
 pub mod renpy_save;
 pub mod savefile;
 pub mod save_knowledge;
+pub mod system_check;
 pub mod ocr;
 pub mod translate;
 pub mod wrap;
 
 pub use adapter::{detect_engine, EngineId};
+pub use analytics::{
+    analytics_enabled, analytics_path, build_report, clear_analytics, load_analytics_events,
+    now_ms, project_analytics, record_analytics_event, AnalyticsBucket, AnalyticsEvent,
+    AnalyticsPeriod, AnalyticsReport, AnalyticsTotals, OperationAnalytics, ProjectAnalytics,
+    ProviderModelAnalytics,
+};
+pub use demo::{
+    cleanup_stale_demo_artifacts, create_demo_session, demo_pid_live, demo_session_info,
+    is_demo_artifact_path, remove_demo_session,
+};
 pub use apply::{
     applied_files, apply_rpgm, apply_rpgm_opts, data_dir, is_applied, undo_file_rpgm,
     undo_rpgm, ApplyReport, UndoFileReport, UndoReport,
 };
 pub use cache::{
-    cache_fresh, cache_fresh_kirikiri, cache_fresh_renpy, cache_key, keep_tokens_for, load_cache, merge_previous,
+    cache_fresh, cache_fresh_kirikiri, cache_fresh_renpy, cache_key, keep_tokens_for, keep_tokens_for_key, load_cache, merge_previous,
     save_cache,
 };
 pub use extract::{extract_rpgm, extract_rpgm_opts, group_by_file, ExtractOptions};
@@ -52,16 +66,23 @@ pub use save_knowledge::{
     SaveFieldFacts, SaveFieldKnowledge, SaveMeaning,
 };
 pub use kirikiri::{
-    apply_kirikiri, extract_kirikiri, read_archive_entry_bytes, replace_archive_entry_bytes,
-    scan_xp3_image_entries, split_xp3_path,
+    apply_kirikiri, detect_kirikiri_encryption, extract_kirikiri, inspect_kirikiri_encryption,
+    read_archive_entry_bytes, replace_archive_entry_bytes, scan_xp3_image_entries,
+    split_xp3_path, verify_kirikiri_roundtrip, Xp3ArchiveEncryptionInfo,
+    Xp3ArchiveRoundtrip, Xp3EncryptionInfo, Xp3RoundtripReport,
 };
 pub use glossary::{Glossary, GlossaryEntry};
 pub use image_apply::{apply_images, ImageApplyReport};
 pub use lock::{translation_lock_active, translation_lock_path, TranslationLock};
 pub use model::{GameString, StringTable};
 pub use paths::config_dir;
+pub use provider::{
+    discover_opencode_service, format_unix_ms_utc, AiProvider, GoUsage, ModelUsageSummary,
+    OpenCodeService, ProviderConfig, ProviderModel, ProviderReply, ProviderUnreachable,
+    ProviderUsage, UsageBudget, UsageMeter, UsageTokens,
+};
 pub use translate::{
-    ollama_tags, translate_batch, BatchOutcome, TranslateControl, TranslateItem,
+    ollama_tags, ollama_version, translate_batch, BatchOutcome, TranslateControl, TranslateItem,
     TranslationResult,
 };
 pub use wrap::ApplyOptions;

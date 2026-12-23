@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" role="img" aria-label="Glossary book with index tabs">
+  <title>11 — Book with thumb index tabs (wide)</title>
+  <!-- cover -->
+  <rect x="10" y="7" width="28" height="34" rx="3" fill="#2563EB"/>
+  <!-- spine -->
+  <rect x="11" y="8" width="4" height="32" rx="2" fill="#1D4ED8"/>
+  <!-- thumb tabs -->
+  <rect x="38" y="11" width="6" height="4" rx="1" fill="#EF4444"/>
+  <rect x="38" y="17" width="6" height="4" rx="1" fill="#F59E0B"/>
+  <rect x="38" y="23" width="6" height="4" rx="1" fill="#22C55E"/>
+  <rect x="38" y="29" width="6" height="4" rx="1" fill="#60A5FA"/>
+  <!-- cover title lines -->
+  <rect x="18" y="14" width="14" height="2.4" rx="1.2" fill="#D8E1EE"/>
+  <rect x="18" y="19" width="10" height="2.4" rx="1.2" fill="#D8E1EE"/>
+</svg>

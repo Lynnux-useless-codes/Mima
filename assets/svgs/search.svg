@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" role="img" aria-label="Search magnifier thin slate">
+  <title>03 — Thin magnifier (slate)</title>
+  <path d="M29.5 29.5L39.5 39.5" stroke="#64748B" stroke-width="3.5" stroke-linecap="round"/>
+  <circle cx="21" cy="21" r="11" fill="#F8FAFC" stroke="#64748B" stroke-width="2.5"/>
+  <path d="M16.5 19h9M16.5 23.5h6" stroke="#94A3B8" stroke-width="2" stroke-linecap="round"/>
+</svg>

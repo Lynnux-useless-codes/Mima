@@ -5,6 +5,7 @@
 //! picking up edits the UI saves.
 
 use mima_core::model::{GameString, Origin, StringTable};
+use mima_core::provider::{AiProvider, ProviderConfig};
 use mima_core::EngineId;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -33,6 +34,9 @@ pub struct ProjectEntry {
     pub path: String,
     #[serde(default)]
     pub engine: String,
+    /// Detected archive protection (e.g. `Protected XP3`), if any.
+    #[serde(default)]
+    pub encryption: Option<String>,
     #[serde(default)]
     pub strings: usize,
     #[serde(default)]
@@ -286,8 +290,14 @@ pub fn save_project(entry: &ProjectEntry) -> Result<(), String> {
     Ok(())
 }
 
-/// Update only the counts of a project (used by the extraction worker).
-pub fn update_project_counts(path: &str, strings: usize, translated: usize) -> Result<(), String> {
+/// Update only the counts and detected encryption of a project (used by the
+/// extraction worker).
+pub fn update_project_counts(
+    path: &str,
+    strings: usize,
+    translated: usize,
+    encryption: Option<String>,
+) -> Result<(), String> {
     let Some(file) = projects_file() else {
         return Err("HOME is not set; cannot locate ~/.config/Mima".into());
     };
@@ -297,6 +307,7 @@ pub fn update_project_counts(path: &str, strings: usize, translated: usize) -> R
     };
     entry.strings = strings;
     entry.translated = translated;
+    entry.encryption = encryption;
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -370,7 +381,12 @@ pub fn start_extraction(root: PathBuf, entry: ProjectEntry) -> Result<(), String
                     .iter()
                     .filter(|s| !s.translation.as_deref().unwrap_or("").trim().is_empty())
                     .count();
-                update_project_counts(&entry.path, table.strings.len(), translated)
+                update_project_counts(
+                    &entry.path,
+                    table.strings.len(),
+                    translated,
+                    table.encryption.clone(),
+                )
             })();
             if let Err(e) = result {
                 eprintln!(
@@ -617,22 +633,40 @@ pub fn settings_summary() -> Value {
     let Ok(settings) = serde_json::from_str::<Value>(&text) else {
         return json!({});
     };
+    let provider = settings
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(AiProvider::parse)
+        .unwrap_or_default();
+    let active_model = match provider {
+        AiProvider::OpenCode => settings.get("opencode_model").cloned(),
+        AiProvider::Claude => settings.get("claude_model").cloned(),
+        AiProvider::Ollama => settings.get("model").cloned(),
+    }
+    .unwrap_or(Value::Null);
     json!({
+        "provider": provider.id(),
+        "provider_label": provider.label(),
         "source_language": settings.get("source_lang").cloned().unwrap_or(Value::Null),
         "target_language": settings.get("target_lang").cloned().unwrap_or(Value::Null),
-        "model": settings.get("model").cloned().unwrap_or(Value::Null),
+        "model": active_model,
+        "opencode_url": settings.get("opencode_url").cloned().unwrap_or(Value::Null),
+        "claude_url": settings.get("claude_url").cloned().unwrap_or(Value::Null),
         "think": settings.get("think").cloned().unwrap_or(Value::Null),
         "batch_size": settings.get("batch_size").cloned().unwrap_or(Value::Null),
         "cache_location": cache_location().as_str(),
         "style": settings.get("style").cloned().unwrap_or(Value::Null),
+        "analytics_enabled": settings
+            .get("analytics_enabled")
+            .cloned()
+            .unwrap_or(Value::Bool(true)),
     })
 }
 
 /// Concrete translation settings for a background MCP job.
 #[derive(Debug, Clone)]
 pub struct TranslateSettings {
-    pub host: String,
-    pub model: String,
+    pub ai: ProviderConfig,
     pub source_lang: String,
     pub target_lang: String,
     pub think: bool,
@@ -642,8 +676,7 @@ pub struct TranslateSettings {
 
 pub fn translate_settings() -> TranslateSettings {
     let mut settings = TranslateSettings {
-        host: "http://127.0.0.1:11434".into(),
-        model: "gemma4:12b".into(),
+        ai: ProviderConfig::ollama("http://127.0.0.1:11434", "gemma4:12b"),
         source_lang: "Japanese".into(),
         target_lang: "English".into(),
         think: false,
@@ -661,28 +694,73 @@ pub fn translate_settings() -> TranslateSettings {
         return settings;
     };
 
-    let mut host = value
-        .get("ollama_host")
+    let provider = value
+        .get("provider")
         .and_then(Value::as_str)
-        .unwrap_or("http://127.0.0.1")
-        .to_string();
-    let mut port = value
-        .get("ollama_port")
-        .and_then(Value::as_u64)
-        .and_then(|p| u16::try_from(p).ok())
-        .unwrap_or(11434);
-    // Legacy settings sometimes stored the port inside the host string.
-    if let Some(idx) = host.rfind(':') {
-        if let Ok(embedded) = host[idx + 1..].parse::<u16>() {
-            port = embedded;
-            host.truncate(idx);
+        .map(AiProvider::parse)
+        .unwrap_or_default();
+    match provider {
+        AiProvider::Ollama => {
+            let mut host = value
+                .get("ollama_host")
+                .and_then(Value::as_str)
+                .unwrap_or("http://127.0.0.1")
+                .to_string();
+            let mut port = value
+                .get("ollama_port")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .unwrap_or(11434);
+            // Legacy settings sometimes stored the port inside the host string.
+            if let Some(idx) = host.rfind(':') {
+                if let Ok(embedded) = host[idx + 1..].parse::<u16>() {
+                    port = embedded;
+                    host.truncate(idx);
+                }
+            }
+            let mut model = "gemma4:12b".to_string();
+            if let Some(value) = value.get("model").and_then(Value::as_str) {
+                if !value.trim().is_empty() {
+                    model = value.to_string();
+                }
+            }
+            settings.ai = ProviderConfig::ollama(format!("{host}:{port}"), model);
         }
-    }
-    settings.host = format!("{host}:{port}");
-
-    if let Some(model) = value.get("model").and_then(Value::as_str) {
-        if !model.trim().is_empty() {
-            settings.model = model.to_string();
+        AiProvider::OpenCode => {
+            let endpoint = value
+                .get("opencode_url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let password = value
+                .get("opencode_password")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let model = value
+                .get("opencode_model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            settings.ai = ProviderConfig::opencode(endpoint, password, model);
+        }
+        AiProvider::Claude => {
+            let endpoint = value
+                .get("claude_url")
+                .and_then(Value::as_str)
+                .unwrap_or("https://api.anthropic.com")
+                .to_string();
+            let api_key = value
+                .get("claude_api_key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let model = value
+                .get("claude_model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            settings.ai = ProviderConfig::claude(endpoint, api_key, model);
         }
     }
     if let Some(lang) = value.get("source_lang").and_then(Value::as_str) {

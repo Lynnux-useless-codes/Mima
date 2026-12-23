@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SAVE_KNOWLEDGE_VERSION: u32 = 1;
 
@@ -608,75 +608,6 @@ Rules:
 - Output JSON only, matching this shape:
 {"fields":[{"key":"<exact field key from FIELD FACTS>","meanings":[{"label":"short meaning","confidence":"likely|possible|unclear","evidence":["exact key/value/fact from input"],"reasoning":"brief"}],"unclear_reason":""}]}"#;
 
-#[derive(Serialize)]
-struct ChatMessage {
-    role: String,
-    content: String,
-}
-
-#[derive(Serialize)]
-struct ChatRequest {
-    model: String,
-    messages: Vec<ChatMessage>,
-    stream: bool,
-    think: bool,
-    options: Value,
-}
-
-#[derive(Deserialize)]
-struct ChatResponse {
-    message: ChatMessageRes,
-}
-
-#[derive(Deserialize)]
-struct ChatMessageRes {
-    #[serde(default)]
-    content: String,
-}
-
-fn ollama_chat(host: &str, model: &str, system: &str, user: &str) -> std::result::Result<String, String> {
-    let url = format!("{}/api/chat", host.trim_end_matches('/'));
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(240))
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))?;
-    let req = ChatRequest {
-        model: model.to_string(),
-        messages: vec![
-            ChatMessage {
-                role: "system".into(),
-                content: system.to_string(),
-            },
-            ChatMessage {
-                role: "user".into(),
-                content: user.to_string(),
-            },
-        ],
-        stream: false,
-        think: false,
-        options: json!({"temperature": 0.2, "num_predict": 1600}),
-    };
-    let response = client.post(&url).json(&req).send().map_err(|e| {
-        if e.is_connect() || e.is_timeout() {
-            format!(
-                "Ollama is not running or unreachable at {host} — start it with `ollama serve` and try again"
-            )
-        } else {
-            format!("Ollama request failed: {e}")
-        }
-    })?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().unwrap_or_default();
-        let snippet: String = body.chars().take(400).collect();
-        return Err(format!("Ollama {status}: {snippet}"));
-    }
-    let body: ChatResponse = response
-        .json()
-        .map_err(|e| format!("Could not read Ollama response: {e}"))?;
-    Ok(body.message.content)
-}
-
 fn parse_json_object(content: &str) -> Option<Value> {
     if let Ok(v) = serde_json::from_str::<Value>(content) {
         if v.is_object() {
@@ -866,10 +797,13 @@ fn parse_explain_response(
     Ok(out)
 }
 
-/// Options for talking to local Ollama.
+/// Options for talking to the active AI provider.
 pub struct ExplainOptions<'a> {
-    pub host: &'a str,
-    pub model: &'a str,
+    pub ai: &'a crate::provider::ProviderConfig,
+    /// Local analytics attribution (optional empty strings are allowed).
+    pub project_id: &'a str,
+    pub project_name: &'a str,
+    pub project_path: &'a str,
 }
 
 /// One incrementally delivered batch of explanations.
@@ -937,7 +871,29 @@ pub fn explain_fields(
         let user = batch.user.clone();
         // Grounding is checked against the facts/notes sent in this request only.
         let ground_lower = user.to_lowercase();
-        let content = ollama_chat(opts.host, opts.model, SYSTEM_PROMPT, &user)?;
+        let reply = opts
+            .ai
+            .chat_text_reply(SYSTEM_PROMPT, &user, 0.2, 1600, false)
+            .map_err(|e| e.to_string())?;
+        let content = reply.text;
+        let token_total = reply.tokens.input
+            + reply.tokens.output
+            + reply.tokens.reasoning
+            + reply.tokens.cache_read
+            + reply.tokens.cache_write;
+        if token_total > 0 {
+            crate::analytics::record_analytics_event(crate::analytics::AnalyticsEvent {
+                operation: "save_explain".into(),
+                tokens: reply.tokens,
+                tokens_estimated: reply.estimated,
+                project_id: opts.project_id.to_string(),
+                project_name: opts.project_name.to_string(),
+                project_path: opts.project_path.to_string(),
+                provider: opts.ai.provider.id().to_string(),
+                model: opts.ai.model.clone(),
+                ..Default::default()
+            });
+        }
         let parsed = parse_explain_response(&content, &batch.keys, &ground_lower)?;
         if parsed.is_empty() {
             return Err(format!(
@@ -955,7 +911,7 @@ pub fn explain_fields(
                     meanings: meanings.clone(),
                     unclear_reason: unclear_reason.clone(),
                     explained_at: Some(now),
-                    model: opts.model.to_string(),
+                    model: opts.ai.model.clone(),
                     stale: false,
                 });
             }

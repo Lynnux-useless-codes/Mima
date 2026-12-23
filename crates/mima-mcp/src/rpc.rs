@@ -28,6 +28,11 @@ Workflow:
   8. translate_files — translate one or more files.
   9. translate_project — translate the whole project (only untranslated by default).
  10. translation_status / translation_cancel — poll or stop the background job.
+ 11. get_encryption_info — inspect archive/asset encryption type and whether Mima can
+     decrypt on read and re-encrypt on Apply (project or explicit path).
+ 12. verify_encryption_roundtrip — read-only KiriKiri Protected XP3 check that decrypts
+     and re-encrypts every protected entry in memory and reports mismatches (optional
+     archive filename).
 
 Extraction runs in the background. If create_project returns `extracting`, poll
 list_projects or get_project until `extracting` is false before translating.
@@ -46,10 +51,10 @@ Save Editor tools (direct save files only; folders are rejected, never scanned):
 A `project` argument may be an id, an exact name/path, or a unique substring;
 it can be omitted when only one project exists. Large lists are paginated with
 offset/limit. Translation tools write the project's strings cache after each
-batch; they use the app's configured Ollama model, prompt and glossary, plus the
-project's source/target/style overrides, and only one translation job runs at a
-time. Keep Mima (or the mima-mcp process) running until the job finishes; the
-desktop app reloads external changes when it ends.";
+batch; they use the app's configured AI provider (Ollama, OpenCode or Claude), model,
+prompt and glossary, plus the project's source/target/style overrides, and only
+one translation job runs at a time. Keep Mima (or the mima-mcp process) running
+until the job finishes; the desktop app reloads external changes when it ends.";
 
 pub fn parse_error(message: &str) -> Value {
     error_value(Value::Null, -32700, &format!("Parse error: {message}"))

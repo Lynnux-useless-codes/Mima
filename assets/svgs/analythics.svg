@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" role="img" aria-label="Analytics ascending bars">
+  <title>01 — Ascending bar chart</title>
+  <rect x="8" y="10" width="2.5" height="28" rx="1" fill="#64748B"/>
+  <rect x="8" y="37" width="31" height="2.5" rx="1" fill="#64748B"/>
+  <rect x="12" y="26" width="7" height="11" rx="2" fill="#93C5FD"/>
+  <rect x="20.5" y="18" width="7" height="19" rx="2" fill="#3B82F6"/>
+  <rect x="29" y="10" width="7" height="27" rx="2" fill="#2563EB"/>
+</svg>

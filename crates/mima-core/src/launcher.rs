@@ -112,6 +112,24 @@ fn env_path_or(name: &str, default: PathBuf, home: &Path) -> PathBuf {
     }
 }
 
+/// Locate an executable helper by name using PATH plus Mima's standard
+/// profile fallbacks. Used by launch planning and the System Check page.
+pub fn find_tool(name: &str) -> Result<String, String> {
+    let home = home_dir()?;
+    resolve_tool(name, &home)
+}
+
+/// Resolved Proton runtime folder (`PROTONPATH`, or the default GE-Proton
+/// folder under `~/.steam/root/compatibilitytools.d`).
+pub fn resolve_proton_dir() -> Result<PathBuf, String> {
+    let home = home_dir()?;
+    Ok(env_path_or(
+        "PROTONPATH",
+        home.join(".steam/root/compatibilitytools.d/GE-Proton11-1"),
+        &home,
+    ))
+}
+
 fn resolve_tool(name: &str, home: &Path) -> Result<String, String> {
     if name.contains('/') {
         return Ok(name.to_string());

@@ -327,13 +327,20 @@ fn decode_tlg_to_png(raw: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
     Ok((png, width, height))
 }
 
-/// Encode an edited image back to TLG6, preserving any tags from the original.
+/// Encode an edited image back to TLG, preserving the original container's
+/// TLG5/TLG6 flavour and tags. Older KiriKiri engines only decode the flavour
+/// they shipped with; converting TLG5 -> TLG6 can make those games fail to
+/// load system images and render a black screen.
 pub fn encode_tlg_image(original: &[u8], img: &image::DynamicImage) -> Result<Vec<u8>> {
     let tags = TlgReader::new(Cursor::new(original))
         .read()
         .map(|(_, _, tags)| tags)
         .unwrap_or_default();
-    let writer = TlgWriter::from_image(img, tags, TlgType::Tlg6)
+    let tlg_type = tlg::helper::get_tlg_type(&mut Cursor::new(original))
+        .ok()
+        .flatten()
+        .unwrap_or(TlgType::Tlg6);
+    let writer = TlgWriter::from_image(img, tags, tlg_type)
         .map_err(|e| anyhow!("failed to create TLG encoder: {e}"))?;
     let mut out = Cursor::new(Vec::new());
     writer
@@ -417,6 +424,85 @@ pub fn load_image_preview(root: &Path, rel_path: &str) -> Result<ImagePreviewInf
         size: src_size,
         format: format.to_string(),
     })
+}
+
+/// Directory where Mima exports decrypted/plain images for a game:
+/// `<game root>/extract` next to the executable. RPG Maker MV projects whose
+/// loaded root is `www` are mapped back up to the folder that holds the exe.
+pub fn export_root_for_game(game_root: &Path) -> PathBuf {
+    let mut base = game_root;
+    if let Some(name) = base.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower == "www" {
+            if let Some(parent) = base.parent() {
+                base = parent;
+            }
+        } else if lower == "game" {
+            if let Some(parent) = base.parent() {
+                let has_launcher = parent.join("Game.exe").is_file()
+                    || parent.join("nw.exe").is_file()
+                    || parent.join("package.json").is_file();
+                if has_launcher {
+                    base = parent;
+                }
+            }
+        }
+    }
+    base.join("extract")
+}
+
+fn image_export_rel_path(rel_path: &str, ext: &str) -> Result<PathBuf> {
+    let normalized = rel_path.replace('\\', "/");
+    let mut components: Vec<&str> = Vec::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err(anyhow!("unsafe image path for export: {rel_path}"));
+        }
+        components.push(part);
+    }
+    let Some(last) = components.pop() else {
+        return Err(anyhow!("empty image path for export"));
+    };
+    let stem = last.rsplit_once('.').map(|(s, _)| s).unwrap_or(last);
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return Err(anyhow!("invalid image filename for export: {last}"));
+    }
+    let filename = format!("{stem}.{ext}");
+    let mut out = PathBuf::new();
+    for part in components {
+        out.push(part);
+    }
+    out.push(filename);
+    Ok(out)
+}
+
+/// Decrypt/decode one image asset (including TLG, encrypted RPG Maker
+/// `.png_`/`.rpgmvp`, and archive images) and write a normal image file under
+/// `export_root`, preserving the relative `img/...` directory structure and
+/// replacing the source extension with the detected real format extension.
+pub fn export_image(
+    game_root: &Path,
+    rel_path: &str,
+    export_root: &Path,
+) -> Result<PathBuf> {
+    let preview = load_image_preview(game_root, rel_path)?;
+    let ext = preview
+        .cache_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png");
+    let rel = image_export_rel_path(rel_path, ext)?;
+    let dest = export_root.join(rel);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create export folder {}", parent.display()))?;
+    }
+    std::fs::copy(&preview.cache_path, &dest)
+        .with_context(|| format!("failed to write exported image {}", dest.display()))?;
+    Ok(dest)
 }
 
 /// Build a preview of exactly what the AI receives: the decoded image with
@@ -709,6 +795,80 @@ mod tests {
     }
 
     #[test]
+    fn exports_decrypted_images_into_game_extract_folder() {
+        let root = temp_root("export");
+        let key_hex = "00112233445566778899aabbccddeeff";
+        let pics = root.join("img/pictures");
+        std::fs::create_dir_all(&pics).unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(
+            root.join("data/System.json"),
+            serde_json::json!({"encryptionKey": key_hex, "hasEncryptedImages": true})
+                .to_string(),
+        )
+        .unwrap();
+        let plain = fake_png(64, 32);
+        std::fs::write(pics.join("plain.png"), &plain).unwrap();
+        let key: [u8; 16] = std::array::from_fn(|i| {
+            u8::from_str_radix(&key_hex[i * 2..i * 2 + 2], 16).unwrap()
+        });
+        let mut body = plain.clone();
+        for (i, b) in key.iter().enumerate() {
+            body[i] ^= *b;
+        }
+        let mut encrypted = RPGMV_HEADER.to_vec();
+        encrypted.extend_from_slice(&body);
+        std::fs::write(pics.join("secret.png_"), &encrypted).unwrap();
+
+        let export_root = export_root_for_game(&root);
+        assert_eq!(export_root, root.join("extract"));
+        let exported = export_image(&root, "img/pictures/secret.png_", &export_root).unwrap();
+        assert_eq!(exported, export_root.join("img/pictures/secret.png"));
+        assert_eq!(std::fs::read(&exported).unwrap(), plain);
+        let exported_plain =
+            export_image(&root, "img/pictures/plain.png", &export_root).unwrap();
+        assert_eq!(
+            exported_plain,
+            export_root.join("img/pictures/plain.png")
+        );
+        assert_eq!(std::fs::read(&exported_plain).unwrap(), plain);
+
+        // MV loaded root is www; export still lands next to the exe.
+        let mv = temp_root("export-mv");
+        std::fs::create_dir_all(mv.join("www/img/pictures")).unwrap();
+        std::fs::write(mv.join("Game.exe"), b"MZ").unwrap();
+        assert_eq!(
+            export_root_for_game(&mv.join("www")),
+            mv.join("extract")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&mv);
+    }
+
+    #[test]
+    fn tlg_reencode_preserves_original_flavour() {
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([255, 128, 0, 255]),
+        ));
+        for kind in [TlgType::Tlg5, TlgType::Tlg6] {
+            let writer = TlgWriter::from_image(&img, std::collections::HashMap::new(), kind)
+                .unwrap();
+            let mut original = Cursor::new(Vec::new());
+            writer.write_to(&mut original).unwrap();
+            let original = original.into_inner();
+            let encoded = encode_tlg_image(&original, &img).unwrap();
+            assert_eq!(
+                tlg::helper::get_tlg_type(&mut Cursor::new(&encoded)).unwrap(),
+                Some(kind)
+            );
+            let decoded = decode_tlg_image(&encoded).unwrap();
+            assert_eq!(decoded.dimensions(), (2, 2));
+        }
+    }
+
+    #[test]
     fn images_jsonl_roundtrip() {
         let root = temp_root("cache");
         std::fs::create_dir_all(&root).unwrap();
@@ -750,7 +910,9 @@ mod tests {
                     ai_outline_color: Some("#222222".into()),
                     rotation: Some(12.5),
                     ai_rotation: Some(-8.0),
-                }],
+                            wrap: false,
+                            font_size: None,
+        }],
             },
         ];
         save_images_cache(&path, &mut records).unwrap();

@@ -8,6 +8,10 @@
 //!
 //! Control codes (`\C[2]`, `\FS[22]`, `\I[5]`, ...) are kept intact and are
 //! not counted as text; font-size codes affect following text.
+//!
+//! Custom message-window plugins that shrink the box are detected too: e.g.
+//! `inazuma/SkitMessageWindow` bubbles use their 776px skin image, offset text
+//! by `textOffsetX`, and subtract `textRightMargin`, leaving ~628px usable.
 
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -56,7 +60,9 @@ impl MessageLayout {
             .and_then(|value| value.get("advanced"))
             .and_then(Value::as_object);
 
-        let (font_px, usable, usable_face, font_name) = if let Some(advanced) = advanced {
+        let root = data_dir.parent().unwrap_or(data_dir);
+
+        let (font_px, mut usable, mut usable_face, font_name) = if let Some(advanced) = advanced {
             // RPG Maker MZ: Scene_Boot.adjustBoxSize() uses uiAreaWidth - 8
             // (boxMargin 4 on each side) and Window_Base padding is 12.
             let ui_width = advanced
@@ -91,7 +97,14 @@ impl MessageLayout {
             )
         };
 
-        let root = data_dir.parent().unwrap_or(data_dir);
+        // Custom message-window plugins can be much narrower than the stock
+        // geometry (e.g. SkitMessageWindow bubbles are sized by their skin
+        // image and offset text by textOffsetX/textRightMargin). Use the
+        // narrowest usable width so translations still fit those windows.
+        if let Some(custom) = custom_message_usable_width(root) {
+            usable = usable.min(custom);
+            usable_face = usable_face.min(custom);
+        }
         let widths = load_font_widths(root, font_name.as_deref(), chars);
 
         Self {
@@ -534,6 +547,91 @@ fn mv_box_width(data_dir: &Path) -> Option<f32> {
     None
 }
 
+fn message_image_width(root: &Path, name: &str) -> Option<f32> {
+    for ext in ["png", "png_", "rpgmvp", "webp", "jpg", "jpeg"] {
+        let rel = format!("img/ui/message/{name}.{ext}");
+        if !root.join(&rel).is_file() {
+            continue;
+        }
+        if let Ok(info) = crate::images::load_image_preview(root, &rel) {
+            if let Some(width) = info.width {
+                if width > 0 {
+                    return Some(width as f32);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Usable text width for the inazuma SkitMessageWindow plugin, if enabled.
+/// Custom bubble windows use `img/ui/message/{right,left,bottom,nameless}`
+/// skin dimensions: inner width = image width - 24 (padding 12 each side),
+/// contents width subtracts textRightMargin, and text starts at 4 + textOffsetX.
+fn custom_message_usable_width(root: &Path) -> Option<f32> {
+    let text = std::fs::read_to_string(root.join("js").join("plugins.js")).ok()?;
+    let start = text.find('[')?;
+    let end = text.rfind(']')?;
+    let plugins: Vec<Value> = serde_json::from_str(&text[start..=end]).ok()?;
+    for plugin in plugins {
+        if plugin.get("status").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let name = plugin
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !name.ends_with("skitmessagewindow") {
+            continue;
+        }
+        let params = plugin
+            .get("parameters")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let num = |key: &str, default: f32| -> f32 {
+            params
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(default)
+        };
+        let text_offset_x = num("textOffsetX", 65.0);
+        let right_margin = num("textRightMargin", 0.0);
+
+        let mut widths: Vec<f32> = Vec::new();
+        for image_name in ["right", "left", "bottom", "nameless"] {
+            if let Some(width) = message_image_width(root, image_name) {
+                widths.push(width);
+            }
+        }
+        if let Some(window_width) = widths.into_iter().reduce(f32::min) {
+            let inner = (window_width - 24.0).max(0.0);
+            let contents = (inner - right_margin).max(0.0);
+            let start_x = 4.0 + text_offset_x;
+            return Some((contents - start_x).max(160.0));
+        }
+        // No bubble skin loaded: default window uses width from defaultWindow.
+        if let Some(default_raw) = params.get("defaultWindow").and_then(Value::as_str) {
+            if let Ok(dw) = serde_json::from_str::<Value>(default_raw) {
+                let width = dw
+                    .get("width")
+                    .and_then(|v| {
+                        v.as_f64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    })
+                    .unwrap_or(0.0) as f32;
+                if width > 0.0 {
+                    return Some(((width - 24.0).max(0.0) - 4.0).max(160.0));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Turn a WOFF (zlib-compressed tables) into plain sfnt data for ttf-parser.
 /// WOFF2 uses Brotli and returns `None`, falling back to estimated widths.
 pub(crate) fn decode_font(raw: Vec<u8>) -> Option<Vec<u8>> {
@@ -690,6 +788,58 @@ mod tests {
         let text = layout.wrap_dialogue("Supercalifragilisticexpialidocious", false);
         assert!(text.contains('\n'));
         assert_fits(&layout, &text, 40.0);
+    }
+
+    #[test]
+    fn skit_message_window_uses_bubble_image_width() {
+        let root = std::env::temp_dir().join(format!(
+            "mima-wrap-skit-{}",
+            std::process::id()
+        ));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(
+            data.join("System.json"),
+            serde_json::json!({
+                "advanced": {"uiAreaWidth": 1440, "fontSize": 30, "mainFontFilename": "nishiki-teki_mod.ttf"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let plugins = serde_json::json!([{
+            "name": "inazuma/SkitMessageWindow",
+            "status": true,
+            "description": "",
+            "parameters": {
+                "textOffsetX": "65",
+                "textRightMargin": "55",
+                "defaultWindow": "{\"x\":\"0\",\"y\":\"-50\",\"width\":\"725\"}"
+            }
+        }]);
+        let plugins_text = format!("var $plugins = {};\n", plugins);
+        std::fs::create_dir_all(root.join("js")).unwrap();
+        std::fs::write(root.join("js").join("plugins.js"), plugins_text).unwrap();
+        let img_dir = root.join("img").join("ui").join("message");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&776u32.to_be_bytes());
+        png.extend_from_slice(&264u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&[0, 0, 0, 0]);
+        std::fs::write(img_dir.join("right.png"), &png).unwrap();
+
+        let layout = MessageLayout::load(&data, &HashSet::new(), true);
+        assert_eq!(layout.usable, 628.0);
+        assert_eq!(layout.usable_face, 628.0);
+        let text = layout.wrap_dialogue(
+            "When it reaches its limit, either handle it yourself or ask someone to help release it!",
+            false,
+        );
+        assert!(text.lines().count() >= 2, "expected wrapping, got {text:?}");
+        assert_fits(&layout, &text, 628.0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

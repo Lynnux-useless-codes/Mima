@@ -12,22 +12,27 @@ use std::path::Path;
 /// Keep tokens for one engine's source string. RPG Maker uses backslash
 /// control codes; KiriKiri uses KAG `[...]` tags.
 pub fn keep_tokens_for(engine: &str, source: &str) -> Vec<String> {
+    keep_tokens_for_key(engine, "", source)
+}
+
+/// Keep tokens for one extracted string. The key matters for RPG Maker:
+/// choice conditions and plugin `<...>` tags depend on where the string
+/// lives (MPP_ChoiceEX choice vs. plugin script literal).
+pub fn keep_tokens_for_key(engine: &str, key: &str, source: &str) -> Vec<String> {
     let lower = engine.to_ascii_lowercase();
     if lower.contains("ren'py") || lower.contains("renpy") {
         crate::renpy::keep_tokens(source)
     } else if lower.contains("kirikiri") {
         crate::kirikiri::keep_tokens(source)
     } else {
-        crate::guard::code_tokens(source)
-            .into_iter()
-            .map(|t| t.to_string())
-            .collect()
+        crate::guard::rpgm_keep_tokens(key, source)
     }
 }
 
 /// Bumped whenever extraction gains coverage, so older caches that only
 /// contain the previous string set are treated as stale.
-const CACHE_VERSION: u32 = 9;
+// v14: Protected XP3 entries are decrypted on read.
+const CACHE_VERSION: u32 = 14;
 
 /// Header line of a cache file.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -40,6 +45,9 @@ struct Header {
     /// Whether the cache includes plugin script literals.
     #[serde(default)]
     plugins: bool,
+    /// Detected archive protection, e.g. `Protected XP3`.
+    #[serde(default)]
+    encryption: Option<String>,
 }
 
 /// Stable, filename-safe cache key for a game root: FNV-1a over the path.
@@ -101,21 +109,41 @@ pub fn cache_fresh(cache: &Path, data_dir: &Path, translate_plugins: bool) -> bo
     }
 
     // Plugin literals are addressed by byte offset, so a changed script
-    // invalidates the cache too.
+    // invalidates the cache too. Plugins can live in subfolders.
     if translate_plugins {
-        if let Some(root) = data_dir.parent() {
-            let plugin_dir = root.join("js").join("plugins");
-            if let Ok(entries) = std::fs::read_dir(plugin_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().map(|x| x == "js").unwrap_or(false) {
-                        if let Ok(t) = entry.metadata().and_then(|m| m.modified()) {
-                            if t > cache_time {
-                                return false;
-                            }
+        fn plugin_js_newer(dir: &Path, cache_time: std::time::SystemTime) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    if plugin_js_newer(&path, cache_time) {
+                        return true;
+                    }
+                } else if ft.is_file()
+                    && path.extension().map(|x| x == "js").unwrap_or(false)
+                {
+                    if let Ok(t) = entry.metadata().and_then(|m| m.modified()) {
+                        if t > cache_time {
+                            return true;
                         }
                     }
                 }
+            }
+            false
+        }
+        if let Some(root) = data_dir.parent() {
+            let plugin_dir = root.join("js").join("plugins");
+            if plugin_dir.is_dir() && plugin_js_newer(&plugin_dir, cache_time) {
+                return false;
             }
         }
     }
@@ -255,6 +283,7 @@ pub fn load_cache(cache: &Path) -> anyhow::Result<StringTable> {
         game_name: header.game_name,
         engine: header.engine,
         language: header.language,
+        encryption: header.encryption,
         strings: Vec::with_capacity(header.count),
     };
     for line in lines {
@@ -265,7 +294,7 @@ pub fn load_cache(cache: &Path) -> anyhow::Result<StringTable> {
         let mut s: GameString = serde_json::from_str(&line)?;
         // Keep-lists from older builds may have glued text into code tokens;
         // recompute them from the source so the guard never re-inserts names.
-        s.keep = keep_tokens_for(&engine, &s.source);
+        s.keep = keep_tokens_for_key(&engine, &s.key, &s.source);
         table.strings.push(s);
     }
     Ok(table)
@@ -276,6 +305,12 @@ pub fn load_cache(cache: &Path) -> anyhow::Result<StringTable> {
 /// extractor gains coverage or the game files change.
 pub fn merge_previous(table: &mut StringTable, previous: &StringTable) {
     use std::collections::HashMap;
+    // Older protected-archive caches were extracted before the decryption
+    // support and are full of ciphertext "strings". Ignore those previous
+    // caches, but keep merging later caches that already record `encryption`.
+    if table.encryption.is_some() && previous.encryption.is_none() {
+        return;
+    }
     let by_key: HashMap<&str, &GameString> = previous
         .strings
         .iter()
@@ -298,7 +333,7 @@ pub fn merge_previous(table: &mut StringTable, previous: &StringTable) {
         };
         if !old.source.trim().is_empty() {
             s.source = old.source.clone();
-            s.keep = keep_tokens_for(&table.engine, &s.source);
+            s.keep = keep_tokens_for_key(&table.engine, &s.key, &s.source);
         }
         if old.translation.is_some() {
             s.translation = old.translation.clone();
@@ -326,7 +361,7 @@ pub fn merge_previous(table: &mut StringTable, previous: &StringTable) {
             }
         }
         let mut restored = old.clone();
-        restored.keep = keep_tokens_for(&table.engine, &restored.source);
+        restored.keep = keep_tokens_for_key(&table.engine, &restored.key, &restored.source);
         present.insert(restored.key.clone());
         table.strings.push(restored);
     }
@@ -365,6 +400,7 @@ pub fn save_cache(cache: &Path, table: &StringTable, translate_plugins: bool) ->
             language: table.language.clone(),
             count: table.strings.len(),
             plugins: translate_plugins,
+            encryption: table.encryption.clone(),
         };
         writeln!(w, "{}", serde_json::to_string(&header)?)?;
         for s in &table.strings {
@@ -397,6 +433,7 @@ mod tests {
             game_name: "g".into(),
             engine: "RPG Maker MV/MZ".into(),
             language: "en".into(),
+            encryption: None,
             strings,
         }
     }
@@ -489,5 +526,68 @@ mod tests {
 
         let loaded = load_cache(&cache).unwrap();
         assert_eq!(loaded.strings[0].key, "js/plugins/Foo.js#12");
+    }
+
+    #[test]
+    fn cache_roundtrips_detected_encryption_and_ignores_old_gibberish() {
+        let dir = std::env::temp_dir().join(format!(
+            "mima-cache-encryption-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("strings.jsonl");
+        let mut t = table(vec![]);
+        t.engine = "KiriKiri".into();
+        t.encryption = Some("Protected XP3".into());
+        save_cache(&cache, &t, false).unwrap();
+        let loaded = load_cache(&cache).unwrap();
+        assert_eq!(loaded.encryption.as_deref(), Some("Protected XP3"));
+
+        let previous = table(vec![gs("data.xp3/scenario/a.ks#L0", "ｺｺEｻｺ", None)]);
+        let mut fresh = t.clone();
+        merge_previous(&mut fresh, &previous);
+        assert!(fresh.strings.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_recomputes_choice_and_template_keep_tokens() {
+        let dir = std::env::temp_dir().join(format!(
+            "mima-cache-keep-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("strings.jsonl");
+        let mut t = table(vec![
+            gs("Map001.json#e1/p0/c1", "技を教えてもらう<習得可:ドナ>", None),
+            gs("js/plugins/Foo.js#12", "習得した${this._tab.name}スキルはありません", None),
+        ]);
+        save_cache(&cache, &t, true).unwrap();
+        let loaded = load_cache(&cache).unwrap();
+        assert!(loaded.strings[0].keep.iter().any(|k| k == "<習得可:ドナ>"));
+        assert!(loaded.strings[1]
+            .keep
+            .iter()
+            .any(|k| k == "${this._tab.name}"));
+    }
+
+    #[test]
+    fn nested_plugin_change_invalidates_plugin_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "mima-cache-nested-plugin-{}",
+            std::process::id()
+        ));
+        let data = dir.join("data");
+        let nested = dir.join("js").join("plugins").join("option").join("GameOptions.js");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, "var a = 'はい';\n").unwrap();
+        let cache = dir.join("strings.jsonl");
+        save_cache(&cache, &table(vec![]), true).unwrap();
+        assert!(cache_fresh(&cache, &data, true));
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(&nested, "var a = 'いいえ';\n").unwrap();
+        assert!(!cache_fresh(&cache, &data, true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

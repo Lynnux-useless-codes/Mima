@@ -4,6 +4,7 @@ use crate::store::{self, LoadedTable, DEFAULT_LIMIT, MAX_LIMIT};
 use mima_core::model::{GameString, Origin, StringTable};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 // ─── Tool catalogue ──────────────────────────────────────────────────────
 
@@ -325,11 +326,12 @@ pub fn definitions() -> Value {
         {
             "name": "translate_project",
             "title": "Translate a whole project",
-            "description": "Start a background translation of a project using the configured Ollama \
-                            model, prompt, and glossary. By default only untranslated strings are \
-                            sent; set only_untranslated=false to retranslate everything. Returns a \
-                            job id immediately; poll translation_status. Only one translation job \
-                            can run at a time, and progress is saved after every batch.",
+            "description": "Start a background translation of a project using the configured AI \
+                            provider (Ollama, OpenCode or Claude), model, prompt, and glossary. By default \
+                            only untranslated strings are sent; set only_untranslated=false to \
+                            retranslate everything. Returns a job id immediately; poll \
+                            translation_status. Only one translation job can run at a time, and \
+                            progress is saved after every batch.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -484,6 +486,63 @@ pub fn definitions() -> Value {
                 "idempotentHint": false,
                 "openWorldHint": false
             }
+        },
+        {
+            "name": "get_encryption_info",
+            "title": "Inspect game encryption",
+            "description": "Report whether a project or game folder uses encryption/obfuscation, \
+                            its type, and whether Mima can decrypt it on read and re-encrypt it \
+                            on Apply. For KiriKiri lists each root-level XP3 archive with protected \
+                            entry/script counts and cipher modes; for RPG Maker reports encrypted \
+                            image/audio asset settings. Takes `project` or an explicit `path`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": PROJECT_ARG },
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute game folder path (alternative to `project`; \
+                                        works even before the game is registered)."
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "verify_encryption_roundtrip",
+            "title": "Verify protected archive round-trip",
+            "description": "Read-only verification for KiriKiri Protected XP3 archives: decrypt \
+                            every protected entry, re-encode/re-encrypt it in memory, and confirm \
+                            the outer payload, ciphertext, Adler-32 and zlib stream match the \
+                            original. Optionally restrict to one archive filename. Nothing is \
+                            written to disk.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": PROJECT_ARG },
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute game folder path (alternative to `project`)."
+                    },
+                    "archive": {
+                        "type": "string",
+                        "description": "Optional root-level archive filename, e.g. `data.xp3`."
+                    }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
         }
     ]);
     if let Some(items) = defs.as_array_mut() {
@@ -514,6 +573,8 @@ pub fn call(name: &str, args: &Value) -> Result<Value, String> {
         "translate_strings" => translate_strings(args),
         "translation_status" => translation_status(args),
         "translation_cancel" => translation_cancel(args),
+        "get_encryption_info" => get_encryption_info(args),
+        "verify_encryption_roundtrip" => verify_encryption_roundtrip(args),
         other => {
             if let Some(result) = crate::saves::call(other, args) {
                 result
@@ -522,8 +583,9 @@ pub fn call(name: &str, args: &Value) -> Result<Value, String> {
                     "unknown tool `{other}`; available tools: list_projects, create_project, \
                      get_project, list_files, get_file, search_strings, get_glossary, \
                      translate_project, translate_files, translate_strings, translation_status, \
-                     translation_cancel, load_save, get_save_info, list_save_fields, \
-                     get_save_field, set_save_values, write_save, discard_save_changes"
+                     translation_cancel, get_encryption_info, verify_encryption_roundtrip, \
+                     load_save, get_save_info, list_save_fields, get_save_field, \
+                     set_save_values, write_save, discard_save_changes"
                 ))
             }
         }
@@ -793,6 +855,265 @@ fn cache_info(table: &LoadedTable) -> Value {
     })
 }
 
+fn project_encryption_info(encryption: Option<&str>) -> Value {
+    let encrypted = encryption.is_some();
+    let supported = encryption
+        .map(|kind| kind.eq_ignore_ascii_case("Protected XP3"))
+        .unwrap_or(true);
+    json!({
+        "encrypted": encrypted,
+        "type": encryption,
+        "read_supported": supported,
+        "write_supported": supported,
+        "decrypt_on_read": encrypted && supported,
+        "reencrypt_on_write": encrypted && supported,
+    })
+}
+
+fn encryption_target(args: &Value) -> Result<(PathBuf, mima_core::EngineId), String> {
+    let root = if let Some(raw) = str_arg(args, "path")? {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err("`path` must not be empty".into());
+        }
+        let path = PathBuf::from(raw);
+        if !path.is_dir() {
+            return Err(format!("`path` is not a directory: {raw}"));
+        }
+        store::resolve_game_root(&path)
+    } else {
+        let project = store::resolve_project(str_arg(args, "project")?.as_deref())?;
+        let root = store::resolve_game_root(Path::new(&project.path));
+        if !root.is_dir() {
+            return Err(format!("game folder not found: {}", root.display()));
+        }
+        root
+    };
+    let engine = mima_core::detect_engine(&root);
+    if engine == mima_core::EngineId::Unsupported {
+        return Err(format!("no supported game found under {}", root.display()));
+    }
+    Ok((root, engine))
+}
+
+fn root_has_file_i(root: &Path, name: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(name)
+    })
+}
+
+fn script_cipher_label(modes: &[u8]) -> Option<String> {
+    if modes.is_empty() {
+        return None;
+    }
+    Some(
+        modes
+            .iter()
+            .map(|mode| match mode {
+                1 => "mode 1 (UTF-16LE bit permutation)".to_string(),
+                other => format!("mode {other} (unsupported)"),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+fn get_encryption_info(args: &Value) -> Result<Value, String> {
+    let (root, engine) = encryption_target(args)?;
+    let root_str = root.to_string_lossy().into_owned();
+    match engine {
+        mima_core::EngineId::Kirikiri => {
+            let info = mima_core::inspect_kirikiri_encryption(&root);
+            let encrypted = info.protected;
+            let cipher = script_cipher_label(&info.script_cipher_modes);
+            let unsupported_mode = info.script_cipher_modes.iter().any(|&mode| mode != 1);
+            let supported = !unsupported_mode;
+            let archives: Vec<Value> = info
+                .archives
+                .iter()
+                .map(|archive| {
+                    json!({
+                        "name": archive.name,
+                        "readable": archive.readable,
+                        "protected": archive.protected,
+                        "marker": archive.marker,
+                        "entries": archive.entries,
+                        "protected_entries": archive.protected_entries,
+                        "protected_scripts": archive.protected_scripts,
+                        "protected_assets": archive.protected_assets,
+                        "script_cipher": script_cipher_label(&archive.script_cipher_modes),
+                        "script_cipher_modes": archive.script_cipher_modes,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "path": root_str,
+                "engine": engine.label(),
+                "encrypted": encrypted,
+                "encryption_type": if encrypted { Some("Protected XP3") } else { None },
+                "read_supported": supported,
+                "write_supported": supported,
+                "decrypt_on_read": encrypted && supported,
+                "reencrypt_on_write": encrypted && supported,
+                "script_cipher": cipher,
+                "details": {
+                    "scheme": if encrypted { Some("Protected XP3") } else { None },
+                    "outer_cipher": if encrypted {
+                        Some("per-entry XOR byte = (adler32 >> 3) & 0xff")
+                    } else {
+                        None
+                    },
+                    "script_container": cipher,
+                    "xp3dec_filter": root_has_file_i(&root, "xp3dec.tpm"),
+                },
+                "archives": archives,
+                "notes": if encrypted {
+                    json!([
+                        "Mima decrypts protected payloads on read and re-encrypts modified entries on Apply.",
+                        "Archive .sig signature files are left unchanged; a release-script signature check is bypassed when present, but external signature checks may still fail."
+                    ])
+                } else {
+                    json!(["No Protected XP3 encryption detected in root-level archives."])
+                },
+            }))
+        }
+        mima_core::EngineId::RpgMakerMv | mima_core::EngineId::RpgMakerMz => {
+            let data = mima_core::apply::data_dir(&root).map_err(|e| e.to_string())?;
+            let system: Value = std::fs::read_to_string(data.join("System.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or(Value::Null);
+            let has_images = system
+                .get("hasEncryptedImages")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let has_audio = system
+                .get("hasEncryptedAudio")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let key = system
+                .get("encryptionKey")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let key_present = !key.trim().is_empty();
+            let encrypted = has_images || has_audio;
+            let supported = !has_images || key_present;
+            Ok(json!({
+                "path": root_str,
+                "engine": engine.label(),
+                "encrypted": encrypted,
+                "encryption_type": if encrypted {
+                    Some("RPG Maker asset encryption")
+                } else {
+                    None
+                },
+                "read_supported": supported,
+                "write_supported": supported,
+                "decrypt_on_read": encrypted && supported,
+                "reencrypt_on_write": encrypted && supported,
+                "script_cipher": null,
+                "details": {
+                    "has_encrypted_images": has_images,
+                    "has_encrypted_audio": has_audio,
+                    "encryption_key_present": key_present,
+                    "encryption_key_length": key.chars().count(),
+                },
+                "archives": [],
+                "notes": if encrypted {
+                    json!(["Mima reads and rewrites encrypted RPG Maker images using System.json encryptionKey."])
+                } else {
+                    json!([])
+                },
+            }))
+        }
+        mima_core::EngineId::RenPy => Ok(json!({
+            "path": root_str,
+            "engine": engine.label(),
+            "encrypted": false,
+            "encryption_type": null,
+            "read_supported": true,
+            "write_supported": true,
+            "decrypt_on_read": false,
+            "reencrypt_on_write": false,
+            "script_cipher": null,
+            "details": {},
+            "archives": [],
+            "notes": ["No archive encryption is handled for Ren'Py projects."],
+        })),
+        mima_core::EngineId::Unsupported => {
+            Err(format!("no supported game found under {}", root.display()))
+        }
+    }
+}
+
+fn verify_encryption_roundtrip(args: &Value) -> Result<Value, String> {
+    let (root, engine) = encryption_target(args)?;
+    let root_str = root.to_string_lossy().into_owned();
+    if engine != mima_core::EngineId::Kirikiri {
+        return Ok(json!({
+            "path": root_str,
+            "engine": engine.label(),
+            "encrypted": false,
+            "encryption_type": null,
+            "ok": true,
+            "protected_entries": 0,
+            "script_entries": 0,
+            "verified": 0,
+            "mismatches": 0,
+            "archives": [],
+            "message": "Round-trip verification currently checks KiriKiri Protected XP3 archives only.",
+        }));
+    }
+    let archive = str_arg(args, "archive")?
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let report =
+        mima_core::verify_kirikiri_roundtrip(&root, archive.as_deref()).map_err(|e| e.to_string())?;
+    let info = mima_core::inspect_kirikiri_encryption(&root);
+    let encrypted = report.protected_entries > 0 || info.protected;
+    let archives: Vec<Value> = report
+        .archives
+        .iter()
+        .map(|archive| {
+            json!({
+                "name": archive.name,
+                "readable": archive.readable,
+                "error": archive.error,
+                "protected_entries": archive.protected_entries,
+                "script_entries": archive.script_entries,
+                "verified": archive.verified,
+                "mismatches": archive.mismatches,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "path": root_str,
+        "engine": engine.label(),
+        "encrypted": encrypted,
+        "encryption_type": if encrypted { Some("Protected XP3") } else { None },
+        "ok": report.ok,
+        "protected_entries": report.protected_entries,
+        "script_entries": report.script_entries,
+        "verified": report.verified,
+        "mismatches": report.mismatch_count,
+        "archives": archives,
+        "message": if report.protected_entries == 0 {
+            "No protected XP3 entries found to verify."
+        } else if report.ok {
+            "All protected entries round-tripped byte-exactly."
+        } else {
+            "Protected-entry round-trip verification found mismatches."
+        },
+    }))
+}
+
 // ─── Tools ───────────────────────────────────────────────────────────────
 
 fn list_projects(args: &Value) -> Result<Value, String> {
@@ -815,6 +1136,8 @@ fn list_projects(args: &Value) -> Result<Value, String> {
                     "name": project.name,
                     "path": project.path,
                     "engine": project.engine,
+                    "encryption": project.encryption,
+                    "encryption_info": project_encryption_info(project.encryption.as_deref()),
                     "string_count": stats.strings,
                     "translated": stats.translated,
                     "untranslated": stats.untranslated,
@@ -833,6 +1156,8 @@ fn list_projects(args: &Value) -> Result<Value, String> {
                 "name": project.name,
                 "path": project.path,
                 "engine": project.engine,
+                "encryption": project.encryption,
+                "encryption_info": project_encryption_info(project.encryption.as_deref()),
                 "string_count": project.strings,
                 "translated": project.translated,
                 "untranslated": project.strings.saturating_sub(project.translated),
@@ -872,6 +1197,11 @@ fn create_project(args: &Value) -> Result<Value, String> {
         ));
     }
     let root_str = root.to_string_lossy().into_owned();
+    let encryption = if engine == mima_core::EngineId::Kirikiri {
+        mima_core::detect_kirikiri_encryption(&root)
+    } else {
+        None
+    };
     let existing = store::projects()?
         .into_iter()
         .find(|p| same_path(&p.path, &root_str));
@@ -923,6 +1253,7 @@ fn create_project(args: &Value) -> Result<Value, String> {
         name,
         path: root_str,
         engine: engine.label().to_string(),
+        encryption,
         strings: existing.as_ref().map(|p| p.strings).unwrap_or(0),
         translated: existing.as_ref().map(|p| p.translated).unwrap_or(0),
         source_lang,
@@ -948,6 +1279,7 @@ fn create_project(args: &Value) -> Result<Value, String> {
         {
             entry.strings = updated.strings;
             entry.translated = updated.translated;
+            entry.encryption = updated.encryption;
         }
         if store::is_extracting(&entry.path) {
             status = "extracting";
@@ -977,6 +1309,8 @@ fn create_project(args: &Value) -> Result<Value, String> {
             "name": entry.name,
             "path": entry.path,
             "engine": entry.engine,
+            "encryption": entry.encryption,
+            "encryption_info": project_encryption_info(entry.encryption.as_deref()),
             "source_language": entry.source_lang,
             "target_language": entry.target_lang,
             "style": entry.style,
@@ -1031,6 +1365,8 @@ fn get_project(args: &Value) -> Result<Value, String> {
                 "name": project.name,
                 "path": project.path,
                 "engine": project.engine,
+                "encryption": project.encryption,
+                "encryption_info": project_encryption_info(project.encryption.as_deref()),
                 "cache_available": true,
                 "extracting": store::is_extracting(&project.path),
                 "cache": cache_info(&table),
@@ -1058,6 +1394,8 @@ fn get_project(args: &Value) -> Result<Value, String> {
             "name": project.name,
             "path": project.path,
             "engine": project.engine,
+            "encryption": project.encryption,
+            "encryption_info": project_encryption_info(project.encryption.as_deref()),
             "cache_available": false,
             "extracting": store::is_extracting(&project.path),
             "string_count": project.strings,
@@ -1433,6 +1771,8 @@ mod tests {
         assert_eq!(first["created"], true);
         assert_eq!(first["project"]["name"], "Test Game");
         assert_eq!(first["project"]["engine"], "RPG Maker MV");
+        assert_eq!(first["project"]["encryption_info"]["encrypted"], false);
+        assert_eq!(first["project"]["encryption_info"]["read_supported"], true);
         assert!(first["string_count"].as_u64().unwrap() >= 2);
         assert!(std::path::Path::new(first["cache"].as_str().unwrap()).is_file());
 
@@ -1448,6 +1788,64 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(index).unwrap()).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, first["project"]["id"].as_str().unwrap());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn encryption_info_tools_are_exposed_and_inspect_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "mima-mcp-encryption-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let game = base.join("Game");
+        std::fs::create_dir_all(game.join("data")).unwrap();
+        std::fs::create_dir_all(game.join("js")).unwrap();
+        std::fs::write(
+            game.join("data").join("System.json"),
+            r#"{"gameTitle":"Game","hasEncryptedImages":true,"hasEncryptedAudio":false,"encryptionKey":"00112233445566778899aabbccddeeff"}"#,
+        )
+        .unwrap();
+        std::fs::write(game.join("js").join("rpg_core.js"), "// core").unwrap();
+
+        let defs = definitions();
+        let names: Vec<&str> = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d.get("name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&"get_encryption_info"));
+        assert!(names.contains(&"verify_encryption_roundtrip"));
+
+        let info = get_encryption_info(&json!({"path": game.to_string_lossy()})).unwrap();
+        assert_eq!(info["engine"], "RPG Maker MV");
+        assert_eq!(info["encrypted"], true);
+        assert_eq!(info["read_supported"], true);
+        assert_eq!(info["write_supported"], true);
+        assert_eq!(info["details"]["has_encrypted_images"], true);
+        assert_eq!(info["details"]["encryption_key_present"], true);
+
+        let verify =
+            verify_encryption_roundtrip(&json!({"path": game.to_string_lossy()})).unwrap();
+        assert_eq!(verify["ok"], true);
+        assert!(verify["message"]
+            .as_str()
+            .unwrap()
+            .contains("KiriKiri"));
+
+        let protected = project_encryption_info(Some("Protected XP3"));
+        assert_eq!(protected["encrypted"], true);
+        assert_eq!(protected["type"], "Protected XP3");
+        assert_eq!(protected["decrypt_on_read"], true);
+        assert_eq!(protected["reencrypt_on_write"], true);
+        let plain = project_encryption_info(None);
+        assert_eq!(plain["encrypted"], false);
+        assert_eq!(plain["decrypt_on_read"], false);
 
         let _ = std::fs::remove_dir_all(&base);
     }

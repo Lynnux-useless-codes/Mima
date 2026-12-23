@@ -2,11 +2,22 @@
 
 **Mima** is a local game-translation suite for **RPGMaker MV/MZ**, **Ren'Py**, and **KiriKiri** games. It pairs a desktop app (`mima`) with an MCP server (`mima-mcp`) so AI clients can inspect projects and run translations too.
 
-- **Strings** — extract dialogue and UI text, translate it with a local Ollama model using project style/glossary prompts, preserve engine control codes and tags, then apply or undo changes.
+- **Strings** — extract dialogue and UI text, translate it with the active AI provider (local Ollama, OpenCode including cloud models, or Claude via the Anthropic API) using project style/glossary prompts, preserve engine control codes and tags, then apply or undo changes.
 - **Images** — browse game assets, detect baked-in text with a vision model, translate and overlay it, and write changes back to loose files or archives.
 - **Reversible edits** — original files and archive entries are backed up before Apply, so Undo can restore them exactly.
 
 > **Personal project:** This is my personal project. I don't guarantee it will work for you or care if it doesn't — I'm not trying to make it work on any device other than my own. You're welcome to use it as a reference.
+
+## Try the built-in demo
+
+`mima --demo` opens a tiny bundled RPG Maker MV demo game with dummy Japanese
+dialogue, choices, actors, items, skills, troop battle lines, plugin parameters,
+a bookshelf note, and a menu image with baked-in Japanese text. It is generated
+in a fresh per-run session folder under `~/.config/Mima/demo-sessions`; the game
+files, project cache, translations, backups, glossary, and temporary project
+entry are deleted when Mima closes, including leftover sessions from crashes or
+older builds, and demo runs do not write to local Analytics. Handy for testing a
+provider such as Claude without a real game or leaving anything behind.
 
 ## Supported engines
 
@@ -15,7 +26,7 @@ extractor and applier for strings and images:
 
 | Engine | Detection | Where translatable content lives |
 | --- | --- | --- |
-| RPGMaker MV/MZ | `data/System.json` plus `js/rpg_core.js` or `js/rmmz_core.js` (or under `www/`) | `data/*.json`, `js/plugins.js`, `js/plugins/*.js` (opt-in), `bookshelf/*.txt`; images under `img/` |
+| RPGMaker MV/MZ | `data/System.json` plus `js/rpg_core.js` or `js/rmmz_core.js` (or under `www/`) | `data/*.json`, `js/plugins.js`, `js/plugins/**/*.js` (opt-in), `bookshelf/*.txt`; images under `img/` |
 | Ren'Py | `game/` scripts/archives plus the Ren'Py runtime or `game/script_version.txt` | compiled `.rpyc` scripts (loose or in `.rpa`), CSV/TSV/JSON/YAML data, loose/RPA images |
 | KiriKiri | one or more `.xp3` archives at the game root | `.ks` KAG scripts and image entries inside `.xp3` archives (plus loose `.ks` files) |
 
@@ -34,11 +45,14 @@ of `data/*.json`: unknown fields, extra command parameters (change-name,
 profiles, scrolling text), choice lists, `MapInfos.json`, and custom data
 files. Notes, scripts, audio names, resource filenames, and editor-only
 tileset/animation/switch labels are skipped so they are never translated.
-Runtime plugin tags are the exception: `<namePop:...>` labels in event notes
-and annotation commands are extracted without their numeric/color arguments,
-so floating event names can be translated without breaking the tag. Spaces in
-the translated label become ideographic spaces, because the plugin splits tag
-arguments on ordinary spaces.
+Plugin markup is protected from translation: `<NEW:キャラ:スキル名>`,
+`<習得可:キャラ>`, `<♥>`, and similar `<...>` tags stay byte-for-byte intact so
+plugins such as `ChoiceBadge` still recognize their actor/skill identifiers,
+and MPP_ChoiceEX `if(...)` / `en(...)` condition suffixes are restored exactly
+when a model drops or mangles them. Runtime `<namePop:...>` labels in event
+notes and annotation commands are the exception: only the display-name token
+inside the tag is extracted, and spaces in the translated label become
+ideographic spaces because the plugin splits tag arguments on ordinary spaces.
 
 Caches from an older extractor are re-extracted on open; prior translations and
 original sources are merged back by key, so nothing already translated is lost.
@@ -53,17 +67,23 @@ written back, so standing portraits and splash images keep loading.
 ### Plugin scripts
 
 **Project settings → Translation → Translate plugin scripts** also extracts
-hardcoded Japanese string literals from `js/plugins/*.js`. It is off by default
-because plugin source is code; comments, template literals, and resource paths
-are skipped. Toggling the option re-extracts the string list (old translations
-are merged back by key).
+hardcoded Japanese string literals from `js/plugins/**/*.js`, including plugins
+kept in subfolders such as `js/plugins/option/GameOptions.js`. It is off by
+default because plugin source is code; comments, regexes, and resource paths
+are skipped. Template literals are supported too, with `${...}` expressions
+preserved as keep tokens so code inside them is never translated. Toggling the
+option re-extracts the string list (old translations are merged back by key),
+so command labels like `タイトルへ` / `やめる` and messages like
+``習得した${this._tab.name}スキルはありません`` can be translated safely.
 
 ### Dialogue wrapping
 
 RPG Maker does not wrap message text to the window width: Japanese source lines
 usually fit, but longer English translations run off the edge. When applying
 translations, Mima wraps each translated dialogue line to the real message-window
-width using the game's `System.json` geometry and font metrics (MV and MZ,
+width (including custom message windows such as `inazuma/SkitMessageWindow`,
+whose bubble skin images, `textOffsetX`, and `textRightMargin` leave a narrower
+text area) using the game's `System.json` geometry and font metrics (MV and MZ,
 including WOFF fonts). Extra message commands are inserted as needed, escape
 codes such as `\C[2]` and `\FS[22]` are preserved, and a face image narrows the
 text area correctly. This is on by default; turn it off in **Settings →
@@ -257,6 +277,91 @@ style can be overridden. The preset **Default** follows the app default;
 **Faithful**, **Natural**, and **Localized** add style guidance to the
 translation prompt.
 
+**Settings → AI Provider** selects the one active backend used everywhere
+(translation, image OCR, and save-field explanations):
+
+Providers and how to add new ones are documented in [`PROVIDERS.md`](PROVIDERS.md).
+
+- **Ollama** — local Ollama at the configured host/port; the model must be
+  installed and, for image OCR, vision-capable.
+- **OpenCode** — uses an OpenCode server. By default the local server is
+  auto-discovered from `~/.local/state/opencode/service.json` (start it with
+  `opencode serve`); a custom server URL and password can be entered in
+  Settings. Models are listed as `provider/model`, so non-local/cloud models
+  configured in OpenCode can be selected directly. For image OCR Mima uses a
+  temporary OpenCode session with all tool permissions denied and deletes it
+  afterwards.
+- **Claude** — uses Anthropic's Messages API directly (`https://api.anthropic.com`
+  by default; custom base URL and API key can be entered in Settings). Paste an
+  API key from `console.anthropic.com`; available models load from `/v1/models`
+  and can be selected like any other provider. Text translation and image OCR
+  both use the selected Claude model, and exact input/output/cache token counts
+  are recorded in Analytics. API keys are stored in `~/.config/Mima/settings.json`
+  like the OpenCode password, so keep that file private.
+
+For OpenCode, **Settings → AI Provider** also shows **Usage & limits**:
+- **OpenCode Go** rolling, weekly and monthly allowance meters (percent used /
+  remaining and reset time). Mima reads them from `/api/experimental/usage/limits`
+  and, for API-key Go accounts, directly from OpenCode's Go usage gateway using
+  the stored `opencode-go` credential. If a meter is exhausted, Mima refuses to
+  start a new string translation run and shows the reset time.
+- **Tokens used** from OpenCode's local session statistics (total and selected
+  model breakdown: input/output/reasoning/cache tokens and steps). The Go
+  meters include Mima's stateless translation/OCR requests as well.
+- Free models (`opencode/*-free`, e.g. `opencode/muse-ember-1.1-free`) and Go
+  models (`opencode-go/*`, e.g. `opencode-go/deepseek-v4.1-flash`) are listed
+  together with **Free / Go** badges and per-million-token prices. Free models
+  use OpenCode's separate free-plan quota; if it is exhausted OpenCode returns
+  a rate-limit error with the retry time.
+
+The active provider's model, status and model list are shown in Settings and
+the footer dot reflects the active backend. Click any model in the list to make
+it the active model for all future translation/OCR/explanation jobs; the string
+context menu also has a **Translate with model** submenu for one-off model
+overrides. MCP translation jobs read the same `provider` selection from
+`~/.config/Mima/settings.json`.
+
+- **Cheats & launch dependencies** — **Settings → System Check** validates
+  Bubblewrap (including an offline sandbox probe), umu-run, Proton, shell and
+  Python launchers, Hyprland window detection, the active AI provider and
+  model, Japanese/CJK fonts, and config-folder writes. If Bubblewrap is
+  missing, Cheats shows **(disabled: Bubblewrap not found)** on sandbox/offline
+  controls, blocks sandboxed launches with a clear message, and keeps Raw mode
+  available.
+
+### Analytics (local-only)
+
+The **Analytics** tab shows usage history stored entirely on this computer in
+`~/.config/Mima/analytics.jsonl`; nothing is uploaded. Recording is on by
+default and can be disabled (or cleared) in **Settings → Storage → Local-only
+analytics**. Existing history remains readable when recording is disabled.
+
+Analytics includes:
+- **Strings translated**, **images translated** and **tokens used** (input and
+  output are shown in different colors and can be filtered to Both/Input/Output).
+- **Time views**: hourly (last 24h), daily (last 30 days), weekly (last 12
+  weeks), monthly (last 12 months), yearly (all years) and all-time totals.
+- **Charts**: translation activity bar chart (strings + images) and token
+  usage chart (stacked input/output), plus an active-period details table that
+  hides empty periods.
+- **Project filter**: choose All projects or a specific project; project rows
+  show last activity, strings, images and input/output tokens and are clickable.
+- **Models & providers** breakdown with per-model strings, images, tokens,
+  events and last activity, plus an operation breakdown (strings, image text,
+  image OCR, image apply, save explanations).
+
+String batches (UI and MCP jobs), image-text translations, OCR requests, image
+applies and save-field explanations record local events. Ollama, OpenCode
+session calls and Claude token counts are exact; OpenCode stateless
+`generate/text` requests do not return usage, so those token counts are clearly
+marked as estimates.
+
+If a provider/model refuses a batch because of one adult or policy-sensitive
+string, Mima splits the batch recursively so the allowed strings still get
+translated; only the refused item(s) are flagged as `provider denied` and a
+toast shows the denied source preview. Selecting a model without vision for
+image OCR/text translation shows a "Current model doesn't have vision" toast.
+
 **Applied files** lists every file whose original text is currently backed up.
 Each row has its own **Undo**, so a plugin or data file can be restored on its
 own while the rest stay translated — useful for narrowing down which file broke
@@ -273,24 +378,39 @@ entries inside `.xp3` archives (including `.tlg`). Selecting a file previews
 it in the main panel with its size, format, dimensions, and encryption state.
 RPG Maker encrypted images are decrypted and KiriKiri TLG images decoded into
 a temporary preview cache (the game files are not modified), and the refresh
-button rescans the tree. **Extract text** uses the configured Ollama model
-(which must support vision) to detect text baked into the selected image;
+button rescans the tree. **⬇ Export** next to **Extract text** writes the
+selected decrypted/decoded image as a normal PNG/JPEG/etc. to
+`<game root>/extract/` (for MV projects rooted at `www`, the folder that holds
+the executable), preserving its relative path (for example
+`img/pictures/foo.png_` → `<game>/extract/img/pictures/foo.png`). **Extract text** uses the active AI provider's configured vision model to detect text baked into the selected image;
 results appear in the right-hand **Text in image** panel and as bounding boxes
 over the preview. Click a result to select
 it, then drag a rectangle on the image to redraw its box (handy for decorative
 badge letters). The drawing toolbar also has **✓ Check** and **✕ Hide** tools:
 check areas get a targeted OCR pass so text there is always inspected, while
 hidden areas are masked to flat gray before the image is sent to the AI and
-their detections are dropped. Right-click a check/hide area to **Rename** or
-**Delete** it. The **Translate** button in the Text in image header translates
+their detections are dropped. Right-click a check area for **⚡ Translate checked area** (sends only that cropped area to the vision model for OCR, then translates the detected text) plus **Rename** or **Delete**; right-click a hidden area to **Rename** or **Delete** it. The **Translate** button in the Text in image header translates
 the extracted image strings with the current model/glossary and shows each
-source → translation in the sidebar. **Show AI view (blocked areas hidden)**
+source → translation in the sidebar. Image text uses its own editable prompt
+(`prompts/image_text.txt`) where brackets and punctuation are ordinary display
+text rather than KAG/TJS/Ren'Py script markup, so labels such as
+`[プログラム・スクリプト]` are translated normally. **Show AI view (blocked areas hidden)**
 switches the preview to the masked image actually sent to the model; the same
 masked image is also written to `<game>/.mima/tmp/prompt.png` for inspection.
 OCR results, translations, check areas, and hidden areas are persisted per
-image in the project cache's `Images.jsonl` next to `strings.jsonl`. Next to
-**Translate** is **✓ Apply translation / ↺ Undo translation** for the selected
-image: applying erases translated text boxes (transparent clear on text layers,
+image in the project cache's `Images.jsonl` next to `strings.jsonl`. The
+Images panel header has **↶ Undo / ↷ Redo** buttons for local image edits
+(check/hide areas, box resizing, manual text/style edits, hiding/removing
+items, OCR updates); cached translation results are preserved rather than
+undone. Next to **Translate** is **✓ Apply translation / ↺ Undo translation** for the selected
+image. The **Style** button on each extracted text region opens its style
+editor for font, fill/outline colors, rotation, **Text size (px)** (blank =
+auto-fit, or a 4–200 px cap), and a **Word wrap** checkbox: when enabled,
+Apply wraps long translations across multiple lines to fit the text box and
+prefers shrinking slightly so whole English words stay intact (it only splits
+a word when no fitting size works; CJK text wraps between characters). Right-click a row in the **Text in image** list for
+**♻ Retranslate string**, **✎ Edit text manually…** to correct the detected source text and/or the
+translation, or **Hide text**. Applying erases translated text boxes (transparent clear on text layers,
 horizontal background-color interpolation on opaque UI/art), renders the
 translation with the game's bold font using shrink-to-fit, preserves hidden
 areas, backs up the original image, and re-encrypts, re-encodes as TLG6, or
@@ -358,6 +478,8 @@ MCP endpoint: `http://127.0.0.1:11205/mcp` (health check: `/health`).
 | `translate_strings` | Translate selected lines/ranges or exact keys in one file, e.g. `lines: ["5-9", "12"]`. |
 | `translation_status` | Poll the current/last job: status, counts, failures, current file, elapsed time. |
 | `translation_cancel` | Stop after the in-flight batch; completed strings stay saved. |
+| `get_encryption_info` | Inspect a project/game path for KiriKiri Protected XP3 or RPG Maker asset encryption: type, per-archive protected counts/cipher mode, and read/write support. `list_projects`/`get_project` also include a compact `encryption_info` summary. |
+| `verify_encryption_roundtrip` | Read-only KiriKiri Protected XP3 verification: decrypt and re-encrypt every protected entry in memory, checking payload, ciphertext, Adler-32 and zlib round-trip without touching disk (optional `archive`). |
 | `load_save` | Load one direct save file (not a folder) into the session: JSON/SAV, KiriKiri, RPG Maker MV, Ren'Py, OpenBOR, Unity `.NET` BinaryFormatter, or Easy Save 3 `.es3`/`.txt`. Returns format, field counts, types, top-level keys, and pending state. |
 | `get_save_info` | Summary for a direct save file (loading it if needed): format, field/kind counts, top-level keys, and staged pending changes. |
 | `list_save_fields` | Paginated/searchable editable save fields with exact `path`, `kind`, `value`, and normalized `template` (filter by `query` and/or `kind`). |
@@ -366,7 +488,8 @@ MCP endpoint: `http://127.0.0.1:11205/mcp` (health check: `/health`).
 | `write_save` | Write staged changes back to the save file in its original format, keeping `<file>.bak`. Requires `confirm: true` after the user confirms the pending changes; refuses if the file changed on disk since load. |
 | `discard_save_changes` | Drop unsaved staged save edits and reload the file from disk. |
 
-Translation jobs use the app's configured Ollama model, prompt and glossary.
+Translation jobs use the app's configured AI provider (Ollama, OpenCode or
+Claude), model, prompt and glossary.
 Only one job runs at a time (the app and MCP share a project lock), progress is
 saved after every batch, and the desktop app reloads the project when the job
 finishes. When an MCP job runs for the open project, the editor header shows

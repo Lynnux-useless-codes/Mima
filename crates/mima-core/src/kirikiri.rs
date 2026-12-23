@@ -18,6 +18,13 @@ use std::path::{Path, PathBuf};
 const XP3_MAGIC: &[u8] = b"XP3\r\n \n\x1a\x8b\x67\x01";
 const XP3_HEADER_MIN: u64 = 0x28;
 const XP3_SEGMENT_SIZE: usize = 28;
+/// Per-entry flag used by protected XP3 archives whose payloads are
+/// encrypted. Mima decrypts these on read.
+const XP3_ENCRYPTED_FLAG: u32 = 0x8000_0000;
+/// Marker entry shipped by protected XP3 archives.
+const XP3_PROTECTED_MARKER: &str = "This is a protected archive";
+/// Human-readable protection type shown next to the project name.
+pub const PROTECTED_XP3_LABEL: &str = "Protected XP3";
 
 #[derive(Debug, Clone)]
 struct Xp3Segment {
@@ -237,7 +244,353 @@ fn parse_file_chunk(data: &[u8]) -> Result<Xp3Entry> {
     })
 }
 
-fn read_entry_data<R: Read + Seek>(
+fn entry_is_encrypted(entry: &Xp3Entry) -> bool {
+    entry.info_flags & XP3_ENCRYPTED_FLAG != 0
+}
+
+/// Cipher id of the protected text-script container
+/// (`FE FE <mode> FF FE ...`), if present.
+fn protected_script_mode(bytes: &[u8]) -> Option<u8> {
+    (bytes.len() >= 5
+        && bytes[0] == 0xFE
+        && bytes[1] == 0xFE
+        && bytes[3] == 0xFF
+        && bytes[4] == 0xFE)
+        .then_some(bytes[2])
+}
+
+/// XOR the UTF-16 code units of cipher mode 1. The transform is an
+/// involution, so the same function encodes and decodes.
+fn cipher_script_word(x: u16) -> u16 {
+    let shifted = x.wrapping_shl(1);
+    (((x >> 1) ^ shifted) & 0x5555) ^ shifted
+}
+
+/// Decode the extra text-script container used by protected XP3 archives.
+///
+/// `.ks` / `.tjs` payloads start with `FE FE <cipher> FF FE`: two marker bytes,
+/// a cipher id, and a raw UTF-16LE BOM. The remaining UTF-16 code units are
+/// bit-permuted with an involution:
+/// `f(x) = (((x >> 1) ^ (x << 1)) & 0x5555) ^ (x << 1)`.
+/// Our game (and this format) uses cipher 1.
+fn decode_protected_script(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    let Some(mode) = protected_script_mode(&bytes) else {
+        return Ok(bytes);
+    };
+    if mode != 1 {
+        bail!("unsupported protected-script cipher mode {mode}");
+    }
+    let payload = &bytes[5..];
+    if payload.len() % 2 != 0 {
+        bail!("truncated protected-script payload");
+    }
+    let mut out = Vec::with_capacity(bytes.len() - 3);
+    out.extend_from_slice(&[0xFF, 0xFE]);
+    for chunk in payload.chunks_exact(2) {
+        let x = u16::from_le_bytes([chunk[0], chunk[1]]);
+        out.extend_from_slice(&cipher_script_word(x).to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Encode decrypted UTF-16LE script bytes back into the protected container
+/// expected by `read_entry_data`.
+fn encode_protected_script(bytes: &[u8], mode: u8) -> Result<Vec<u8>> {
+    if mode != 1 {
+        bail!("unsupported protected-script cipher mode {mode}");
+    }
+    if !bytes.starts_with(&[0xFF, 0xFE]) || (bytes.len() - 2) % 2 != 0 {
+        bail!("protected script content is not UTF-16LE with BOM");
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 3);
+    out.extend_from_slice(&[0xFE, 0xFE, mode, 0xFF, 0xFE]);
+    for chunk in bytes[2..].chunks_exact(2) {
+        let x = u16::from_le_bytes([chunk[0], chunk[1]]);
+        out.extend_from_slice(&cipher_script_word(x).to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Detect protected XP3 archives whose payloads are XOR-encoded on disk.
+///
+/// Returns a human-readable encryption type (currently `Protected XP3`) when
+/// any root-level archive uses protected entries / the protected-archive
+/// marker, or `None` otherwise. The xp3dec.tpm XOR filter is supported
+/// transparently and is not reported.
+pub fn detect_kirikiri_encryption(root: &Path) -> Option<String> {
+    let mut found = false;
+    for archive_path in collect_archives(root) {
+        let Ok(mut file) = File::open(&archive_path) else {
+            continue;
+        };
+        let Ok(len) = file.metadata().map(|m| m.len()) else {
+            continue;
+        };
+        let Ok(index) = parse_xp3(&mut file, len) else {
+            continue;
+        };
+        if index.entries.iter().any(|entry| {
+            entry_is_encrypted(entry) || entry.name.contains(XP3_PROTECTED_MARKER)
+        }) {
+            found = true;
+            break;
+        }
+    }
+    found.then(|| PROTECTED_XP3_LABEL.to_string())
+}
+
+/// Read an entry and undo only the archive-level transforms (XP3 protection
+/// XOR and optional xp3dec.tpm filter), leaving the inner script container
+/// intact. Needed when rebuilding to know whether an original entry was a
+/// protected script container.
+/// Per-archive encryption summary for MCP/diagnostics.
+#[derive(Debug, Clone, Default)]
+pub struct Xp3ArchiveEncryptionInfo {
+    pub name: String,
+    pub readable: bool,
+    pub entries: usize,
+    pub protected_entries: usize,
+    pub protected_scripts: usize,
+    pub protected_assets: usize,
+    pub marker: bool,
+    pub protected: bool,
+    pub script_cipher_modes: Vec<u8>,
+}
+
+/// Encryption summary across the root-level XP3 archives.
+#[derive(Debug, Clone, Default)]
+pub struct Xp3EncryptionInfo {
+    pub archives: Vec<Xp3ArchiveEncryptionInfo>,
+    /// Any archive has protected entries/marker.
+    pub protected: bool,
+    /// Script-container cipher modes found in protected script entries.
+    pub script_cipher_modes: Vec<u8>,
+}
+
+fn is_protected_script_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".ks") || lower.ends_with(".tjs")
+}
+
+/// Inspect root-level XP3 archives without decoding their payloads.
+pub fn inspect_kirikiri_encryption(root: &Path) -> Xp3EncryptionInfo {
+    let filtered = xp3_filter_enabled(root);
+    let mut report = Xp3EncryptionInfo::default();
+    for archive_path in collect_archives(root) {
+        let name = archive_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Ok(mut file) = File::open(&archive_path) else {
+            report.archives.push(Xp3ArchiveEncryptionInfo {
+                name,
+                ..Default::default()
+            });
+            continue;
+        };
+        let Ok(len) = file.metadata().map(|m| m.len()) else {
+            report.archives.push(Xp3ArchiveEncryptionInfo {
+                name,
+                ..Default::default()
+            });
+            continue;
+        };
+        let Ok(index) = parse_xp3(&mut file, len) else {
+            report.archives.push(Xp3ArchiveEncryptionInfo {
+                name,
+                ..Default::default()
+            });
+            continue;
+        };
+        let mut info = Xp3ArchiveEncryptionInfo {
+            name,
+            readable: true,
+            entries: index.entries.len(),
+            ..Default::default()
+        };
+        let mut modes = Vec::new();
+        for entry in &index.entries {
+            if entry.name.contains(XP3_PROTECTED_MARKER) {
+                info.marker = true;
+            }
+            if !entry_is_encrypted(entry) {
+                continue;
+            }
+            info.protected_entries += 1;
+            if is_protected_script_name(&entry.name) {
+                info.protected_scripts += 1;
+                if modes.is_empty() {
+                    if let Ok(outer) = read_entry_outer(&mut file, entry, filtered) {
+                        if let Some(mode) = protected_script_mode(&outer) {
+                            modes.push(mode);
+                        }
+                    }
+                }
+            }
+        }
+        modes.sort_unstable();
+        modes.dedup();
+        info.protected_assets = info
+            .protected_entries
+            .saturating_sub(info.protected_scripts);
+        info.protected = info.protected_entries > 0 || info.marker;
+        info.script_cipher_modes = modes.clone();
+        for mode in modes {
+            if !report.script_cipher_modes.contains(&mode) {
+                report.script_cipher_modes.push(mode);
+            }
+        }
+        report.protected |= info.protected;
+        report.archives.push(info);
+    }
+    report.script_cipher_modes.sort_unstable();
+    report
+}
+
+/// Per-archive result of a read-only protected-entry round-trip check.
+#[derive(Debug, Clone, Default)]
+pub struct Xp3ArchiveRoundtrip {
+    pub name: String,
+    pub readable: bool,
+    pub error: Option<String>,
+    pub protected_entries: usize,
+    pub script_entries: usize,
+    pub verified: usize,
+    pub mismatches: Vec<String>,
+}
+
+/// Round-trip verification across protected XP3 entries.
+#[derive(Debug, Clone, Default)]
+pub struct Xp3RoundtripReport {
+    pub archives: Vec<Xp3ArchiveRoundtrip>,
+    pub protected_entries: usize,
+    pub script_entries: usize,
+    pub verified: usize,
+    pub mismatch_count: usize,
+    pub ok: bool,
+}
+
+/// Verify that every protected entry can be decrypted and re-encrypted back to
+/// the exact stored outer payload, ciphertext, Adler-32 and zlib stream. Read
+/// only: nothing on disk is modified.
+pub fn verify_kirikiri_roundtrip(
+    root: &Path,
+    archive_filter: Option<&str>,
+) -> Result<Xp3RoundtripReport> {
+    let filtered = xp3_filter_enabled(root);
+    let mut report = Xp3RoundtripReport::default();
+    let mut matched = false;
+    for archive_path in collect_archives(root) {
+        let name = archive_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Some(filter) = archive_filter {
+            if !name.eq_ignore_ascii_case(filter) {
+                continue;
+            }
+        }
+        matched = true;
+        let original = std::fs::read(&archive_path)
+            .with_context(|| format!("cannot read {}", archive_path.display()))?;
+        let mut cursor = Cursor::new(original.as_slice());
+        let mut archive = Xp3ArchiveRoundtrip {
+            name,
+            ..Default::default()
+        };
+        let index = match parse_xp3(&mut cursor, original.len() as u64) {
+            Ok(index) => index,
+            Err(e) => {
+                archive.error = Some(e.to_string());
+                report.archives.push(archive);
+                continue;
+            }
+        };
+        archive.readable = true;
+        for entry in &index.entries {
+            if !entry_is_encrypted(entry) {
+                continue;
+            }
+            archive.protected_entries += 1;
+            let check = (|| -> Result<()> {
+                let outer = read_entry_outer(&mut cursor, entry, filtered)?;
+                let encoded = match protected_script_mode(&outer) {
+                    Some(mode) => {
+                        archive.script_entries += 1;
+                        let decoded = decode_protected_script(outer.clone())?;
+                        encode_protected_script(&decoded, mode)?
+                    }
+                    None => outer.clone(),
+                };
+                if encoded != outer {
+                    bail!("inner script round-trip mismatch");
+                }
+                let adler = adler32(&encoded);
+                if Some(adler) != entry.adler {
+                    bail!("adler32 mismatch");
+                }
+                let mut cipher = encoded;
+                let key = ((adler >> 3) & 0xff) as u8;
+                for byte in &mut cipher {
+                    *byte ^= key;
+                }
+                if filtered {
+                    let key = adler as u8;
+                    for byte in &mut cipher {
+                        *byte ^= key;
+                    }
+                }
+                let mut stored_cipher = Vec::new();
+                for seg in &entry.segments {
+                    cursor.seek(SeekFrom::Start(seg.offset))?;
+                    let mut raw = vec![0u8; seg.stored_size as usize];
+                    cursor.read_exact(&mut raw)?;
+                    if seg.compressed {
+                        let mut decoder = ZlibDecoder::new(&raw[..]);
+                        let mut part = Vec::new();
+                        decoder.read_to_end(&mut part)?;
+                        stored_cipher.extend_from_slice(&part);
+                    } else {
+                        stored_cipher.extend_from_slice(&raw);
+                    }
+                }
+                if cipher != stored_cipher {
+                    bail!("outer ciphertext mismatch");
+                }
+                let recompressed = zlib_compress(&cipher)?;
+                let mut decoder = ZlibDecoder::new(&recompressed[..]);
+                let mut inflated = Vec::new();
+                decoder.read_to_end(&mut inflated)?;
+                if inflated != stored_cipher {
+                    bail!("zlib round-trip mismatch");
+                }
+                Ok(())
+            })();
+            match check {
+                Ok(()) => archive.verified += 1,
+                Err(e) => archive.mismatches.push(format!("{}: {e}", entry.name)),
+            }
+        }
+        report.protected_entries += archive.protected_entries;
+        report.script_entries += archive.script_entries;
+        report.verified += archive.verified;
+        report.mismatch_count += archive.mismatches.len();
+        report.archives.push(archive);
+    }
+    if let Some(filter) = archive_filter {
+        if !matched {
+            bail!("archive not found under game root: {filter}");
+        }
+    }
+    report.ok = report.mismatch_count == 0
+        && report
+            .archives
+            .iter()
+            .all(|a| a.readable && a.error.is_none());
+    Ok(report)
+}
+
+fn read_entry_outer<R: Read + Seek>(
     reader: &mut R,
     entry: &Xp3Entry,
     filtered: bool,
@@ -256,6 +609,17 @@ fn read_entry_data<R: Read + Seek>(
             out.extend_from_slice(&raw);
         }
     }
+    if entry_is_encrypted(entry) {
+        // Protected XP3 entries XOR the decompressed payload with
+        // `((adler32 >> 3) & 0xff)`. The stored adler is the plaintext one.
+        let adler = entry
+            .adler
+            .ok_or_else(|| anyhow!("XP3 entry has no adler32: {}", entry.name))?;
+        let key = ((adler >> 3) & 0xff) as u8;
+        for byte in &mut out {
+            *byte ^= key;
+        }
+    }
     if filtered {
         // Games shipping xp3dec.tpm register an extraction filter that XORs
         // every decompressed byte with the low byte of the entry's Adler-32.
@@ -268,6 +632,19 @@ fn read_entry_data<R: Read + Seek>(
         }
     }
     Ok(out)
+}
+
+fn read_entry_data<R: Read + Seek>(
+    reader: &mut R,
+    entry: &Xp3Entry,
+    filtered: bool,
+) -> Result<Vec<u8>> {
+    let out = read_entry_outer(reader, entry, filtered)?;
+    if entry_is_encrypted(entry) {
+        decode_protected_script(out)
+    } else {
+        Ok(out)
+    }
 }
 
 fn adler32(data: &[u8]) -> u32 {
@@ -321,27 +698,47 @@ fn rebuild_xp3(
 
     for entry in &index.entries {
         if let Some(data) = replacements.get(&entry.name) {
-            let adler = adler32(data);
-            let compressed = if filtered {
-                let key = adler as u8;
-                let encrypted: Vec<u8> = data.iter().map(|b| b ^ key).collect();
-                zlib_compress(&encrypted)?
+            let encrypted = entry_is_encrypted(entry);
+            let script_mode = if encrypted {
+                let mut cursor = Cursor::new(original);
+                read_entry_outer(&mut cursor, entry, filtered)
+                    .ok()
+                    .and_then(|outer| protected_script_mode(&outer))
             } else {
-                zlib_compress(data)?
+                None
             };
+            let stored_plain = match script_mode {
+                Some(mode) => encode_protected_script(data, mode)?,
+                None => data.clone(),
+            };
+            let adler = adler32(&stored_plain);
+            let mut stored = stored_plain.clone();
+            if encrypted {
+                let key = ((adler >> 3) & 0xff) as u8;
+                for byte in &mut stored {
+                    *byte ^= key;
+                }
+            }
+            if filtered {
+                let key = adler as u8;
+                for byte in &mut stored {
+                    *byte ^= key;
+                }
+            }
+            let compressed = zlib_compress(&stored)?;
             let offset = out.len() as u64;
-            let stored = compressed.len() as u64;
+            let stored_len = compressed.len() as u64;
             out.extend_from_slice(&compressed);
             out_entries.push(OutEntry {
                 flags: entry.info_flags,
-                original_size: data.len() as u64,
-                stored_total: stored,
+                original_size: stored_plain.len() as u64,
+                stored_total: stored_len,
                 name: entry.name.clone(),
                 segments: vec![Xp3Segment {
                     compressed: true,
                     offset,
-                    original_size: data.len() as u64,
-                    stored_size: stored,
+                    original_size: stored_plain.len() as u64,
+                    stored_size: stored_len,
                 }],
                 adler: Some(adler),
             });
@@ -840,13 +1237,54 @@ fn expand_ruby_c(text: &str) -> String {
 /// aborts if a macro is missing. Exact matched tags keep their place; unmatched
 /// translated tags are rewritten to the missing source tags (or removed), and
 /// remaining source tags are inserted before the next matched tag.
+fn repair_unclosed_quote_tags(text: &str) -> String {
+    // Models sometimes emit `[r"` / `[l'` when the closing quote lands after
+    // a short line-break tag instead of after it (`[r]`). KiriKiri treats
+    // the unclosed bracket as a broken tag and can abort the script.
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let ch = text[pos..].chars().next().unwrap();
+        if ch == '[' && tag_end(text, pos).is_none() {
+            let after = &text[pos + 1..];
+            let name_len: usize = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .map(char::len_utf8)
+                .sum();
+            let name = &after[..name_len];
+            let next = after[name_len..].chars().next();
+            if (1..=2).contains(&name.chars().count())
+                && matches!(next, Some('"') | Some('\''))
+            {
+                // Drop `[name`, leave the quote for the dialogue text.
+                pos += 1 + name_len;
+                continue;
+            }
+        }
+        out.push(ch);
+        pos += ch.len_utf8();
+    }
+    out
+}
+
 pub fn repair_kag_tags(source: &str, translation: &str) -> (String, bool) {
+    let cleaned_translation = repair_unclosed_quote_tags(translation);
+    let translation = cleaned_translation.as_str();
     let src_tags: Vec<String> = scan_tags_with_spans(source)
         .into_iter()
         .map(|(_, _, text)| text)
         .collect();
     if src_tags.is_empty() {
-        return (translation.to_string(), false);
+        // KiriKiri treats any unescaped `[` as a tag. If the source has no
+        // tags, stray brackets in a model answer (e.g. leaked JSON fragments)
+        // would abort the script with "tag does not exist". Render them as
+        // full-width brackets instead of passing them to the engine.
+        if !translation.contains('[') && !translation.contains(']') {
+            return (translation.to_string(), false);
+        }
+        let escaped = translation.replace('[', "［").replace(']', "］");
+        return (escaped, true);
     }
     let tr_tags = scan_tags_with_spans(translation);
     if src_tags.len() == tr_tags.len()
@@ -1321,6 +1759,7 @@ pub fn extract_kirikiri(root: &Path) -> Result<StringTable> {
         extract_ks_text(&rel, &text, &mut strings);
     }
 
+    let encryption = detect_kirikiri_encryption(root);
     Ok(StringTable {
         game_name: root
             .file_name()
@@ -1328,6 +1767,7 @@ pub fn extract_kirikiri(root: &Path) -> Result<StringTable> {
             .unwrap_or_default(),
         engine: "KiriKiri".into(),
         language: "ja".into(),
+        encryption,
         strings,
     })
 }
@@ -1509,7 +1949,9 @@ fn apply_line_updates(bytes: &[u8], updates: &BTreeMap<usize, LineUpdate>) -> Re
             if let Some(whole) = &update.whole {
                 let start = message_start(content).unwrap_or(0);
                 let safe = sanitize_line_translation(whole);
-                new_content = format!("{}{}", &content[..start], safe);
+                let raw_content = format!("{}{}", &content[..start], safe);
+                let (fixed, _) = repair_kag_tags(content, &raw_content);
+                new_content = fixed;
                 changed = true;
             } else {
                 for (ordinal, attr_text) in &update.attrs {
@@ -1622,6 +2064,29 @@ pub fn replace_archive_entry_bytes(root: &Path, rel_path: &str, data: &[u8]) -> 
     write_atomic(&archive_path, &rebuilt)
 }
 
+/// Signed KiriKiri releases validate `data.xp3` with a public key stored in
+/// `script/release.ks`; as soon as we rewrite the archive, the old `.sig`
+/// fails and the game aborts on launch (black screen). Disable only that
+/// archive's signature check in the script while keeping the rest intact.
+fn disable_archive_signature_check(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (text, encoding, bom) = decode_script(bytes);
+    if !text.contains("checkSignature(") || !text.contains("'data.xp3'") {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    for piece in text.split_inclusive('\n') {
+        let (content, ending) = split_line_piece(piece);
+        if content.trim_start().starts_with("'data.xp3'") {
+            changed = true;
+            continue;
+        }
+        out.push_str(content);
+        out.push_str(ending);
+    }
+    changed.then(|| encode_script(&out, encoding, &bom))
+}
+
 /// Write translations into KiriKiri `.ks` scripts (inside XP3 archives or
 /// loose files), backing up each touched archive/script first.
 pub fn apply_kirikiri(
@@ -1687,6 +2152,17 @@ pub fn apply_kirikiri(
             continue;
         };
         let mut replacements: HashMap<String, Vec<u8>> = HashMap::new();
+        if let Some(entry) = index
+            .entries
+            .iter()
+            .find(|e| e.name == "script/release.ks")
+        {
+            if let Ok(bytes) = read_entry_data(&mut cursor, entry, filtered) {
+                if let Some(patched) = disable_archive_signature_check(&bytes) {
+                    replacements.insert("script/release.ks".to_string(), patched);
+                }
+            }
+        }
         for (internal, updates) in files {
             let Some(entry) = index.entries.iter().find(|e| e.name == internal) else {
                 continue;
@@ -1777,6 +2253,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repairs_malformed_quote_after_linebreak_tag() {
+        let source = "「嬉しいです……。[r]";
+        let (out, changed) = repair_kag_tags(source, "\"I'm so happy... [r\"");
+        assert!(changed);
+        assert!(out.ends_with("[r]"), "{out:?}");
+        assert!(!out.contains("[r\""), "{out:?}");
+        assert_eq!(out.matches('[').count(), out.matches(']').count());
+    }
+
+    #[test]
+    fn escapes_stray_brackets_when_source_has_no_tags() {
+        let source = "「お尻の方、大丈夫そう？」";
+        let translation = "\"Are you okay?\",\"2105\":\"The guy [r\",\"2108\":\"scary\"]";
+        let (out, changed) = repair_kag_tags(source, translation);
+        assert!(changed);
+        assert!(!out.contains('['));
+        assert!(!out.contains(']'));
+        assert!(out.contains('［') || out.contains('］'));
+    }
+
+    #[test]
+    fn disables_data_xp3_signature_check() {
+        let script = "[eval exp=\"tf.debugsys = 'release'\"]\r\nvar fn = [\r\n\tSystem.exeName.substr( System.exePath.length ),\r\n\t'data.xp3',\r\n\t'patch.xp3'\r\n];\r\ncheckSignature(file, publickey, null);\r\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in script.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let patched = disable_archive_signature_check(&bytes).unwrap();
+        let text = String::from_utf16_lossy(
+            &patched[2..]
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect::<Vec<_>>(),
+        );
+        assert!(!text.contains("'data.xp3',"));
+        assert!(text.contains("'patch.xp3'"));
+        assert!(text.contains("checkSignature"));
+    }
+
+    #[test]
     fn parses_kag_tags_and_ruby() {
         let line = r#"[vo_mik s="a"][【美樹】]「名前は[ruby_c t="天城" r="あましろ"]です」[pcms]"#;
         let start = message_start(line).unwrap();
@@ -1832,6 +2348,174 @@ mod tests {
         let line = "[eval  exp=\"sf.name_def_chara01 = '美樹'\"]";
         let out = replace_eval_string(line, 0, 0, "Miki").unwrap();
         assert_eq!(out, "[eval  exp=\"sf.name_def_chara01 = 'Miki'\"]");
+    }
+
+    #[test]
+    fn detects_and_decrypts_protected_xp3_entries() {
+        fn archive(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+            let mut archive = vec![0u8; 0x28];
+            archive[..XP3_MAGIC.len()].copy_from_slice(XP3_MAGIC);
+            let mut index = Vec::new();
+            for (name, flags, plain) in entries {
+                let adler = adler32(plain);
+                let stored: Vec<u8> = if flags & XP3_ENCRYPTED_FLAG != 0 {
+                    let key = ((adler >> 3) & 0xff) as u8;
+                    plain.iter().map(|b| b ^ key).collect()
+                } else {
+                    plain.to_vec()
+                };
+                let offset = archive.len() as u64;
+                archive.extend_from_slice(&stored);
+                let mut info = Vec::new();
+                info.extend_from_slice(&flags.to_le_bytes());
+                info.extend_from_slice(&(plain.len() as u64).to_le_bytes());
+                info.extend_from_slice(&(stored.len() as u64).to_le_bytes());
+                let units: Vec<u16> = name.encode_utf16().collect();
+                info.extend_from_slice(&(units.len() as u16).to_le_bytes());
+                for unit in units {
+                    info.extend_from_slice(&unit.to_le_bytes());
+                }
+                let mut body = Vec::new();
+                body.extend_from_slice(b"info");
+                body.extend_from_slice(&(info.len() as u64).to_le_bytes());
+                body.extend_from_slice(&info);
+                body.extend_from_slice(b"segm");
+                body.extend_from_slice(&XP3_SEGMENT_SIZE.to_le_bytes());
+                body.extend_from_slice(&0u32.to_le_bytes());
+                body.extend_from_slice(&offset.to_le_bytes());
+                body.extend_from_slice(&(plain.len() as u64).to_le_bytes());
+                body.extend_from_slice(&(stored.len() as u64).to_le_bytes());
+                body.extend_from_slice(b"adlr");
+                body.extend_from_slice(&4u64.to_le_bytes());
+                body.extend_from_slice(&adler.to_le_bytes());
+                index.extend_from_slice(b"File");
+                index.extend_from_slice(&(body.len() as u64).to_le_bytes());
+                index.extend_from_slice(&body);
+            }
+            let index_offset = archive.len() as u64;
+            archive[0x20..0x28].copy_from_slice(&index_offset.to_le_bytes());
+            archive.push(0);
+            archive.extend_from_slice(&(index.len() as u64).to_le_bytes());
+            archive.extend_from_slice(&index);
+            archive
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "mima-protected-xp3-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = b"Warning: Extracting this archive may infringe on author's rights";
+        let image = b"\x89PNG\r\n\x1a\nfakeimage";
+        let text = "[ptext text=\"テスト\"]\r\n";
+        let mut ks = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            ks.extend_from_slice(&unit.to_le_bytes());
+        }
+        let mut container = vec![0xFE, 0xFE, 0x01, 0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            let shifted = unit.wrapping_shl(1);
+            let word = (((unit >> 1) ^ shifted) & 0x5555) ^ shifted;
+            container.extend_from_slice(&word.to_le_bytes());
+        }
+        let bytes = archive(&[
+            ("$$$ This is a protected archive. $$$.txt", 0, marker),
+            ("scenario/test.ks", XP3_ENCRYPTED_FLAG, &container),
+            ("image/test.png", XP3_ENCRYPTED_FLAG, image),
+        ]);
+        std::fs::write(dir.join("data.xp3"), &bytes).unwrap();
+
+        assert_eq!(
+            detect_kirikiri_encryption(&dir).as_deref(),
+            Some(PROTECTED_XP3_LABEL)
+        );
+        let table = extract_kirikiri(&dir).unwrap();
+        assert_eq!(table.encryption.as_deref(), Some(PROTECTED_XP3_LABEL));
+        assert_eq!(table.strings.len(), 1);
+        assert_eq!(table.strings[0].key, "data.xp3/scenario/test.ks#L0:text:0");
+        assert_eq!(table.strings[0].source, "テスト");
+        assert_eq!(
+            read_archive_entry_bytes(&dir, "data.xp3/scenario/test.ks").unwrap(),
+            ks
+        );
+        assert_eq!(
+            read_archive_entry_bytes(&dir, "data.xp3/image/test.png").unwrap(),
+            image
+        );
+        let changed_image = b"\x89PNG\r\n\x1a\nupdated";
+        replace_archive_entry_bytes(&dir, "data.xp3/image/test.png", changed_image)
+            .unwrap();
+        assert_eq!(
+            read_archive_entry_bytes(&dir, "data.xp3/image/test.png").unwrap(),
+            changed_image
+        );
+
+        // Full Apply path rewrites protected scripts, then Undo restores the
+        // exact original archive from backup.
+        let backup = dir.join("backup");
+        let report = apply_kirikiri(
+            &dir,
+            &[(
+                "data.xp3/scenario/test.ks#L0:text:0".to_string(),
+                "再変更".to_string(),
+            )],
+            &backup,
+        )
+        .unwrap();
+        assert_eq!(report.applied, 1);
+        let table = extract_kirikiri(&dir).unwrap();
+        assert_eq!(table.encryption.as_deref(), Some(PROTECTED_XP3_LABEL));
+        assert_eq!(table.strings[0].source, "再変更");
+        crate::apply::undo_rpgm(&dir, &backup).unwrap();
+        let table = extract_kirikiri(&dir).unwrap();
+        assert_eq!(table.strings[0].source, "テスト");
+
+        // Replacing a protected script re-encodes both the inner container and
+        // the outer XP3 layer.
+        let replacement_text = "[ptext text=\"変更\"]\r\n";
+        let mut replacement = vec![0xFF, 0xFE];
+        for unit in replacement_text.encode_utf16() {
+            replacement.extend_from_slice(&unit.to_le_bytes());
+        }
+        replace_archive_entry_bytes(
+            &dir,
+            "data.xp3/scenario/test.ks",
+            &replacement,
+        )
+        .unwrap();
+        assert_eq!(
+            read_archive_entry_bytes(&dir, "data.xp3/scenario/test.ks").unwrap(),
+            replacement
+        );
+        let table = extract_kirikiri(&dir).unwrap();
+        assert_eq!(table.encryption.as_deref(), Some(PROTECTED_XP3_LABEL));
+        assert_eq!(table.strings[0].source, "変更");
+
+        let info = inspect_kirikiri_encryption(&dir);
+        assert!(info.protected);
+        assert_eq!(info.script_cipher_modes, vec![1]);
+        let archive = &info.archives[0];
+        assert!(archive.readable && archive.protected && archive.marker);
+        assert_eq!(archive.entries, 3);
+        assert_eq!(archive.protected_entries, 2);
+        assert_eq!(archive.protected_scripts, 1);
+        assert_eq!(archive.protected_assets, 1);
+        assert_eq!(archive.script_cipher_modes, vec![1]);
+
+        let roundtrip = verify_kirikiri_roundtrip(&dir, None).unwrap();
+        assert!(roundtrip.ok);
+        assert_eq!(roundtrip.protected_entries, 2);
+        assert_eq!(roundtrip.script_entries, 1);
+        assert_eq!(roundtrip.verified, 2);
+        assert_eq!(roundtrip.mismatch_count, 0);
+        let one = verify_kirikiri_roundtrip(&dir, Some("data.xp3")).unwrap();
+        assert_eq!(one.archives.len(), 1);
+        assert!(verify_kirikiri_roundtrip(&dir, Some("missing.xp3")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

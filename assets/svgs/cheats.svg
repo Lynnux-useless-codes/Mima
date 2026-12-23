@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" role="img" aria-label="Mini gamepad">
+  <title>20 — Mini gamepad (compact)</title>
+  <!-- compact body -->
+  <rect x="9" y="18" width="30" height="15" rx="7.5" fill="#2563EB"/>
+  <!-- d-pad -->
+  <g fill="#FFFFFF">
+    <rect x="14.6" y="21.5" width="2.8" height="8" rx="1"/>
+    <rect x="12" y="24.1" width="8" height="2.8" rx="1"/>
+  </g>
+  <!-- centre dot -->
+  <circle cx="24" cy="25.5" r="1.8" fill="#93C5FD"/>
+  <!-- buttons -->
+  <circle cx="32.5" cy="22.5" r="1.8" fill="#F59E0B"/>
+  <circle cx="35.5" cy="26" r="1.8" fill="#EF4444"/>
+</svg>

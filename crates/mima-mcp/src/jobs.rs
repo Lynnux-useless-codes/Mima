@@ -28,6 +28,7 @@ struct JobState {
     processed: usize,
     translated: usize,
     failed: usize,
+    denied: usize,
     started_unix: u64,
     finished_unix: Option<u64>,
     current_file: Option<String>,
@@ -64,6 +65,7 @@ impl Job {
             "processed": st.processed,
             "translated": st.translated,
             "failed": st.failed,
+            "denied": st.denied,
             "remaining": remaining,
             "elapsed_secs": elapsed,
             "strings_per_minute": rate,
@@ -183,6 +185,7 @@ pub fn start(
             processed: 0,
             translated: 0,
             failed: 0,
+            denied: 0,
             started_unix: now_unix(),
             finished_unix: None,
             current_file: None,
@@ -202,6 +205,9 @@ pub fn start(
     let table = table.clone();
     let cache_path = cache_path.to_path_buf();
     let translate_plugins = project.translate_plugins;
+    let project_id = project.id.clone();
+    let project_name = project.name.clone();
+    let project_path = project.path.clone();
     let spawned = std::thread::Builder::new()
         .name("mima-mcp-translate".into())
         .spawn(move || {
@@ -217,6 +223,9 @@ pub fn start(
                 instruction,
                 lock,
                 translate_plugins,
+                project_id,
+                project_name,
+                project_path,
             );
         });
 
@@ -247,14 +256,16 @@ fn run_job(
     instruction: String,
     _lock: TranslationLock,
     translate_plugins: bool,
+    project_id: String,
+    project_name: String,
+    project_path: String,
 ) {
     if let Ok(mut st) = job.state.lock() {
         st.status = "running";
     }
 
     let opts = TranslateOptions {
-        host: &settings.host,
-        model: &settings.model,
+        ai: &settings.ai,
         source_lang: &settings.source_lang,
         target_lang: &settings.target_lang,
         instruction: &instruction,
@@ -262,6 +273,10 @@ fn run_job(
         engine,
         prompt_override: prompt.as_deref(),
         think: settings.think,
+        project_id: &project_id,
+        project_name: &project_name,
+        project_path: &project_path,
+        operation: "translate",
     };
 
     let mut on_batch = |outcome: mima_core::BatchOutcome| {
@@ -289,6 +304,13 @@ fn run_job(
                 }
             }
         }
+        for denied in &outcome.denied {
+            if let Ok(index) = denied.id.parse::<usize>() {
+                if let Some(string) = table.strings.get_mut(index) {
+                    string.problems = vec![format!("provider denied: {}", denied.reason)];
+                }
+            }
+        }
 
         let _ = mima_core::save_cache(&cache_path, &table, translate_plugins);
 
@@ -296,10 +318,15 @@ fn run_job(
             st.processed += outcome.sent;
             st.translated += outcome.results.len();
             st.failed += outcome.failed_ids.len();
+            st.denied += outcome.denied.len();
             for result in &outcome.results {
                 for problem in &result.problems {
                     *st.problems.entry(problem.clone()).or_insert(0) += 1;
                 }
+            }
+            if !outcome.denied.is_empty() {
+                *st.problems.entry("provider denied".into()).or_insert(0) +=
+                    outcome.denied.len();
             }
             if st.failed_keys.len() < 50 {
                 for id in &outcome.failed_ids {
@@ -339,9 +366,14 @@ fn run_job(
             st.message = Some(e.to_string());
         } else {
             st.status = "done";
+            let denied = if st.denied > 0 {
+                format!(", {} denied by provider", st.denied)
+            } else {
+                String::new()
+            };
             st.message = Some(format!(
-                "Translated {} of {} strings ({} failed).",
-                st.translated, st.total, st.failed
+                "Translated {} of {} strings ({} failed{}).",
+                st.translated, st.total, st.failed, denied
             ));
         }
     }

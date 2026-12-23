@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// Options that affect which sources are extracted.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExtractOptions {
-    /// Also scan hardcoded string literals in `js/plugins/*.js`.
+    /// Also scan hardcoded string literals in `js/plugins/**/*.js`.
     pub translate_plugins: bool,
 }
 
@@ -112,6 +112,7 @@ pub fn extract_rpgm_opts(root: &Path, options: ExtractOptions) -> anyhow::Result
             .unwrap_or_default(),
         engine: "RPG Maker MV/MZ".into(),
         language: "en".into(),
+        encryption: None,
         strings,
     })
 }
@@ -232,12 +233,13 @@ fn harvest_generic(
             }
             let key = format!("{fname}#{pointer}");
             if seen.insert(key.clone()) {
+                let keep = crate::guard::rpgm_keep_tokens(&key, text);
                 out.push(GameString {
                     key,
                     source: text.clone(),
                     translation: None,
                     origin: Origin::None,
-                    keep: make_keep(text),
+                    keep,
                     problems: Vec::new(),
                 });
             }
@@ -667,12 +669,13 @@ fn collect_plugin_params(root: &Path, strings: &mut Vec<GameString>) {
         } else {
             format!("js/plugins.js#p{pi}/{param}{pointer}")
         };
+        let keep = crate::guard::rpgm_keep_tokens(&key, text);
         out.push(GameString {
             key,
             source: text.to_string(),
             translation: None,
             origin: Origin::None,
-            keep: make_keep(text),
+            keep,
             problems: Vec::new(),
         });
     }
@@ -749,26 +752,55 @@ fn collect_plugin_params(root: &Path, strings: &mut Vec<GameString>) {
     }
 }
 
-/// Collect Japanese string literals from direct `js/plugins/*.js` files.
-/// Keys are `js/plugins/<file>#<byte-offset>` so applying can reopen the
-/// exact literal. Template literals, comments, and regex text are skipped.
-fn collect_plugin_literals(root: &Path, strings: &mut Vec<GameString>) {
-    let dir = root.join("js").join("plugins");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return;
-    };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().map(|x| x == "js").unwrap_or(false))
-        .collect();
-    files.sort();
-
-    for path in files {
-        let Ok(text) = std::fs::read_to_string(&path) else {
+/// Recursively collect `.js` files below `js/plugins`, returning paths
+/// relative to that folder with `/` separators so plugin loaders that keep
+/// subfolders (e.g. `option/GameOptions.js`) are covered too.
+fn collect_plugin_js_files(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
             continue;
         };
-        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file()
+                && path.extension().map(|x| x == "js").unwrap_or(false)
+            {
+                if let Ok(rel) = path.strip_prefix(dir) {
+                    files.push((
+                        rel.to_string_lossy().replace('\\', "/"),
+                        path,
+                    ));
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+/// Collect Japanese string literals from `js/plugins/**/*.js` files.
+/// Keys are `js/plugins/<relative-file>#<byte-offset>` so applying can reopen
+/// the exact literal. Comments and regex text are skipped; template literals
+/// are included with their `${...}` expressions preserved as keep tokens.
+fn collect_plugin_literals(root: &Path, strings: &mut Vec<GameString>) {
+    let dir = root.join("js").join("plugins");
+    if !dir.is_dir() {
+        return;
+    }
+    for (rel, path) in collect_plugin_js_files(&dir) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
         for literal in crate::jsstr::literals(&text) {
@@ -778,15 +810,11 @@ fn collect_plugin_literals(root: &Path, strings: &mut Vec<GameString>) {
             }
             push_string(
                 strings,
-                format!("js/plugins/{name}#{}", literal.offset),
-                value,
+                format!("js/plugins/{rel}#{}", literal.offset),
+                value.clone(),
             );
         }
     }
-}
-
-fn make_keep(text: &str) -> Vec<String> {
-    code_tokens(text).iter().map(|s| s.to_string()).collect()
 }
 
 fn push_string(strings: &mut Vec<GameString>, key: String, source: String) {
@@ -797,7 +825,7 @@ fn push_string(strings: &mut Vec<GameString>, key: String, source: String) {
     if source.len() < 2 {
         return;
     }
-    let keep = make_keep(&source);
+    let keep = crate::guard::rpgm_keep_tokens(&key, &source);
     strings.push(GameString {
         key,
         source,
@@ -1264,6 +1292,12 @@ mod tests {
             "// \"コメント\"\nvar a = \"はい\";\nvar b = `テンプレート`;\nvar c = \"img/pic.png\";\nvar d = 'いいえ';\n",
         )
         .unwrap();
+        std::fs::create_dir_all(root.join("js").join("plugins").join("option")).unwrap();
+        std::fs::write(
+            root.join("js").join("plugins").join("option").join("GameOptions.js"),
+            "this.addCommand('タイトルへ', 'goto_title');\nthis.addCommand('やめる', 'close_options');\nconst msg = `習得した${this._tab.name}スキルはありません`;\n",
+        )
+        .unwrap();
 
         let off = extract_rpgm(&root).unwrap();
         assert!(!off.strings.iter().any(|s| s.key.starts_with("js/plugins/")));
@@ -1281,14 +1315,67 @@ mod tests {
             .filter(|s| s.key.starts_with("js/plugins/"))
             .map(|s| s.key.as_str())
             .collect();
-        assert_eq!(keys.len(), 2);
-        assert!(keys.iter().all(|k| k.starts_with("js/plugins/UI.js#")));
+        assert_eq!(keys.len(), 6);
+        assert!(keys.iter().any(|k| k.starts_with("js/plugins/UI.js#")));
+        assert!(keys
+            .iter()
+            .any(|k| k.starts_with("js/plugins/option/GameOptions.js#")));
         let sources: Vec<&str> = on.strings.iter().map(|s| s.source.as_str()).collect();
         assert!(sources.contains(&"はい"));
         assert!(sources.contains(&"いいえ"));
+        assert!(sources.contains(&"テンプレート"));
+        assert!(sources.contains(&"タイトルへ"));
+        assert!(sources.contains(&"やめる"));
+        let template_source = "習得した${this._tab.name}スキルはありません";
+        assert!(sources.contains(&template_source));
+        let template_string = on
+            .strings
+            .iter()
+            .find(|s| s.source == template_source)
+            .unwrap();
+        assert!(template_string
+            .keep
+            .contains(&"${this._tab.name}".to_string()));
         assert!(!sources.iter().any(|s| s.contains("コメント")));
-        assert!(!sources.iter().any(|s| s.contains("テンプレート")));
         assert!(!sources.iter().any(|s| s.contains("img/pic.png")));
+    }
+
+    #[test]
+    fn choice_markup_is_kept_as_protected_tokens() {
+        let root = temp_root("choice-markup");
+        write_data(
+            &root,
+            "Map001.json",
+            &serde_json::json!({
+                "events": [
+                    null,
+                    {
+                        "id": 1,
+                        "pages": [{
+                            "list": [
+                                {"code": 102, "parameters": [["技を教えてもらう<習得可:ドナ>", "ナデーロ<NEW:ドナ:ナデーロ> if(s[451])"], 0, 0, 2, 0]},
+                                {"code": 402, "parameters": [0, "技を教えてもらう<習得可:ドナ>"]},
+                                {"code": 402, "parameters": [1, "ナデーロ<NEW:ドナ:ナデーロ> if(s[451])"]}
+                            ]
+                        }]
+                    }
+                ]
+            }),
+        );
+        let table = extract_rpgm(&root).unwrap();
+        let first = table
+            .strings
+            .iter()
+            .find(|s| s.key == "Map001.json#e1/p0/c1")
+            .unwrap();
+        assert!(first.keep.iter().any(|k| k == "<習得可:ドナ>"));
+        let second = table
+            .strings
+            .iter()
+            .find(|s| s.key == "Map001.json#e1/p0/c2")
+            .unwrap();
+        assert!(second.keep.iter().any(|k| k == "<NEW:ドナ:ナデーロ>"));
+        assert!(second.keep.iter().any(|k| k == "if(s[451])"));
     }
 
     #[test]

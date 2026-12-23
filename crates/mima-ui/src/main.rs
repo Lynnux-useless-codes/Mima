@@ -13,9 +13,14 @@ use mima_core::ocr::{region_covered_by_mask, ImageTextRegion};
 use mima_core::{
     cache_fresh, cache_fresh_kirikiri, cache_fresh_renpy, cache_key, detect_engine,
     extract_kirikiri, extract_renpy,
-    extract_rpgm_opts, group_by_file, load_cache, merge_previous, ollama_tags, save_cache,
+    extract_rpgm_opts, group_by_file, load_cache, merge_previous, save_cache,
     translate_batch, ExtractOptions, TranslateItem, EngineId,
 };
+use mima_core::analytics::{AnalyticsEvent, AnalyticsPeriod};
+use mima_core::provider::{
+    AiProvider, ProviderConfig, ProviderModel, ProviderUnreachable, ProviderUsage,
+};
+use mima_core::system_check::{CheckItem, CheckStatus};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use serde_json::{Map, Value};
@@ -420,6 +425,9 @@ struct ProjectEntry {
     name: String,
     path: String,
     engine: String,
+    /// Detected archive protection (e.g. `Protected XP3`), if any.
+    #[serde(default)]
+    encryption: Option<String>,
     strings: usize,
     translated: usize,
     /// Per-project overrides. `None` means "use the app default".
@@ -430,7 +438,7 @@ struct ProjectEntry {
     /// Tone/style preset; `None` means use the app default.
     #[serde(default)]
     style: Option<String>,
-    /// Also translate hardcoded strings in `js/plugins/*.js`.
+    /// Also translate hardcoded strings in `js/plugins/**/*.js`.
     #[serde(default)]
     translate_plugins: bool,
 }
@@ -503,12 +511,26 @@ struct ProjectSettingsDraft {
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(default)]
 struct Settings {
+    /// Active AI backend: Ollama, OpenCode or Claude. Only one is used at a time.
+    provider: AiProvider,
     /// Base URL without port, e.g. "http://127.0.0.1".
     ollama_host: String,
     /// Ollama API port.
     ollama_port: u16,
     /// Ollama model used for translation.
     model: String,
+    /// OpenCode server URL. Empty = auto-discover the local OpenCode service.
+    opencode_url: String,
+    /// OpenCode server password. Empty = read from the local service file.
+    opencode_password: String,
+    /// OpenCode model in `providerID/modelID` form.
+    opencode_model: String,
+    /// Claude / Anthropic API base URL (default https://api.anthropic.com).
+    claude_url: String,
+    /// Claude API key (`x-api-key`).
+    claude_api_key: String,
+    /// Claude model id.
+    claude_model: String,
     /// Source language of the game text.
     source_lang: String,
     /// Target language for translations.
@@ -529,11 +551,49 @@ struct Settings {
     wrap_dialogue: bool,
     /// Default Wine/Proton prefix path for launching games.
     games_prefix: String,
+    /// Keep local-only analytics history in `~/.config/Mima/analytics.jsonl`.
+    analytics_enabled: bool,
 }
 
 impl Settings {
     fn url(&self) -> String {
         format!("{}:{}", self.ollama_host, self.ollama_port)
+    }
+
+    fn active_model(&self) -> &str {
+        match self.provider {
+            AiProvider::Ollama => &self.model,
+            AiProvider::OpenCode => &self.opencode_model,
+            AiProvider::Claude => &self.claude_model,
+        }
+    }
+
+    fn set_active_model(&mut self, model: String) {
+        match self.provider {
+            AiProvider::Ollama => self.model = model,
+            AiProvider::OpenCode => self.opencode_model = model,
+            AiProvider::Claude => self.claude_model = model,
+        }
+    }
+
+    fn provider_config(&self) -> ProviderConfig {
+        self.provider_config_with_model(self.active_model())
+    }
+
+    fn provider_config_with_model(&self, model: &str) -> ProviderConfig {
+        match self.provider {
+            AiProvider::Ollama => ProviderConfig::ollama(self.url(), model),
+            AiProvider::OpenCode => ProviderConfig::opencode(
+                self.opencode_url.clone(),
+                self.opencode_password.clone(),
+                model,
+            ),
+            AiProvider::Claude => ProviderConfig::claude(
+                self.claude_url.clone(),
+                self.claude_api_key.clone(),
+                model,
+            ),
+        }
     }
 
     fn cache_target(&self) -> CacheLocation {
@@ -544,9 +604,16 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            provider: AiProvider::Ollama,
             ollama_host: "http://127.0.0.1".into(),
             ollama_port: 11434,
             model: "gemma4:12b".into(),
+            opencode_url: String::new(),
+            opencode_password: String::new(),
+            opencode_model: String::new(),
+            claude_url: "https://api.anthropic.com".into(),
+            claude_api_key: String::new(),
+            claude_model: String::new(),
             source_lang: "Japanese".into(),
             target_lang: "English".into(),
             think: false,
@@ -557,6 +624,7 @@ impl Default for Settings {
             style: "default".into(),
             wrap_dialogue: true,
             games_prefix: "~/Games/Prefix/Mima/default".into(),
+            analytics_enabled: true,
         }
     }
 }
@@ -571,6 +639,7 @@ enum NavPage {
     Projects,
     SaveEditor,
     Cheats,
+    Analytics,
     Settings,
     Glossary,
 }
@@ -583,6 +652,7 @@ enum SettingsTab {
     Appearance,
     Storage,
     Games,
+    Checks,
     Mcp,
 }
 
@@ -601,6 +671,13 @@ enum ModelsStatus {
 enum McpStatus {
     Listening,
     Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenFilter {
+    Both,
+    Input,
+    Output,
 }
 
 /// A transient notification shown at the top of the window.
@@ -3055,8 +3132,159 @@ fn cheat_row_action(
         .child(glyph)
 }
 
-/// Single-line input for Settings → Games default prefix path.
-fn settings_games_prefix_input(
+/// Editable single-line field used by the image "Edit text manually" modal.
+fn image_text_edit_field(
+    id: &'static str,
+    value: &str,
+    edit: &LineEditState,
+    focused: bool,
+    active: bool,
+    placeholder: &str,
+    field: usize,
+    focus: &gpui::FocusHandle,
+    cx: &mut gpui::Context<AppState>,
+) -> gpui::Stateful<gpui::Div> {
+    let focus_click = focus.clone();
+    gpui::div()
+        .id(id)
+        .flex()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(rgb(surface_alt()))
+        .border_1()
+        .border_color(if focused && active {
+            rgb(accent())
+        } else {
+            rgb(border())
+        })
+        .text_sm()
+        .overflow_hidden()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(
+                move |state: &mut AppState,
+                      ev: &gpui::MouseDownEvent,
+                      w: &mut gpui::Window,
+                      cx| {
+                    focus_click.focus(w);
+                    let Some(draft) = state.image_text_edit.as_mut() else {
+                        return;
+                    };
+                    draft.active_field = field;
+                    let (text, edit_ref) = if field == 0 {
+                        (&draft.source, &mut draft.source_edit)
+                    } else {
+                        (&draft.translation, &mut draft.translation_edit)
+                    };
+                    let idx = line_edit_index_at_pos(w, text, edit_ref, ev.position, 14.0);
+                    line_edit_begin_click(edit_ref, idx, ev.modifiers.shift);
+                    cx.notify();
+                },
+            ),
+        )
+        .child(line_edit_canvas(
+            value,
+            edit,
+            focused && active,
+            placeholder,
+            14.0,
+            20.0,
+            rgb(text_primary()),
+        ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsInputField {
+    GamesPrefix,
+    OpenCodeUrl,
+    OpenCodePassword,
+    ClaudeUrl,
+    ClaudeApiKey,
+}
+
+impl SettingsInputField {
+    fn id(self) -> &'static str {
+        match self {
+            SettingsInputField::GamesPrefix => "settings-games-prefix-input",
+            SettingsInputField::OpenCodeUrl => "settings-opencode-url-input",
+            SettingsInputField::OpenCodePassword => "settings-opencode-password-input",
+            SettingsInputField::ClaudeUrl => "settings-claude-url-input",
+            SettingsInputField::ClaudeApiKey => "settings-claude-api-key-input",
+        }
+    }
+
+    fn placeholder(self) -> &'static str {
+        match self {
+            SettingsInputField::GamesPrefix => "~/Games/Prefix/Mima/default",
+            SettingsInputField::OpenCodeUrl => "auto (local OpenCode service)",
+            SettingsInputField::OpenCodePassword => "auto from OpenCode service.json",
+            SettingsInputField::ClaudeUrl => "https://api.anthropic.com",
+            SettingsInputField::ClaudeApiKey => "sk-ant-…",
+        }
+    }
+}
+
+fn settings_field_ref(state: &AppState, field: SettingsInputField) -> (&str, &LineEditState) {
+    match field {
+        SettingsInputField::GamesPrefix => (&state.games_prefix_input, &state.games_prefix_edit),
+        SettingsInputField::OpenCodeUrl => (&state.opencode_url_input, &state.opencode_url_edit),
+        SettingsInputField::OpenCodePassword => (
+            &state.opencode_password_input,
+            &state.opencode_password_edit,
+        ),
+        SettingsInputField::ClaudeUrl => (&state.claude_url_input, &state.claude_url_edit),
+        SettingsInputField::ClaudeApiKey => (&state.claude_api_key_input, &state.claude_api_key_edit),
+    }
+}
+
+fn settings_field_mut<'a>(
+    state: &'a mut AppState,
+    field: SettingsInputField,
+) -> (&'a mut String, &'a mut LineEditState) {
+    match field {
+        SettingsInputField::GamesPrefix => (&mut state.games_prefix_input, &mut state.games_prefix_edit),
+        SettingsInputField::OpenCodeUrl => (&mut state.opencode_url_input, &mut state.opencode_url_edit),
+        SettingsInputField::OpenCodePassword => (
+            &mut state.opencode_password_input,
+            &mut state.opencode_password_edit,
+        ),
+        SettingsInputField::ClaudeUrl => (&mut state.claude_url_input, &mut state.claude_url_edit),
+        SettingsInputField::ClaudeApiKey => (
+            &mut state.claude_api_key_input,
+            &mut state.claude_api_key_edit,
+        ),
+    }
+}
+
+fn settings_field_saved(state: &AppState, field: SettingsInputField) -> String {
+    match field {
+        SettingsInputField::GamesPrefix => state.settings.games_prefix.clone(),
+        SettingsInputField::OpenCodeUrl => state.settings.opencode_url.clone(),
+        SettingsInputField::OpenCodePassword => state.settings.opencode_password.clone(),
+        SettingsInputField::ClaudeUrl => state.settings.claude_url.clone(),
+        SettingsInputField::ClaudeApiKey => state.settings.claude_api_key.clone(),
+    }
+}
+
+fn settings_field_submit(state: &mut AppState, field: SettingsInputField, cx: &mut gpui::Context<AppState>) {
+    match field {
+        SettingsInputField::GamesPrefix => state.apply_games_prefix(cx),
+        SettingsInputField::OpenCodeUrl | SettingsInputField::OpenCodePassword => {
+            state.apply_opencode_settings(cx)
+        }
+        SettingsInputField::ClaudeUrl | SettingsInputField::ClaudeApiKey => {
+            state.apply_claude_settings(cx)
+        }
+    }
+}
+
+/// Single-line input for Settings text fields.
+fn settings_text_input(
+    field: SettingsInputField,
     value: &str,
     edit: &LineEditState,
     focus: &gpui::FocusHandle,
@@ -3065,7 +3293,7 @@ fn settings_games_prefix_input(
 ) -> gpui::Stateful<gpui::Div> {
     let focus_click = focus.clone();
     gpui::div()
-        .id("settings-games-prefix-input")
+        .id(field.id())
         .flex()
         .items_center()
         .flex_1()
@@ -3091,65 +3319,59 @@ fn settings_games_prefix_input(
                       w: &mut gpui::Window,
                       cx| {
                     focus_click.focus(w);
-                    let idx = line_edit_index_at_pos(
-                        w,
-                        &state.games_prefix_input,
-                        &state.games_prefix_edit,
-                        ev.position,
-                        14.0,
-                    );
-                    line_edit_begin_click(
-                        &mut state.games_prefix_edit,
-                        idx,
-                        ev.modifiers.shift,
-                    );
+                    let idx = {
+                        let (text, edit) = settings_field_ref(state, field);
+                        line_edit_index_at_pos(w, text, edit, ev.position, 14.0)
+                    };
+                    let (_, edit) = settings_field_mut(state, field);
+                    line_edit_begin_click(edit, idx, ev.modifiers.shift);
                     cx.notify();
                 },
             ),
         )
         .on_mouse_move(
-            cx.listener(|state: &mut AppState, ev: &gpui::MouseMoveEvent, w, cx| {
-                if !state.games_prefix_edit.dragging {
+            cx.listener(move |state: &mut AppState, ev: &gpui::MouseMoveEvent, w, cx| {
+                let dragging = settings_field_ref(state, field).1.dragging;
+                if !dragging {
                     return;
                 }
                 if ev.pressed_button == Some(gpui::MouseButton::Left) {
-                    let idx = line_edit_index_at_pos(
-                        w,
-                        &state.games_prefix_input,
-                        &state.games_prefix_edit,
-                        ev.position,
-                        14.0,
-                    );
-                    state.games_prefix_edit.cursor = idx;
+                    let idx = {
+                        let (text, edit) = settings_field_ref(state, field);
+                        line_edit_index_at_pos(w, text, edit, ev.position, 14.0)
+                    };
+                    let (_, edit) = settings_field_mut(state, field);
+                    edit.cursor = idx;
                 } else {
-                    line_edit_end_drag(&mut state.games_prefix_edit);
+                    let (_, edit) = settings_field_mut(state, field);
+                    line_edit_end_drag(edit);
                 }
                 cx.notify();
             }),
         )
         .on_mouse_up(
             gpui::MouseButton::Left,
-            cx.listener(|state: &mut AppState, _ev, _w, cx| {
-                if state.games_prefix_edit.dragging {
-                    line_edit_end_drag(&mut state.games_prefix_edit);
+            cx.listener(move |state: &mut AppState, _ev, _w, cx| {
+                let (_, edit) = settings_field_mut(state, field);
+                if edit.dragging {
+                    line_edit_end_drag(edit);
                     cx.notify();
                 }
             }),
         )
         .on_key_down(cx.listener(
-            |state: &mut AppState, ev: &gpui::KeyDownEvent, _w, cx| {
-                let action = line_edit_key(
-                    &mut state.games_prefix_input,
-                    &mut state.games_prefix_edit,
-                    ev,
-                    LineEditMode::Any,
-                    cx,
-                );
+            move |state: &mut AppState, ev: &gpui::KeyDownEvent, _w, cx| {
+                let action = {
+                    let (text, edit) = settings_field_mut(state, field);
+                    line_edit_key(text, edit, ev, LineEditMode::Any, cx)
+                };
                 match action {
-                    LineEditAction::Submitted => state.apply_games_prefix(cx),
+                    LineEditAction::Submitted => settings_field_submit(state, field, cx),
                     LineEditAction::Cancelled => {
-                        state.games_prefix_input = state.settings.games_prefix.clone();
-                        state.games_prefix_edit.reset(&state.games_prefix_input);
+                        let saved = settings_field_saved(state, field);
+                        let (text, edit) = settings_field_mut(state, field);
+                        *text = saved.clone();
+                        edit.reset(&saved);
                         cx.notify();
                     }
                     _ => cx.notify(),
@@ -3160,11 +3382,209 @@ fn settings_games_prefix_input(
             value,
             edit,
             focused,
-            "~/Games/Prefix/Mima/default",
+            field.placeholder(),
             14.0,
             20.0,
             rgb(text_primary()),
         ))
+}
+
+fn format_token_count(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.1}B", n as f64 / 1_000_000_000.0)
+    } else if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn format_usd_amount(v: f64) -> String {
+    if v <= 0.0 {
+        "$0".into()
+    } else if v < 0.01 {
+        format!("${v:.4}")
+    } else {
+        format!("${v:.2}")
+    }
+}
+
+fn format_reset_eta(ms: u64) -> String {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let utc = mima_core::format_unix_ms_utc(ms);
+    if ms <= now_ms {
+        return utc;
+    }
+    let secs = (ms - now_ms) / 1000;
+    let eta = if secs >= 86400 {
+        format!("{}d {}h", secs / 86400, (secs % 86400) / 3600)
+    } else if secs >= 3600 {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}s", secs)
+    };
+    format!("in {eta} · {utc}")
+}
+
+fn is_vision_unsupported_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("does not support vision")
+        || lower.contains("does not support image input")
+        || (lower.contains("vision") && lower.contains("does not support"))
+}
+
+fn image_ai_error_toast(msg: &str) -> String {
+    if is_vision_unsupported_message(msg) {
+        "Current model doesn't have vision — choose a vision-capable model in Settings to read images.".into()
+    } else {
+        msg.to_string()
+    }
+}
+
+fn format_count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_relative_ts(ts: u64) -> String {
+    let now = mima_core::analytics::now_ms();
+    if ts == 0 {
+        return "—".into();
+    }
+    if ts > now {
+        return mima_core::format_unix_ms_utc(ts);
+    }
+    let secs = (now - ts) / 1000;
+    if secs < 60 {
+        "just now".into()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h ago", secs / 3600)
+    } else if secs < 30 * 86400 {
+        format!("{}d ago", secs / 86400)
+    } else {
+        mima_core::format_unix_ms_utc(ts)
+    }
+}
+
+fn analytics_provider_label(provider: &str) -> String {
+    match provider {
+        "ollama" => "Ollama".into(),
+        "opencode" => "OpenCode".into(),
+        "" => "Unknown".into(),
+        other => other.to_string(),
+    }
+}
+
+fn analytics_operation_label(operation: &str) -> String {
+    match operation {
+        "translate" => "Strings".into(),
+        "image_text" => "Image text".into(),
+        "ocr" => "Image OCR".into(),
+        "image_apply" => "Image apply".into(),
+        "save_explain" => "Save explanations".into(),
+        "" => "Other".into(),
+        other => other.to_string(),
+    }
+}
+
+fn analytics_stat_card(
+    title: &str,
+    value: String,
+    subtitle: String,
+    color: gpui::Rgba,
+) -> gpui::Div {
+    gpui::div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .min_w(px(220.))
+        .flex_1()
+        .p(px(18.))
+        .bg(rgb(surface()))
+        .border_1()
+        .border_color(rgb(border()))
+        .rounded_lg()
+        .child(
+            gpui::div()
+                .w(px(28.))
+                .h(px(3.))
+                .rounded_full()
+                .bg(color),
+        )
+        .child(
+            gpui::div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(text_faint()))
+                .child(title.to_string()),
+        )
+        .child(
+            gpui::div()
+                .text_2xl()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(color)
+                .child(value),
+        )
+        .child(
+            gpui::div()
+                .text_xs()
+                .text_color(rgb(text_secondary()))
+                .child(subtitle),
+        )
+}
+
+fn usage_meter_line(label: &str, meter: &mima_core::provider::UsageMeter) -> gpui::Div {
+    let color = if meter.limited || meter.percent >= 90.0 {
+        rgb(red())
+    } else if meter.percent >= 70.0 {
+        rgb(yellow())
+    } else {
+        rgb(green())
+    };
+    let reset = meter
+        .resets_at_ms
+        .map(|ms| format!(" · resets {}", format_reset_eta(ms)))
+        .unwrap_or_default();
+    gpui::div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(gpui::div().w_2().h_2().rounded_full().bg(color))
+        .child(
+            gpui::div()
+                .w(px(92.))
+                .text_sm()
+                .text_color(rgb(text_secondary()))
+                .child(label.to_string()),
+        )
+        .child(
+            gpui::div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(color)
+                .child(format!(
+                    "{:.0}% left ({:.0}% used){}",
+                    meter.percent_left(),
+                    meter.percent,
+                    reset
+                )),
+        )
 }
 
 impl EditState {
@@ -3244,6 +3664,10 @@ enum MenuTarget {
         include: bool,
         index: usize,
     },
+    ImageText {
+        rel: String,
+        index: usize,
+    },
     SaveKey(String),
 }
 
@@ -3254,6 +3678,7 @@ enum ScrollTarget {
     Files,
     Images,
     CheatLocale,
+    Models,
 }
 
 /// Top section of the project editor sidebar: translatable strings or image
@@ -3320,6 +3745,26 @@ struct ImagePanDrag {
     start_pan_y: f32,
 }
 
+/// One undo/redo snapshot of an image's editable metadata: OCR text boxes,
+/// detected/style overrides (translations are preserved across restore where
+/// still applicable), check areas and hidden areas.
+#[derive(Clone)]
+struct ImageEditSnapshot {
+    has_texts: bool,
+    texts: Vec<ImageTextRegion>,
+    include: Vec<ImageMaskRegion>,
+    exclude: Vec<ImageMaskRegion>,
+    selected_ocr_item: Option<usize>,
+}
+
+#[derive(Clone, Default)]
+struct ImageEditHistory {
+    undo: Vec<ImageEditSnapshot>,
+    redo: Vec<ImageEditSnapshot>,
+}
+
+const IMAGE_HISTORY_LIMIT: usize = 100;
+
 /// What dragging on the image preview does.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImageTool {
@@ -3337,6 +3782,18 @@ struct AreaRenameState {
     focus: gpui::FocusHandle,
 }
 
+/// Modal state for manually editing one extracted image text region.
+struct ImageTextEditState {
+    rel_path: String,
+    index: usize,
+    source: String,
+    source_edit: LineEditState,
+    translation: String,
+    translation_edit: LineEditState,
+    active_field: usize,
+    focus: gpui::FocusHandle,
+}
+
 /// Modal state for editing a text region's font/color overrides.
 struct TextStyleEditState {
     rel_path: String,
@@ -3349,6 +3806,10 @@ struct TextStyleEditState {
     rotation: String,
     /// True while rotation is still automatic (AI hint or 0).
     rotation_auto: bool,
+    /// Wrap translated text across multiple lines to fit the box.
+    wrap: bool,
+    /// Manual maximum text size in px; empty = auto-fit.
+    font_size: String,
     active_field: usize,
     focus: gpui::FocusHandle,
 }
@@ -3365,6 +3826,18 @@ fn format_rotation_degrees(value: f32) -> String {
     } else {
         let s = format!("{:.1}", v);
         s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn format_font_size_px(value: f32) -> String {
+    if !value.is_finite() {
+        return String::new();
+    }
+    if (value - value.round()).abs() < 0.05 {
+        format!("{:.0}", value)
+    } else {
+        let text = format!("{:.1}", value);
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }
 
@@ -3481,7 +3954,63 @@ fn image_info_badge(text: String) -> gpui::Div {
         .child(text)
 }
 
+/// Whether two OCR regions describe the same visible text at roughly the same
+/// place, used when merging targeted crop-OCR results into an image's list.
+fn image_text_regions_match(a: &ImageTextRegion, b: &ImageTextRegion) -> bool {
+    let normalize = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+    if normalize(&a.text) != normalize(&b.text) {
+        return false;
+    }
+    let ix = (a.x1.min(b.x1) - a.x0.max(b.x0)).max(0.0);
+    let iy = (a.y1.min(b.y1) - a.y0.max(b.y0)).max(0.0);
+    let min_area = ((a.x1 - a.x0) * (a.y1 - a.y0))
+        .min((b.x1 - b.x0) * (b.y1 - b.y0))
+        .max(0.001);
+    if ix * iy / min_area >= 0.25 {
+        return true;
+    }
+    let acx = (a.x0 + a.x1) / 2.0;
+    let acy = (a.y0 + a.y1) / 2.0;
+    let bcx = (b.x0 + b.x1) / 2.0;
+    let bcy = (b.y0 + b.y1) / 2.0;
+    ((acx - bcx).powi(2) + (acy - bcy).powi(2)).sqrt() < 20.0
+}
+
+fn encryption_badge(text: &str) -> gpui::Div {
+    gpui::div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .flex_shrink_0()
+        .px_2()
+        .py_1()
+        .rounded_full()
+        .bg(rgb(surface_alt()))
+        .text_xs()
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(rgb(yellow()))
+        .child(
+            gpui::img("assets/svgs/encryption.svg@14")
+                .w(px(12.))
+                .h(px(12.))
+                .flex_shrink_0(),
+        )
+        .child(text.to_string())
+}
+
 fn image_empty_state(icon: &str, title: &str, subtitle: &str) -> gpui::Div {
+    // Asset paths (e.g. "assets/svgs/image.svg@72") render as SVG images;
+    // anything else is treated as a literal emoji/glyph.
+    let icon_el: gpui::AnyElement = if icon.starts_with("assets/") {
+        gpui::img(icon).w(px(36.)).h(px(36.)).into_any_element()
+    } else {
+        gpui::div().text_2xl().child(icon.to_string()).into_any_element()
+    };
     let mut col = gpui::div()
         .flex()
         .flex_1()
@@ -3492,7 +4021,7 @@ fn image_empty_state(icon: &str, title: &str, subtitle: &str) -> gpui::Div {
         .justify_center()
         .gap_2()
         .p_6()
-        .child(gpui::div().text_2xl().child(icon.to_string()))
+        .child(icon_el)
         .child(
             gpui::div()
                 .text_sm()
@@ -3603,6 +4132,8 @@ struct AppState {
     game_path: Option<String>,
     engine_label: String,
     engine_id: EngineId,
+    /// Detected archive protection for the loaded game (e.g. `Protected XP3`).
+    encryption: Option<String>,
     table: Option<mima_core::StringTable>,
     groups: HashMap<String, Vec<usize>>,
     selected_file: Option<String>,
@@ -3610,6 +4141,10 @@ struct AppState {
     ai_running: bool,
     ai_done: usize,
     ai_total: usize,
+    /// Source previews of strings refused/denied by the provider in this run.
+    ai_denied: Vec<String>,
+    /// Last non-denial batch error in this run (shown if nothing translated).
+    ai_last_error: Option<String>,
     /// Strings whose batch has finished (successful or not), used for ETA.
     ai_processed: usize,
     /// Wall-clock estimate of when the current run will finish. Kept as a
@@ -3644,8 +4179,18 @@ struct AppState {
     /// dashboard icons when a background/MCP job starts or finishes.
     project_activity: Vec<bool>,
     settings: Settings,
-    models: Vec<String>,
+    models: Vec<ProviderModel>,
     models_status: ModelsStatus,
+    models_scroll: gpui::UniformListScrollHandle,
+    /// Usage/plan info for the active provider (OpenCode Go meters and local
+    /// session token stats).
+    ai_usage: Option<ProviderUsage>,
+    ai_usage_status: ModelsStatus,
+    /// Local-only analytics events loaded from `analytics.jsonl`.
+    analytics_events: Vec<AnalyticsEvent>,
+    analytics_period: AnalyticsPeriod,
+    analytics_project_filter: Option<String>,
+    analytics_token_filter: TokenFilter,
     mcp_status: McpStatus,
     mcp_server: Option<mima_mcp::ServerHandle>,
     mcp_port_edit: Option<String>,
@@ -3675,6 +4220,17 @@ struct AppState {
     /// Last known Ollama reachability (None = not checked yet).
     ollama_ok: Option<bool>,
     loading: bool,
+    /// `--demo`: ephemeral session using the temporary demo game and project
+    /// cache so nothing is left behind after closing Mima.
+    demo_mode: bool,
+    /// Last System Check results (tools, provider, fonts, storage).
+    system_checks: Vec<CheckItem>,
+    system_checks_loaded: bool,
+    system_checks_loading: bool,
+    system_checks_at_ms: u64,
+    /// True when Bubblewrap is present/working enough for sandboxed Cheats
+    /// launches; when false, offline/sandbox controls show "(disabled: ...)".
+    bwrap_available: bool,
     active_nav: NavPage,
     settings_tab: SettingsTab,
     new_project_dialog: Option<NewProjectDraft>,
@@ -3705,6 +4261,8 @@ struct AppState {
     image_include: HashMap<String, Vec<ImageMaskRegion>>,
     /// User-drawn areas hidden from the AI and protected from edits.
     image_exclude: HashMap<String, Vec<ImageMaskRegion>>,
+    /// Undo/redo history for image editing actions, keyed by relative path.
+    image_history: HashMap<String, ImageEditHistory>,
     image_tool: ImageTool,
     image_text_loading: HashSet<String>,
     image_text_errors: HashMap<String, String>,
@@ -3717,6 +4275,7 @@ struct AppState {
     image_ai_preview_path: Option<PathBuf>,
     image_apply_busy: Option<String>,
     area_rename: Option<AreaRenameState>,
+    image_text_edit: Option<ImageTextEditState>,
     text_style_edit: Option<TextStyleEditState>,
     rotation_slider_dragging: bool,
     rotation_track_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
@@ -3784,15 +4343,37 @@ struct AppState {
     games_prefix_input: String,
     games_prefix_edit: LineEditState,
     games_prefix_focus: gpui::FocusHandle,
+    /// Settings → OpenCode server URL and password input buffers.
+    opencode_url_input: String,
+    opencode_url_edit: LineEditState,
+    opencode_url_focus: gpui::FocusHandle,
+    opencode_password_input: String,
+    opencode_password_edit: LineEditState,
+    opencode_password_focus: gpui::FocusHandle,
+    /// Settings → Claude API base URL and API key input buffers.
+    claude_url_input: String,
+    claude_url_edit: LineEditState,
+    claude_url_focus: gpui::FocusHandle,
+    claude_api_key_input: String,
+    claude_api_key_edit: LineEditState,
+    claude_api_key_focus: gpui::FocusHandle,
 }
 
 impl AppState {
-    fn new(cx: &mut gpui::Context<Self>) -> Self {
+    fn new(cx: &mut gpui::Context<Self>, demo_mode: bool) -> Self {
         ensure_prompt_files();
         ensure_custom_theme_file();
         let settings = load_settings();
         let games_prefix_input = settings.games_prefix.clone();
         let games_prefix_edit = LineEditState::at_end(&games_prefix_input);
+        let opencode_url_input = settings.opencode_url.clone();
+        let opencode_url_edit = LineEditState::at_end(&opencode_url_input);
+        let opencode_password_input = settings.opencode_password.clone();
+        let opencode_password_edit = LineEditState::at_end(&opencode_password_input);
+        let claude_url_input = settings.claude_url.clone();
+        let claude_url_edit = LineEditState::at_end(&claude_url_input);
+        let claude_api_key_input = settings.claude_api_key.clone();
+        let claude_api_key_edit = LineEditState::at_end(&claude_api_key_input);
         apply_theme(&settings.theme);
         let (mcp_status, mcp_server) = start_mcp_server(settings.mcp_port);
         let save_knowledge = saves_file()
@@ -3808,6 +4389,7 @@ impl AppState {
             game_path: None,
             engine_label: "No game loaded".into(),
             engine_id: EngineId::Unsupported,
+            encryption: None,
             table: None,
             groups: HashMap::new(),
             selected_file: None,
@@ -3815,6 +4397,8 @@ impl AppState {
             ai_running: false,
             ai_done: 0,
             ai_total: 0,
+            ai_denied: Vec::new(),
+            ai_last_error: None,
             ai_processed: 0,
             ai_finish_at: None,
             ai_paused_at: None,
@@ -3835,6 +4419,13 @@ impl AppState {
             settings,
             models: Vec::new(),
             models_status: ModelsStatus::default(),
+            models_scroll: gpui::UniformListScrollHandle::new(),
+            ai_usage: None,
+            ai_usage_status: ModelsStatus::default(),
+            analytics_events: Vec::new(),
+            analytics_period: AnalyticsPeriod::Daily,
+            analytics_project_filter: None,
+            analytics_token_filter: TokenFilter::Both,
             mcp_status,
             mcp_server,
             mcp_port_edit: None,
@@ -3862,6 +4453,12 @@ impl AppState {
             edit_area_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             ollama_ok: None,
             loading: false,
+            demo_mode,
+            system_checks: Vec::new(),
+            system_checks_loaded: false,
+            system_checks_loading: false,
+            system_checks_at_ms: 0,
+            bwrap_available: mima_core::system_check::bubblewrap_installed(),
             active_nav: NavPage::Projects,
             settings_tab: SettingsTab::Ai,
             new_project_dialog: None,
@@ -3883,6 +4480,7 @@ impl AppState {
             image_text: HashMap::new(),
             image_include: HashMap::new(),
             image_exclude: HashMap::new(),
+            image_history: HashMap::new(),
             image_tool: ImageTool::Box,
             image_text_loading: HashSet::new(),
             image_text_errors: HashMap::new(),
@@ -3895,6 +4493,7 @@ impl AppState {
             image_ai_preview_path: None,
             image_apply_busy: None,
             area_rename: None,
+            image_text_edit: None,
             text_style_edit: None,
             rotation_slider_dragging: false,
             rotation_track_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
@@ -3951,6 +4550,18 @@ impl AppState {
             games_prefix_input,
             games_prefix_edit,
             games_prefix_focus: cx.focus_handle(),
+            opencode_url_input,
+            opencode_url_edit,
+            opencode_url_focus: cx.focus_handle(),
+            opencode_password_input,
+            opencode_password_edit,
+            opencode_password_focus: cx.focus_handle(),
+            claude_url_input,
+            claude_url_edit,
+            claude_url_focus: cx.focus_handle(),
+            claude_api_key_input,
+            claude_api_key_edit,
+            claude_api_key_focus: cx.focus_handle(),
         };
         if std::path::Path::new(DEFAULT_SAVE_PATH).is_file() {
             let _ = state.load_save_sync(std::path::Path::new(DEFAULT_SAVE_PATH), cx);
@@ -5505,8 +6116,13 @@ impl AppState {
         if self.save_loaded.is_none() || self.save_path.is_none() {
             return;
         }
-        if self.settings.model.trim().is_empty() {
-            self.toast(ToastKind::Error, "Select an Ollama model first", cx);
+        let label = self.settings.provider.label();
+        if self.settings.active_model().trim().is_empty() {
+            self.toast(
+                ToastKind::Error,
+                format!("Select a {label} model first"),
+                cx,
+            );
             return;
         }
         if self.save_explain_job.is_some() {
@@ -5532,8 +6148,13 @@ impl AppState {
         if self.save_loaded.is_none() || self.save_path.is_none() {
             return;
         }
-        if self.settings.model.trim().is_empty() {
-            self.toast(ToastKind::Error, "Select an Ollama model first", cx);
+        let label = self.settings.provider.label();
+        if self.settings.active_model().trim().is_empty() {
+            self.toast(
+                ToastKind::Error,
+                format!("Select a {label} model first"),
+                cx,
+            );
             return;
         }
         if self.save_explain_job.is_some() {
@@ -5577,15 +6198,20 @@ impl AppState {
         let Some(save_path) = self.save_path.clone() else {
             return;
         };
-        let model = self.settings.model.trim().to_string();
-        if model.is_empty() {
-            self.toast(ToastKind::Error, "Select an Ollama model first", cx);
+        let label = self.settings.provider.label();
+        if self.settings.active_model().trim().is_empty() {
+            self.toast(
+                ToastKind::Error,
+                format!("Select a {label} model first"),
+                cx,
+            );
             return;
         }
         if self.save_explain_job.is_some() || keys.is_empty() {
             return;
         }
-        let host = self.settings.url();
+        let ai = self.settings.provider_config();
+        let (project_id, project_name, project_path) = self.analytics_project_context();
         let notes: BTreeMap<String, String> = self
             .save_knowledge
             .iter()
@@ -5628,16 +6254,20 @@ impl AppState {
         let spawn_path = save_path;
         let spawn_folder = folder_files;
         let spawn_notes = notes;
-        let spawn_host = host;
-        let spawn_model = model;
+        let spawn_ai = ai;
+        let spawn_project_id = project_id;
+        let spawn_project_name = project_name;
+        let spawn_project_path = project_path;
         cx.spawn(move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let mut cx = cx.clone();
             async move {
                 let (tx, rx) = async_channel::unbounded::<mima_core::ExplainBatchOutcome>();
                 let job = cx.background_spawn(async move {
                     let opts = mima_core::ExplainOptions {
-                        host: &spawn_host,
-                        model: &spawn_model,
+                        ai: &spawn_ai,
+                        project_id: &spawn_project_id,
+                        project_name: &spawn_project_name,
+                        project_path: &spawn_project_path,
                     };
                     let mut on_batch = move |outcome: mima_core::ExplainBatchOutcome| {
                         let _ = tx.try_send(outcome);
@@ -8369,6 +8999,14 @@ impl AppState {
     }
 
     fn toggle_cheat_bwrap_option(&mut self, key: &'static str, cx: &mut gpui::Context<Self>) {
+        if !self.bwrap_available {
+            self.toast(
+                ToastKind::Info,
+                "Disabled: Bubblewrap not found — install bubblewrap to use sandbox options.",
+                cx,
+            );
+            return;
+        }
         self.update_selected_cheat_game(cx, |entry| match key {
             "writable_home" => entry.bw_writable_home = !entry.bw_writable_home,
             "share_tmp" => entry.bw_share_tmp = !entry.bw_share_tmp,
@@ -8419,6 +9057,12 @@ impl AppState {
         let Some(entry) = self.cheat_games.iter().find(|g| g.path == path).cloned() else {
             return;
         };
+        if !entry.raw && !self.bwrap_available {
+            let msg = "Offline/sandbox launch is disabled: Bubblewrap not found. Install bubblewrap or switch Mode to Raw.";
+            self.log(format!("Cheats launch blocked: {msg}"));
+            self.toast(ToastKind::Error, msg, cx);
+            return;
+        }
         let Some(exe_rel) = entry
             .executable
             .clone()
@@ -8728,6 +9372,1336 @@ impl AppState {
         cx.notify();
     }
 
+    /// Local-only Analytics page: summary cards, charts, active periods,
+    /// projects and model/provider breakdowns.
+    fn render_analytics_page(
+        &self,
+        _w: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let now = mima_core::analytics::now_ms();
+        let period = self.analytics_period;
+        let selected_project = self.analytics_project_filter.clone();
+        let report = mima_core::analytics::build_report(
+            &self.analytics_events,
+            period,
+            selected_project.as_deref(),
+            now,
+        );
+        let all_projects = mima_core::analytics::project_analytics(
+            &self.analytics_events,
+            AnalyticsPeriod::AllTime,
+            now,
+        );
+        let period_projects =
+            mima_core::analytics::project_analytics(&self.analytics_events, period, now);
+        let token_filter = self.analytics_token_filter;
+        let analytics_on = self.settings.analytics_enabled;
+        let max_strings = report
+            .buckets
+            .iter()
+            .map(|b| b.totals.strings)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let max_images = report
+            .buckets
+            .iter()
+            .map(|b| b.totals.images)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let max_tokens = report
+            .buckets
+            .iter()
+            .map(|b| match token_filter {
+                TokenFilter::Both => b.totals.total_tokens(),
+                TokenFilter::Input => b.totals.input_tokens(),
+                TokenFilter::Output => b.totals.output_tokens(),
+            })
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let max_model_tokens = report
+            .models
+            .iter()
+            .map(|m| m.totals.total_tokens())
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let active_buckets: Vec<&mima_core::analytics::AnalyticsBucket> = report
+            .buckets
+            .iter()
+            .filter(|b| b.totals.events > 0)
+            .collect();
+
+        let button_style = |selected: bool| -> gpui::Div {
+            gpui::div()
+                .px(px(12.))
+                .py(px(6.))
+                .rounded_md()
+                .text_sm()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .bg(if selected {
+                    rgb(accent())
+                } else {
+                    rgb(surface_alt())
+                })
+                .text_color(if selected {
+                    rgb(cta_text())
+                } else {
+                    rgb(text_secondary())
+                })
+                .hover(|s| s.bg(rgb(border())))
+        };
+        let section_label = |text: &'static str| -> gpui::Div {
+            gpui::div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(text_faint()))
+                .child(text)
+        };
+
+        let mut page = gpui::div()
+            .id("analytics-page")
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pr(px(6.));
+
+        // Header
+        page = page.child(
+            gpui::div()
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .w_full()
+                .child(
+                    gpui::div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            gpui::div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    gpui::div()
+                                        .text_2xl()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(text_primary()))
+                                        .child("Analytics"),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .px(px(8.))
+                                        .py(px(2.))
+                                        .rounded_full()
+                                        .bg(rgb(surface_alt()))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(green()))
+                                        .child("LOCAL ONLY"),
+                                ),
+                        )
+                        .child(
+                            gpui::div()
+                                .text_sm()
+                                .text_color(rgb(text_secondary()))
+                                .child("Local-only usage history — stored on this computer and never uploaded."),
+                        ),
+                )
+                .child(gpui::div().flex_1())
+                .child(
+                    gpui::div()
+                        .id("analytics-refresh-btn")
+                        .px(px(14.))
+                        .py(px(7.))
+                        .rounded_md()
+                        .bg(rgb(surface_alt()))
+                        .border_1()
+                        .border_color(rgb(border()))
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(text_secondary()))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(border())))
+                        .on_click(cx.listener(
+                            |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                state.analytics_events =
+                                    mima_core::analytics::load_analytics_events();
+                                state.log(format!(
+                                    "Analytics: loaded {} local event(s)",
+                                    state.analytics_events.len()
+                                ));
+                                cx.notify();
+                            },
+                        ))
+                        .child("↻ Refresh"),
+                ),
+        );
+
+        if !analytics_on {
+            page = page.child(
+                gpui::div()
+                    .w_full()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .rounded_lg()
+                    .bg(rgb(surface_alt()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .text_sm()
+                    .text_color(rgb(text_secondary()))
+                    .child("Analytics collection is disabled in Settings → Storage. Existing local history is shown below."),
+            );
+        }
+
+        // Controls
+        let mut controls = gpui::div()
+            .id("analytics-controls")
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .w_full()
+            .p(px(20.))
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_lg();
+
+        let mut period_row = gpui::div().flex().items_center().gap(px(6.)).flex_wrap();
+        for (i, p) in [
+            AnalyticsPeriod::Hourly,
+            AnalyticsPeriod::Daily,
+            AnalyticsPeriod::Weekly,
+            AnalyticsPeriod::Monthly,
+            AnalyticsPeriod::Yearly,
+            AnalyticsPeriod::AllTime,
+        ]
+        .iter()
+        .copied()
+        .enumerate()
+        {
+            let selected = period == p;
+            let btn = button_style(selected);
+            period_row = period_row.child(
+                btn.id(("analytics-period", i))
+                    .on_click(cx.listener(
+                        move |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                            state.analytics_period = p;
+                            cx.notify();
+                        },
+                    ))
+                    .child(p.label()),
+            );
+        }
+        let period_group = gpui::div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(section_label("TIME PERIOD"))
+            .child(period_row)
+            .child(
+                gpui::div()
+                    .text_xs()
+                    .text_color(rgb(text_faint()))
+                    .child(period.hint()),
+            );
+
+        let mut token_row = gpui::div().flex().items_center().gap(px(6.)).flex_wrap();
+        for (i, (filter, label, color)) in [
+            (TokenFilter::Both, "Both", rgb(accent())),
+            (TokenFilter::Input, "Input", rgb(accent())),
+            (TokenFilter::Output, "Output", rgb(green())),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let selected = token_filter == filter;
+            let btn = button_style(selected);
+            token_row = token_row.child(
+                btn.id(("analytics-token-filter", i))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .on_click(cx.listener(
+                        move |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                            state.analytics_token_filter = filter;
+                            cx.notify();
+                        },
+                    ))
+                    .child(
+                        gpui::div()
+                            .w(px(8.))
+                            .h(px(8.))
+                            .rounded_full()
+                            .bg(if selected { rgb(cta_text()) } else { color }),
+                    )
+                    .child(label),
+            );
+        }
+        let token_group = gpui::div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(section_label("TOKEN DISPLAY"))
+            .child(token_row)
+            .child(
+                gpui::div()
+                    .text_xs()
+                    .text_color(rgb(text_faint()))
+                    .child("Input tokens are blue; output tokens are green."),
+            );
+
+        controls = controls.child(
+            gpui::div()
+                .flex()
+                .items_start()
+                .gap(px(36.))
+                .flex_wrap()
+                .child(period_group)
+                .child(token_group)
+                .child(gpui::div().flex_1()),
+        );
+
+        let mut project_row = gpui::div().flex().items_center().gap(px(6.)).flex_wrap();
+        project_row = project_row.child(
+            button_style(selected_project.is_none())
+                .id("analytics-project-all")
+                .on_click(cx.listener(
+                    |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                        state.analytics_project_filter = None;
+                        cx.notify();
+                    },
+                ))
+                .child("All projects"),
+        );
+        for (pi, project) in all_projects.iter().enumerate() {
+            let selected = selected_project.as_deref() == Some(project.project_id.as_str());
+            let pid = project.project_id.clone();
+            let label = if project.project_name.trim().is_empty() {
+                "No project".to_string()
+            } else {
+                project.project_name.clone()
+            };
+            project_row = project_row.child(
+                button_style(selected)
+                    .id(("analytics-project-filter", pi))
+                    .on_click(cx.listener(
+                        move |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                            state.analytics_project_filter = Some(pid.clone());
+                            cx.notify();
+                        },
+                    ))
+                    .child(label),
+            );
+        }
+        controls = controls.child(
+            gpui::div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(section_label("PROJECT FILTER"))
+                .child(project_row),
+        );
+        page = page.child(controls);
+
+        // Summary cards
+        let mut cards = gpui::div()
+            .flex()
+            .flex_wrap()
+            .gap(px(16.))
+            .w_full();
+        cards = cards.child(analytics_stat_card(
+            "STRINGS TRANSLATED",
+            format_count(report.totals.strings),
+            format!("{} AI event(s)", format_count(report.totals.events)),
+            rgb(accent()),
+        ));
+        cards = cards.child(analytics_stat_card(
+            "IMAGES TRANSLATED",
+            format_count(report.totals.images),
+            "Image files applied".into(),
+            rgb(green()),
+        ));
+        let token_subtitle = format!(
+            "Input {} · Output {}{}",
+            format_count(report.totals.input_tokens()),
+            format_count(report.totals.output_tokens()),
+            if report.totals.tokens_estimated {
+                " · includes estimates"
+            } else {
+                ""
+            }
+        );
+        cards = cards.child(analytics_stat_card(
+            "TOKENS USED",
+            format_count(report.totals.total_tokens()),
+            token_subtitle,
+            rgb(yellow()),
+        ));
+        cards = cards.child(analytics_stat_card(
+            "PROJECTS ACTIVE",
+            format_count(if selected_project.is_some() {
+                usize::from(report.totals.events > 0) as u64
+            } else {
+                period_projects.len() as u64
+            }),
+            if selected_project.is_some() {
+                "Project filter applied".into()
+            } else {
+                "In the selected period".into()
+            },
+            rgb(accent()),
+        ));
+        page = page.child(cards);
+
+        // Charts row
+        let first_bucket_label = report
+            .buckets
+            .first()
+            .map(|b| b.label.clone())
+            .unwrap_or_default();
+        let mid_bucket_label = report
+            .buckets
+            .get(report.buckets.len() / 2)
+            .map(|b| b.label.clone())
+            .unwrap_or_default();
+        let last_bucket_label = report
+            .buckets
+            .last()
+            .map(|b| b.label.clone())
+            .unwrap_or_default();
+
+        let mut activity_chart = gpui::div()
+            .id("analytics-activity-chart")
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .flex_1()
+            .min_w(px(460.))
+            .p(px(20.))
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_lg()
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(section_label("TRANSLATION ACTIVITY"))
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(text_faint()))
+                                    .child(format!("{} · {}", period.label(), period.hint())),
+                            ),
+                    )
+                    .child(gpui::div().flex_1())
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(gpui::div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(accent())))
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(text_secondary()))
+                                    .child("Strings"),
+                            )
+                            .child(gpui::div().w(px(10.)))
+                            .child(gpui::div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(green())))
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(text_secondary()))
+                                    .child("Images"),
+                            ),
+                    ),
+            );
+        if report.totals.events == 0 {
+            activity_chart = activity_chart.child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(190.))
+                    .text_sm()
+                    .text_color(rgb(text_faint()))
+                    .child("No recorded activity in this period."),
+            );
+        } else {
+            let mut bars = gpui::div()
+                .flex()
+                .items_end()
+                .gap(px(3.))
+                .w_full()
+                .h(px(158.))
+                .border_b_1()
+                .border_color(rgb(border_soft()));
+            for bucket in &report.buckets {
+                let strings = bucket.totals.strings;
+                let images = bucket.totals.images;
+                let sh = if strings > 0 {
+                    (138.0 * strings as f32 / max_strings as f32).max(4.0)
+                } else {
+                    0.0
+                };
+                let ih = if images > 0 {
+                    (138.0 * images as f32 / max_images as f32).max(4.0)
+                } else {
+                    0.0
+                };
+                let mut col = gpui::div()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .items_center()
+                    .flex_1()
+                    .min_w(px(4.))
+                    .h_full();
+                if sh > 0.0 || ih > 0.0 {
+                    let mut pair = gpui::div()
+                        .flex()
+                        .items_end()
+                        .justify_center()
+                        .gap(px(2.))
+                        .w_full();
+                    if sh > 0.0 {
+                        pair = pair.child(
+                            gpui::div()
+                                .w(px(6.))
+                                .h(px(sh))
+                                .rounded_sm()
+                                .bg(rgb(accent())),
+                        );
+                    }
+                    if ih > 0.0 {
+                        pair = pair.child(
+                            gpui::div()
+                                .w(px(6.))
+                                .h(px(ih))
+                                .rounded_sm()
+                                .bg(rgb(green())),
+                        );
+                    }
+                    col = col.child(pair);
+                }
+                bars = bars.child(col);
+            }
+            activity_chart = activity_chart.child(bars).child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child(first_bucket_label.clone()),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child(mid_bucket_label.clone()),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child(last_bucket_label.clone()),
+                    ),
+            );
+        }
+
+        let mut token_chart = gpui::div()
+            .id("analytics-token-chart")
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .flex_1()
+            .min_w(px(380.))
+            .p(px(20.))
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_lg()
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(section_label("TOKEN USAGE"))
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(text_faint()))
+                                    .child(format!(
+                                        "{} total tokens",
+                                        format_count(report.totals.total_tokens())
+                                    )),
+                            ),
+                    )
+                    .child(gpui::div().flex_1())
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                gpui::div()
+                                    .w(px(8.))
+                                    .h(px(8.))
+                                    .rounded_full()
+                                    .bg(rgb(accent())),
+                            )
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(text_secondary()))
+                                    .child("Input"),
+                            )
+                            .child(gpui::div().w(px(10.)))
+                            .child(
+                                gpui::div()
+                                    .w(px(8.))
+                                    .h(px(8.))
+                                    .rounded_full()
+                                    .bg(rgb(green())),
+                            )
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(text_secondary()))
+                                    .child("Output"),
+                            ),
+                    ),
+            );
+        if report.totals.events == 0 {
+            token_chart = token_chart.child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(190.))
+                    .text_sm()
+                    .text_color(rgb(text_faint()))
+                    .child("No token usage in this period."),
+            );
+        } else {
+            let mut bars = gpui::div()
+                .flex()
+                .items_end()
+                .gap(px(3.))
+                .w_full()
+                .h(px(158.))
+                .border_b_1()
+                .border_color(rgb(border_soft()));
+            for bucket in &report.buckets {
+                let (in_t, out_t) = match token_filter {
+                    TokenFilter::Both => (
+                        bucket.totals.input_tokens(),
+                        bucket.totals.output_tokens(),
+                    ),
+                    TokenFilter::Input => (bucket.totals.input_tokens(), 0),
+                    TokenFilter::Output => (0, bucket.totals.output_tokens()),
+                };
+                let total_t = in_t.saturating_add(out_t);
+                let total_h = if total_t > 0 {
+                    (138.0 * total_t as f32 / max_tokens as f32).max(4.0)
+                } else {
+                    2.0
+                };
+                let in_h = if total_t > 0 {
+                    total_h * in_t as f32 / total_t as f32
+                } else {
+                    0.0
+                };
+                let out_h = (total_h - in_h).max(0.0);
+                let mut bar = gpui::div()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .w(px(14.))
+                    .h(px(total_h))
+                    .rounded_sm()
+                    .overflow_hidden()
+                    .bg(rgb(if total_t > 0 {
+                        accent()
+                    } else {
+                        border_soft()
+                    }));
+                if total_t > 0 {
+                    if out_h > 0.0 {
+                        bar = bar.child(
+                            gpui::div()
+                                .w(px(14.))
+                                .h(px(out_h))
+                                .bg(rgb(green())),
+                        );
+                    }
+                    if in_h > 0.0 {
+                        bar = bar.child(
+                            gpui::div()
+                                .w(px(14.))
+                                .h(px(in_h))
+                                .bg(rgb(accent())),
+                        );
+                    }
+                }
+                bars = bars.child(
+                    gpui::div()
+                        .flex()
+                        .flex_col()
+                        .justify_end()
+                        .items_center()
+                        .flex_1()
+                        .min_w(px(4.))
+                        .h_full()
+                        .child(bar),
+                );
+            }
+            token_chart = token_chart.child(bars).child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child(first_bucket_label.clone()),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child(mid_bucket_label.clone()),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child(last_bucket_label.clone()),
+                    ),
+            );
+        }
+
+        let charts_row = gpui::div()
+            .flex()
+            .flex_wrap()
+            .gap(px(16.))
+            .w_full()
+            .child(activity_chart)
+            .child(token_chart);
+        page = page.child(charts_row);
+
+        // Active period details table
+        let mut activity_card = gpui::div()
+            .id("analytics-activity")
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .p(px(20.))
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_lg()
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(section_label("ACTIVITY DETAILS"))
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(text_faint()))
+                                    .child(format!(
+                                        "{} active period(s) of {}",
+                                        active_buckets.len(),
+                                        report.buckets.len()
+                                    )),
+                            ),
+                    )
+                    .child(gpui::div().flex_1())
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child("Empty periods are shown only in the charts"),
+                    ),
+            );
+        if active_buckets.is_empty() {
+            activity_card = activity_card.child(
+                gpui::div()
+                    .py(px(8.))
+                    .text_sm()
+                    .text_color(rgb(text_faint()))
+                    .child("No recorded activity in this period."),
+            );
+        } else {
+            activity_card = activity_card.child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(10.))
+                    .pb(px(8.))
+                    .border_b_1()
+                    .border_color(rgb(border_soft()))
+                    .child(gpui::div().w(px(150.)).text_xs().text_color(rgb(text_faint())).child("TIME"))
+                    .child(gpui::div().w(px(76.)).text_xs().text_color(rgb(text_faint())).child("STRINGS"))
+                    .child(gpui::div().w(px(76.)).text_xs().text_color(rgb(text_faint())).child("IMAGES"))
+                    .child(gpui::div().flex_1().text_xs().text_color(rgb(text_faint())).child("TOKENS")),
+            );
+            for bucket in &active_buckets {
+                let strings = bucket.totals.strings;
+                let images = bucket.totals.images;
+                let (in_t, out_t) = match token_filter {
+                    TokenFilter::Both => (
+                        bucket.totals.input_tokens(),
+                        bucket.totals.output_tokens(),
+                    ),
+                    TokenFilter::Input => (bucket.totals.input_tokens(), 0),
+                    TokenFilter::Output => (0, bucket.totals.output_tokens()),
+                };
+                let total_t = in_t.saturating_add(out_t);
+                let bar_total = 140.0 * total_t as f32 / max_tokens as f32;
+                let bar_in = if total_t > 0 {
+                    bar_total * in_t as f32 / total_t as f32
+                } else {
+                    0.0
+                };
+                let bar_out = (bar_total - bar_in).max(0.0);
+                let mut token_text = gpui::div().flex().items_center().gap(px(10.));
+                if matches!(token_filter, TokenFilter::Both | TokenFilter::Input) {
+                    token_text = token_text.child(
+                        gpui::div()
+                            .text_sm()
+                            .text_color(rgb(accent()))
+                            .child(format!("in {}", format_token_count(in_t))),
+                    );
+                }
+                if matches!(token_filter, TokenFilter::Both | TokenFilter::Output) {
+                    token_text = token_text.child(
+                        gpui::div()
+                            .text_sm()
+                            .text_color(rgb(green()))
+                            .child(format!("out {}", format_token_count(out_t))),
+                    );
+                }
+                let mut token_bar = gpui::div()
+                    .flex()
+                    .h(px(5.))
+                    .w(px(140.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(rgb(surface_alt()));
+                if bar_in > 0.0 {
+                    token_bar = token_bar.child(
+                        gpui::div()
+                            .h(px(5.))
+                            .w(px(bar_in))
+                            .bg(rgb(accent())),
+                    );
+                }
+                if bar_out > 0.0 {
+                    token_bar = token_bar.child(
+                        gpui::div()
+                            .h(px(5.))
+                            .w(px(bar_out))
+                            .bg(rgb(green())),
+                    );
+                }
+                activity_card = activity_card.child(
+                    gpui::div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(10.))
+                        .py(px(10.))
+                        .rounded_md()
+                        .border_b_1()
+                        .border_color(rgb(border_soft()))
+                        .hover(|s| s.bg(rgb(surface_alt())))
+                        .child(
+                            gpui::div()
+                                .w(px(150.))
+                                .text_sm()
+                                .text_color(rgb(text_secondary()))
+                                .child(bucket.label.clone()),
+                        )
+                        .child(
+                            gpui::div()
+                                .w(px(76.))
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(text_primary()))
+                                .child(format_count(strings)),
+                        )
+                        .child(
+                            gpui::div()
+                                .w(px(76.))
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(text_primary()))
+                                .child(format_count(images)),
+                        )
+                        .child(
+                            gpui::div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .flex_1()
+                                .min_w_0()
+                                .child(token_text)
+                                .child(token_bar),
+                        ),
+                );
+            }
+        }
+        page = page.child(activity_card);
+
+        // Projects table
+        let mut projects_card = gpui::div()
+            .id("analytics-projects")
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .p(px(20.))
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_lg()
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(section_label("PROJECTS"))
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(text_faint()))
+                                    .child("Click a project row to filter all analytics"),
+                            ),
+                    )
+                    .child(gpui::div().flex_1())
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child(format!(
+                                "{} project(s) active in this period",
+                                period_projects.len()
+                            )),
+                    ),
+            );
+        if period_projects.is_empty() {
+            projects_card = projects_card.child(
+                gpui::div()
+                    .py(px(8.))
+                    .text_sm()
+                    .text_color(rgb(text_faint()))
+                    .child("No project activity in this period."),
+            );
+        } else {
+            projects_card = projects_card.child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(10.))
+                    .pb(px(8.))
+                    .border_b_1()
+                    .border_color(rgb(border_soft()))
+                    .child(gpui::div().flex_1().text_xs().text_color(rgb(text_faint())).child("PROJECT"))
+                    .child(gpui::div().w(px(120.)).text_xs().text_color(rgb(text_faint())).child("LAST ACTIVE"))
+                    .child(gpui::div().w(px(80.)).text_xs().text_color(rgb(text_faint())).child("STRINGS"))
+                    .child(gpui::div().w(px(76.)).text_xs().text_color(rgb(text_faint())).child("IMAGES"))
+                    .child(gpui::div().w(px(190.)).text_xs().text_color(rgb(text_faint())).child("TOKENS")),
+            );
+            for (pi, project) in period_projects.iter().enumerate() {
+                let selected = selected_project.as_deref() == Some(project.project_id.as_str());
+                let pid = project.project_id.clone();
+                let mut name_col = gpui::div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        gpui::div()
+                            .text_sm()
+                            .text_color(rgb(text_primary()))
+                            .child(if project.project_name.trim().is_empty() {
+                                "No project".to_string()
+                            } else {
+                                project.project_name.clone()
+                            }),
+                    );
+                if !project.project_path.trim().is_empty()
+                    && project.project_path != project.project_name
+                {
+                    name_col = name_col.child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .truncate()
+                            .child(project.project_path.clone()),
+                    );
+                }
+                let mut token_cell = gpui::div()
+                    .w(px(190.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(accent()))
+                            .child(format!("in {}", format_token_count(project.totals.input_tokens()))),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(green()))
+                            .child(format!("out {}", format_token_count(project.totals.output_tokens()))),
+                    );
+                if project.totals.tokens_estimated {
+                    token_cell = token_cell.child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child("est."),
+                    );
+                }
+                projects_card = projects_card.child(
+                    gpui::div()
+                        .id(("analytics-project-row", pi))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(10.))
+                        .py(px(10.))
+                        .rounded_md()
+                        .bg(if selected {
+                            rgb(surface_alt())
+                        } else {
+                            rgb(surface())
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            rgb(accent())
+                        } else {
+                            rgb(surface())
+                        })
+                        .hover(|s| s.bg(rgb(surface_alt())))
+                        .on_click(cx.listener(
+                            move |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                state.analytics_project_filter =
+                                    if state.analytics_project_filter.as_deref()
+                                        == Some(pid.as_str())
+                                    {
+                                        None
+                                    } else {
+                                        Some(pid.clone())
+                                    };
+                                cx.notify();
+                            },
+                        ))
+                        .child(name_col)
+                        .child(
+                            gpui::div()
+                                .w(px(120.))
+                                .text_xs()
+                                .text_color(rgb(text_secondary()))
+                                .child(format_relative_ts(project.last_ts)),
+                        )
+                        .child(
+                            gpui::div()
+                                .w(px(80.))
+                                .text_sm()
+                                .text_color(rgb(text_primary()))
+                                .child(format_count(project.totals.strings)),
+                        )
+                        .child(
+                            gpui::div()
+                                .w(px(76.))
+                                .text_sm()
+                                .text_color(rgb(text_primary()))
+                                .child(format_count(project.totals.images)),
+                        )
+                        .child(token_cell),
+                );
+            }
+        }
+        page = page.child(projects_card);
+
+        // Models & providers table
+        let mut models_card = gpui::div()
+            .id("analytics-models")
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .w_full()
+            .p(px(20.))
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_lg()
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(section_label("MODELS & PROVIDERS"))
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(text_faint()))
+                                    .child("Token usage by provider and model"),
+                            ),
+                    )
+                    .child(gpui::div().flex_1())
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child(format!("{} model(s)", report.models.len())),
+                    ),
+            );
+        if report.models.is_empty() {
+            models_card = models_card.child(
+                gpui::div()
+                    .py(px(8.))
+                    .text_sm()
+                    .text_color(rgb(text_faint()))
+                    .child("No model usage recorded in this period."),
+            );
+        } else {
+            models_card = models_card.child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(10.))
+                    .pb(px(8.))
+                    .border_b_1()
+                    .border_color(rgb(border_soft()))
+                    .child(gpui::div().w(px(92.)).text_xs().text_color(rgb(text_faint())).child("PROVIDER"))
+                    .child(gpui::div().flex_1().text_xs().text_color(rgb(text_faint())).child("MODEL"))
+                    .child(gpui::div().w(px(72.)).text_xs().text_color(rgb(text_faint())).child("STRINGS"))
+                    .child(gpui::div().w(px(64.)).text_xs().text_color(rgb(text_faint())).child("IMAGES"))
+                    .child(gpui::div().w(px(210.)).text_xs().text_color(rgb(text_faint())).child("TOKENS"))
+                    .child(gpui::div().w(px(64.)).text_xs().text_color(rgb(text_faint())).child("EVENTS"))
+                    .child(gpui::div().w(px(104.)).text_xs().text_color(rgb(text_faint())).child("LAST ACTIVE")),
+            );
+            for model in &report.models {
+                let total_tokens = model.totals.total_tokens();
+                let in_t = model.totals.input_tokens();
+                let out_t = model.totals.output_tokens();
+                let bar_total = 150.0 * total_tokens as f32 / max_model_tokens as f32;
+                let bar_in = if total_tokens > 0 {
+                    bar_total * in_t as f32 / total_tokens as f32
+                } else {
+                    0.0
+                };
+                let bar_out = (bar_total - bar_in).max(0.0);
+                let mut token_cell = gpui::div()
+                    .w(px(210.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(accent()))
+                                    .child(format!("in {}", format_token_count(in_t))),
+                            )
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(green()))
+                                    .child(format!("out {}", format_token_count(out_t))),
+                            ),
+                    );
+                let mut token_bar = gpui::div()
+                    .flex()
+                    .h(px(5.))
+                    .w(px(150.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(rgb(surface_alt()));
+                if bar_in > 0.0 {
+                    token_bar = token_bar.child(
+                        gpui::div()
+                            .h(px(5.))
+                            .w(px(bar_in))
+                            .bg(rgb(accent())),
+                    );
+                }
+                if bar_out > 0.0 {
+                    token_bar = token_bar.child(
+                        gpui::div()
+                            .h(px(5.))
+                            .w(px(bar_out))
+                            .bg(rgb(green())),
+                    );
+                }
+                token_cell = token_cell.child(token_bar);
+                models_card = models_card.child(
+                    gpui::div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(10.))
+                        .py(px(10.))
+                        .rounded_md()
+                        .border_b_1()
+                        .border_color(rgb(border_soft()))
+                        .hover(|s| s.bg(rgb(surface_alt())))
+                        .child(
+                            gpui::div()
+                                .w(px(92.))
+                                .px(px(6.))
+                                .py(px(3.))
+                                .rounded_sm()
+                                .bg(rgb(surface_alt()))
+                                .text_xs()
+                                .text_color(rgb(text_secondary()))
+                                .child(analytics_provider_label(&model.provider)),
+                        )
+                        .child(
+                            gpui::div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .text_color(rgb(text_primary()))
+                                .child(model.model.clone()),
+                        )
+                        .child(
+                            gpui::div()
+                                .w(px(72.))
+                                .text_sm()
+                                .text_color(rgb(text_primary()))
+                                .child(format_count(model.totals.strings)),
+                        )
+                        .child(
+                            gpui::div()
+                                .w(px(64.))
+                                .text_sm()
+                                .text_color(rgb(text_primary()))
+                                .child(format_count(model.totals.images)),
+                        )
+                        .child(token_cell)
+                        .child(
+                            gpui::div()
+                                .w(px(64.))
+                                .text_sm()
+                                .text_color(rgb(text_secondary()))
+                                .child(format_count(model.totals.events)),
+                        )
+                        .child(
+                            gpui::div()
+                                .w(px(104.))
+                                .text_xs()
+                                .text_color(rgb(text_secondary()))
+                                .child(format_relative_ts(model.last_ts)),
+                        ),
+                );
+            }
+        }
+        if !report.operations.is_empty() {
+            let mut ops = gpui::div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .flex_wrap()
+                .pt(px(6.))
+                .child(
+                    gpui::div()
+                        .text_xs()
+                        .text_color(rgb(text_faint()))
+                        .child("BY ACTIVITY"),
+                );
+            for op in &report.operations {
+                ops = ops.child(
+                    gpui::div()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded_sm()
+                        .bg(rgb(surface_alt()))
+                        .text_xs()
+                        .text_color(rgb(text_secondary()))
+                        .child(format!(
+                            "{} · {} events · {} strings",
+                            analytics_operation_label(&op.operation),
+                            format_count(op.totals.events),
+                            format_count(op.totals.strings),
+                        )),
+                );
+            }
+            models_card = models_card.child(ops);
+        }
+        if report.totals.tokens_estimated {
+            models_card = models_card.child(
+                gpui::div()
+                    .text_xs()
+                    .text_color(rgb(text_faint()))
+                    .child("Some token counts come from OpenCode stateless requests and are estimates. Ollama and OCR session token counts are exact."),
+            );
+        }
+        page = page.child(models_card);
+
+        page
+    }
+
     /// Cheats page: sidebar with Add game + search + remembered game history,
     /// main panel with detected engine, installable cheats, and a Save Editor
     /// hop when the game folder contains a save file.
@@ -8765,8 +10739,11 @@ impl AppState {
                                 .justify_center()
                                 .rounded_lg()
                                 .bg(rgb(surface_alt()))
-                                .text_lg()
-                                .child("🎮"),
+                                .child(
+                                    gpui::img("assets/svgs/cheats.svg@28")
+                                        .w(px(26.))
+                                        .h(px(26.)),
+                                ),
                         )
                         .child(
                             gpui::div()
@@ -9057,10 +11034,10 @@ impl AppState {
                     },
                 ));
                 row = row.child(
-                    gpui::div()
-                        .text_sm()
-                        .text_color(rgb(text_faint()))
-                        .child("🎮"),
+                    gpui::img("assets/svgs/cheats.svg@18")
+                        .w(px(16.))
+                        .h(px(16.))
+                        .flex_shrink_0(),
                 );
                 row = row.child(save_row_key_canvas(
                     &name,
@@ -9449,6 +11426,7 @@ impl AppState {
                 let selected_locale = selected_entry.as_ref().and_then(|e| e.locale.clone());
                 let online = selected_entry.as_ref().map(|e| e.online).unwrap_or(false);
                 let raw = selected_entry.as_ref().map(|e| e.raw).unwrap_or(false);
+                let bwrap_available = self.bwrap_available;
                 let selected_process = self
                     .cheat_game_process
                     .as_ref()
@@ -9463,6 +11441,8 @@ impl AppState {
                 let locale_label = cheat_locale_label(selected_locale.as_deref());
                 let mode_label = if raw {
                     "Raw (no sandbox)"
+                } else if !bwrap_available {
+                    "Sandbox unavailable (Bubblewrap not found)"
                 } else if online {
                     "Online sandbox"
                 } else {
@@ -10278,7 +12258,27 @@ impl AppState {
                         );
                     launch_card = launch_card.child(prefix_col);
 
-                    // Sandbox toggles.
+                    // Sandbox toggles. Missing Bubblewrap disables sandbox/offline
+                    // choices and labels them with the reason; Raw stays usable.
+                    let can_sandbox = bwrap_available;
+                    let network_label = if !can_sandbox {
+                        if online {
+                            "Network: Online sandbox (disabled: Bubblewrap not found)"
+                        } else {
+                            "Network: Offline sandbox (disabled: Bubblewrap not found)"
+                        }
+                    } else if online {
+                        "Network: Online (sandbox allows network)"
+                    } else {
+                        "Network: Offline sandbox"
+                    };
+                    let mode_toggle_label = if raw {
+                        "Mode: Raw (no bubblewrap)"
+                    } else if !can_sandbox {
+                        "Mode: Bubblewrap sandbox (disabled: Bubblewrap not found)"
+                    } else {
+                        "Mode: Bubblewrap sandbox"
+                    };
                     launch_card = launch_card.child(
                         gpui::div()
                             .flex()
@@ -10298,22 +12298,36 @@ impl AppState {
                                     .border_1()
                                     .border_color(rgb(if online { accent() } else { border() }))
                                     .text_xs()
-                                    .text_color(rgb(text_secondary()))
+                                    .text_color(rgb(if can_sandbox {
+                                        text_secondary()
+                                    } else {
+                                        text_faint()
+                                    }))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(border())))
+                                    .hover(move |s| {
+                                        if can_sandbox {
+                                            s.bg(rgb(border()))
+                                        } else {
+                                            s
+                                        }
+                                    })
                                     .on_click(cx.listener(
                                         move |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                            if !can_sandbox {
+                                                state.toast(
+                                                    ToastKind::Info,
+                                                    "Disabled: Bubblewrap not found — install bubblewrap to use sandboxed/offline launch.",
+                                                    cx,
+                                                );
+                                                return;
+                                            }
                                             let value = !online;
                                             state.update_selected_cheat_game(cx, |entry| {
                                                 entry.online = value;
                                             });
                                         },
                                     ))
-                                    .child(if online {
-                                        "Network: Online (sandbox allows network)"
-                                    } else {
-                                        "Network: Offline sandbox"
-                                    }),
+                                    .child(network_label),
                             )
                             .child(
                                 gpui::div()
@@ -10328,24 +12342,75 @@ impl AppState {
                                     .border_1()
                                     .border_color(rgb(if raw { accent() } else { border() }))
                                     .text_xs()
-                                    .text_color(rgb(text_secondary()))
+                                    .text_color(rgb(if raw || can_sandbox {
+                                        text_secondary()
+                                    } else {
+                                        text_faint()
+                                    }))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(border())))
+                                    .hover(move |s| s.bg(rgb(border())))
                                     .on_click(cx.listener(
                                         move |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                            if !can_sandbox {
+                                                if !raw {
+                                                    state.update_selected_cheat_game(cx, |entry| {
+                                                        entry.raw = true;
+                                                    });
+                                                    state.toast(
+                                                        ToastKind::Info,
+                                                        "Bubblewrap not found — switched to Raw (no sandbox). Offline/sandbox launch is disabled.",
+                                                        cx,
+                                                    );
+                                                }
+                                                return;
+                                            }
                                             let value = !raw;
                                             state.update_selected_cheat_game(cx, |entry| {
                                                 entry.raw = value;
                                             });
                                         },
                                     ))
-                                    .child(if raw {
-                                        "Mode: Raw (no bubblewrap)"
-                                    } else {
-                                        "Mode: Bubblewrap sandbox"
-                                    }),
+                                    .child(mode_toggle_label),
                             ),
                     );
+                    if !bwrap_available {
+                        launch_card = launch_card.child(
+                            gpui::div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_wrap()
+                                .w_full()
+                                .child(
+                                    gpui::div()
+                                        .text_xs()
+                                        .text_color(rgb(if raw { text_faint() } else { yellow() }))
+                                        .child(
+                                            "Sandbox/offline launch disabled: Bubblewrap not found. Raw launch is available.",
+                                        ),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .id("cheats-open-system-check")
+                                        .px_2()
+                                        .py(px(4.))
+                                        .rounded_md()
+                                        .bg(rgb(surface_alt()))
+                                        .border_1()
+                                        .border_color(rgb(border()))
+                                        .text_xs()
+                                        .text_color(rgb(accent()))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(border())))
+                                        .on_click(cx.listener(
+                                            |state: &mut Self, _ev, _w, cx| {
+                                                state.open_system_checks(cx);
+                                            },
+                                        ))
+                                        .child("Open System Check"),
+                                ),
+                        );
+                    }
                     // Bubblewrap sandbox option toggles.
                     let bwrap_rows: [(&'static str, &'static str, &'static str); 9] = [
                         (
@@ -10411,8 +12476,16 @@ impl AppState {
                                 .pb_1()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(rgb(text_faint()))
-                                .child("BUBBLEWRAP OPTIONS"),
+                                .text_color(rgb(if bwrap_available {
+                                    text_faint()
+                                } else {
+                                    red()
+                                }))
+                                .child(if bwrap_available {
+                                    "BUBBLEWRAP OPTIONS"
+                                } else {
+                                    "BUBBLEWRAP OPTIONS (disabled: Bubblewrap not found)"
+                                }),
                         );
                     for (key, label, tip) in bwrap_rows {
                         let active = match key {
@@ -10561,10 +12634,9 @@ impl AppState {
                             .border_color(rgb(border()))
                             .rounded_lg()
                             .child(
-                                gpui::div()
-                                    .text_xl()
-                                    .text_color(rgb(text_faint()))
-                                    .child("🎮"),
+                                gpui::img("assets/svgs/cheats.svg@40")
+                                    .w(px(40.))
+                                    .h(px(40.)),
                             )
                             .child(
                                 gpui::div()
@@ -10744,10 +12816,9 @@ impl AppState {
                     .border_color(rgb(border()))
                     .rounded_lg()
                     .child(
-                        gpui::div()
-                            .text_2xl()
-                            .text_color(rgb(text_faint()))
-                            .child("🎮"),
+                        gpui::img("assets/svgs/cheats.svg@56")
+                            .w(px(56.))
+                            .h(px(56.)),
                     )
                     .child(
                         gpui::div()
@@ -12357,6 +14428,11 @@ impl AppState {
 
         let path_str = root.to_string_lossy().into_owned();
         let engine = engine_id.label().to_string();
+        let encryption = if engine_id == EngineId::Kirikiri {
+            mima_core::detect_kirikiri_encryption(&root)
+        } else {
+            None
+        };
         let source = draft.source_lang.clone();
         let target = draft.target_lang.clone();
         let style = if draft.style == "default" {
@@ -12369,6 +14445,7 @@ impl AppState {
             Some(existing) => {
                 existing.name = name;
                 existing.engine = engine;
+                existing.encryption = encryption;
                 existing.source_lang = Some(source);
                 existing.target_lang = Some(target);
                 existing.style = style;
@@ -12378,6 +14455,7 @@ impl AppState {
                 name,
                 path: path_str,
                 engine,
+                encryption,
                 strings: 0,
                 translated: 0,
                 source_lang: Some(source),
@@ -12457,6 +14535,7 @@ impl AppState {
     fn record_project(&mut self) {
         let Some(path) = self.game_path.clone() else { return };
         let Some(table) = self.table.as_ref() else { return };
+        let encryption = table.encryption.clone();
         let translated = table
             .strings
             .iter()
@@ -12474,6 +14553,7 @@ impl AppState {
                     existing.name = name;
                 }
                 existing.engine = self.engine_label.clone();
+                existing.encryption = encryption;
                 existing.strings = table.strings.len();
                 existing.translated = translated;
             }
@@ -12482,6 +14562,7 @@ impl AppState {
                 name,
                 path,
                 engine: self.engine_label.clone(),
+                encryption,
                 strings: table.strings.len(),
                 translated,
                 source_lang: None,
@@ -12502,6 +14583,9 @@ impl AppState {
             self.show_projects = !self.show_projects;
         } else {
             self.active_nav = page;
+            if page == NavPage::Analytics {
+                self.analytics_events = mima_core::analytics::load_analytics_events();
+            }
             if page == NavPage::Settings && matches!(self.models_status, ModelsStatus::NotLoaded)
             {
                 self.fetch_models(cx);
@@ -12559,40 +14643,148 @@ impl AppState {
         .detach();
     }
 
-    /// Background poll of Ollama reachability (footer dot), every 10s.
+    /// Change the single active AI provider. Only the selected backend is
+    /// contacted and used by translation/OCR/explanation jobs.
+    fn set_provider(&mut self, provider: AiProvider, cx: &mut gpui::Context<Self>) {
+        if self.settings.provider == provider {
+            return;
+        }
+        self.settings.provider = provider;
+        save_settings(&self.settings);
+        self.models.clear();
+        self.models_status = ModelsStatus::NotLoaded;
+        self.ai_usage = None;
+        self.ai_usage_status = ModelsStatus::NotLoaded;
+        self.ollama_ok = None;
+        self.log(format!("AI provider set to {}", provider.label()));
+        self.fetch_models(cx);
+        cx.notify();
+    }
+
+    /// Save OpenCode server URL/password, then re-test and reload its models.
+    fn apply_opencode_settings(&mut self, cx: &mut gpui::Context<Self>) {
+        let url = self.opencode_url_input.trim().trim_end_matches('/').to_string();
+        if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
+            self.toast(
+                ToastKind::Error,
+                "OpenCode server URL must start with http:// or https://",
+                cx,
+            );
+            return;
+        }
+        let password = self.opencode_password_input.trim().to_string();
+        self.settings.opencode_url = url.clone();
+        self.settings.opencode_password = password.clone();
+        self.opencode_url_input = url;
+        self.opencode_url_edit.reset(&self.opencode_url_input);
+        self.opencode_password_input = password;
+        self.opencode_password_edit.reset(&self.opencode_password_input);
+        save_settings(&self.settings);
+        self.ollama_ok = None;
+        self.models_status = ModelsStatus::NotLoaded;
+        self.models.clear();
+        self.ai_usage = None;
+        self.ai_usage_status = ModelsStatus::NotLoaded;
+        self.log("OpenCode connection settings saved");
+        if self.settings.provider == AiProvider::OpenCode {
+            self.fetch_models(cx);
+        }
+        cx.notify();
+    }
+
+    /// Clear OpenCode URL/password so the local OpenCode service file is used.
+    fn reset_opencode_local_service(&mut self, cx: &mut gpui::Context<Self>) {
+        self.opencode_url_input.clear();
+        self.opencode_url_edit.reset(&self.opencode_url_input);
+        self.opencode_password_input.clear();
+        self.opencode_password_edit.reset(&self.opencode_password_input);
+        self.apply_opencode_settings(cx);
+    }
+
+    /// Save Claude API base URL and API key, then re-test and reload models.
+    fn apply_claude_settings(&mut self, cx: &mut gpui::Context<Self>) {
+        let raw_url = self.claude_url_input.trim().trim_end_matches('/').to_string();
+        let url = if raw_url.is_empty() {
+            "https://api.anthropic.com".to_string()
+        } else {
+            raw_url
+        };
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            self.toast(
+                ToastKind::Error,
+                "Claude API base URL must start with http:// or https://",
+                cx,
+            );
+            return;
+        }
+        let key = self.claude_api_key_input.trim().to_string();
+        self.settings.claude_url = url.clone();
+        self.settings.claude_api_key = key.clone();
+        self.claude_url_input = url;
+        self.claude_url_edit.reset(&self.claude_url_input);
+        self.claude_api_key_input = key;
+        self.claude_api_key_edit.reset(&self.claude_api_key_input);
+        save_settings(&self.settings);
+        self.ollama_ok = None;
+        self.models_status = ModelsStatus::NotLoaded;
+        self.models.clear();
+        self.ai_usage = None;
+        self.ai_usage_status = ModelsStatus::NotLoaded;
+        self.log("Claude connection settings saved");
+        if self.settings.provider == AiProvider::Claude {
+            self.fetch_models(cx);
+        }
+        cx.notify();
+    }
+
+    /// Reset Claude API base URL to the official Anthropic endpoint.
+    fn reset_claude_url(&mut self, cx: &mut gpui::Context<Self>) {
+        self.claude_url_input = "https://api.anthropic.com".into();
+        self.claude_url_edit.reset(&self.claude_url_input);
+        self.apply_claude_settings(cx);
+    }
+
+    /// Background poll of the active AI provider (footer dot), every 10s.
     fn start_ollama_watch(&mut self, cx: &mut gpui::Context<Self>) {
         cx.spawn(|this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let mut cx = cx.clone();
             async move {
                 loop {
-                    let Ok(host) =
-                        this.read_with(&cx, |state: &AppState, _| state.settings.url())
-                    else {
+                    let Ok(config) = this.read_with(&cx, |state: &AppState, _| {
+                        state.settings.provider_config()
+                    }) else {
                         break;
                     };
-                    let tags = cx
-                        .background_spawn(async move { ollama_tags(&host) })
+                    let ping = cx
+                        .background_spawn(async move { config.health() })
                         .await;
                     let _ = this.update(&mut cx, |state: &mut Self, cx| {
                         let mut changed = false;
-                        match tags {
-                            Ok(names) => {
+                        match ping {
+                            Ok(_) => {
                                 if state.ollama_ok != Some(true) {
                                     state.ollama_ok = Some(true);
                                     changed = true;
-                                }
-                                if state.models != names {
-                                    state.models = names;
-                                    state.models_status = ModelsStatus::Loaded;
-                                    changed = true;
+                                    // Refresh the model list once on reconnect
+                                    // (or on first connect). Model listing can
+                                    // be slow, so it is not part of the 10s poll.
+                                    if matches!(
+                                        state.models_status,
+                                        ModelsStatus::NotLoaded | ModelsStatus::Error(_)
+                                    ) {
+                                        state.fetch_models(cx);
+                                    }
                                 }
                             }
                             Err(e) => {
                                 if state.ollama_ok != Some(false) {
                                     state.ollama_ok = Some(false);
+                                    if !matches!(state.models_status, ModelsStatus::Loading) {
+                                        state.models_status =
+                                            ModelsStatus::Error(e.to_string());
+                                    }
                                     changed = true;
                                 }
-                                state.models_status = ModelsStatus::Error(e.to_string());
                             }
                         }
                         if changed {
@@ -12608,14 +14800,14 @@ impl AppState {
         .detach();
     }
 
-    /// Immediate one-shot Ollama check (footer badge click).
+    /// Immediate one-shot provider check (footer badge click).
     fn check_ollama_once(&mut self, cx: &mut gpui::Context<Self>) {
-        let host = self.settings.url();
+        let config = self.settings.provider_config();
         cx.spawn(|this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let mut cx = cx.clone();
             async move {
                 let ok = cx
-                    .background_spawn(async move { ollama_tags(&host).is_ok() })
+                    .background_spawn(async move { config.health().is_ok() })
                     .await;
                 let _ = this.update(&mut cx, |state: &mut Self, cx| {
                     state.ollama_ok = Some(ok);
@@ -12626,26 +14818,112 @@ impl AppState {
         .detach();
     }
 
-    /// Fetch installed model names from Ollama on a background thread.
-    fn fetch_models(&mut self, cx: &mut gpui::Context<Self>) {
-        self.models_status = ModelsStatus::Loading;
-        let host = self.settings.url();
-
+    /// Run local tool/configuration checks plus a health check for the active
+    /// AI provider. Used by Settings → System Check and the Cheats warning.
+    fn run_system_checks(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.system_checks_loading {
+            return;
+        }
+        self.system_checks_loading = true;
+        let provider = self.settings.provider_config();
         cx.spawn(|this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let mut cx = cx.clone();
             async move {
-                let result = cx.background_spawn(async move { ollama_tags(&host) }).await;
+                let items = cx
+                    .background_spawn(async move {
+                        mima_core::system_check::run_all_checks(&provider)
+                    })
+                    .await;
+                let _ = this.update(&mut cx, |state: &mut Self, cx| {
+                    state.bwrap_available = items
+                        .iter()
+                        .find(|i| i.id == "bwrap")
+                        .map(|i| i.is_ok())
+                        .unwrap_or(false);
+                    state.system_checks = items;
+                    state.system_checks_loaded = true;
+                    state.system_checks_loading = false;
+                    state.system_checks_at_ms = mima_core::analytics::now_ms();
+                    state.log("System check completed");
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Jump directly to Settings → System Check and refresh it.
+    fn open_system_checks(&mut self, cx: &mut gpui::Context<Self>) {
+        self.active_nav = NavPage::Settings;
+        self.settings_tab = SettingsTab::Checks;
+        self.run_system_checks(cx);
+        cx.notify();
+    }
+
+    /// Fetch model names for the active provider on a background thread.
+    fn fetch_models(&mut self, cx: &mut gpui::Context<Self>) {
+        self.models_status = ModelsStatus::Loading;
+        self.models_scroll = gpui::UniformListScrollHandle::new();
+        let config = self.settings.provider_config();
+        let provider_kind = config.provider;
+        let label = config.provider.label();
+
+        cx.spawn(move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let result = cx
+                    .background_spawn(async move { config.list_models() })
+                    .await;
                 let _ = this.update(&mut cx, |state: &mut Self, cx| {
                     match result {
-                        Ok(names) => {
-                            state.models = names;
+                        Ok(models) => {
+                            state.models = models;
                             state.models_status = ModelsStatus::Loaded;
-                            state.log("Ollama connection OK");
+                            state.ollama_ok = Some(true);
+                            state.log(format!("{label} connection OK"));
                         }
                         Err(e) => {
                             state.models = Vec::new();
                             state.models_status = ModelsStatus::Error(format!("{e}"));
-                            state.log(format!("Ollama unreachable: {e}"));
+                            state.ollama_ok = Some(false);
+                            state.log(format!("{label} unreachable: {e}"));
+                        }
+                    }
+                    if provider_kind == AiProvider::OpenCode {
+                        state.fetch_usage(cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Fetch OpenCode usage/limits (Go plan meters and local session token
+    /// totals) for the OpenCode provider in Settings.
+    fn fetch_usage(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.settings.provider != AiProvider::OpenCode {
+            self.ai_usage = None;
+            self.ai_usage_status = ModelsStatus::NotLoaded;
+            return;
+        }
+        self.ai_usage_status = ModelsStatus::Loading;
+        let config = self.settings.provider_config();
+        cx.spawn(move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let result = cx
+                    .background_spawn(async move { config.usage() })
+                    .await;
+                let _ = this.update(&mut cx, |state: &mut Self, cx| {
+                    match result {
+                        Ok(usage) => {
+                            state.ai_usage = Some(usage);
+                            state.ai_usage_status = ModelsStatus::Loaded;
+                        }
+                        Err(e) => {
+                            state.ai_usage_status = ModelsStatus::Error(format!("{e}"));
                         }
                     }
                     cx.notify();
@@ -12800,6 +15078,64 @@ impl AppState {
         self.projects.iter().find(|p| &p.path == path)
     }
 
+    /// Local analytics attribution for the currently open project.
+    fn analytics_project_context(&self) -> (String, String, String) {
+        if let Some(entry) = self.current_project_entry() {
+            return (entry.id.clone(), entry.name.clone(), entry.path.clone());
+        }
+        let path = self.game_path.clone().unwrap_or_default();
+        let name = self
+            .table
+            .as_ref()
+            .map(|t| t.game_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                std::path::Path::new(&path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            });
+        (String::new(), name, path)
+    }
+
+    fn record_image_analytics(&self, images: u64) {
+        if images == 0 {
+            return;
+        }
+        let (project_id, project_name, project_path) = self.analytics_project_context();
+        mima_core::analytics::record_analytics_event(mima_core::analytics::AnalyticsEvent {
+            operation: "image_apply".into(),
+            images,
+            project_id,
+            project_name,
+            project_path,
+            provider: self.settings.provider.id().to_string(),
+            model: self.settings.active_model().to_string(),
+            ..Default::default()
+        });
+    }
+
+    fn active_model_lacks_vision(&self) -> bool {
+        if matches!(
+            self.settings.provider,
+            AiProvider::OpenCode | AiProvider::Claude
+        ) {
+            let id = self.settings.active_model();
+            if let Some(model) = self.models.iter().find(|m| m.id == id) {
+                return model.supports_vision == Some(false);
+            }
+        }
+        false
+    }
+
+    fn toast_current_model_no_vision(&mut self, cx: &mut gpui::Context<Self>) {
+        self.toast(
+            ToastKind::Error,
+            "Current model doesn't have vision — choose a vision-capable model in Settings to read images.",
+            cx,
+        );
+    }
+
     fn effective_source_lang(&self) -> String {
         self.current_project_entry()
             .and_then(|p| p.source_lang.clone())
@@ -12818,11 +15154,21 @@ impl AppState {
             .unwrap_or_else(|| self.settings.style.clone())
     }
 
+    /// Cache storage target for this session. Demo sessions always keep
+    /// cache/glossary/backups inside the temporary demo game folder.
+    fn cache_target(&self) -> CacheLocation {
+        if self.demo_mode {
+            CacheLocation::Project
+        } else {
+            self.settings.cache_target()
+        }
+    }
+
     fn cache_path(&self, id: &str) -> Option<PathBuf> {
         prepare_cache_path(
             id,
             self.project_path_for_id(id).as_deref(),
-            self.settings.cache_target(),
+            self.cache_target(),
         )
     }
 
@@ -12869,7 +15215,7 @@ impl AppState {
         prepare_glossary_path(
             id,
             self.project_path_for_id(id).as_deref(),
-            self.settings.cache_target(),
+            self.cache_target(),
         )
     }
 
@@ -12877,12 +15223,40 @@ impl AppState {
         existing_backup_dir(
             id,
             self.project_path_for_id(id).as_deref(),
-            self.settings.cache_target(),
+            self.cache_target(),
         )
+    }
+
+    /// Delete the local analytics history file and reload the Analytics page.
+    fn clear_analytics_data(&mut self, cx: &mut gpui::Context<Self>) {
+        match mima_core::analytics::clear_analytics() {
+            Ok(()) => {
+                self.analytics_events.clear();
+                self.analytics_project_filter = None;
+                self.toast(ToastKind::Info, "Local analytics data cleared", cx);
+                self.log("Local analytics data cleared");
+            }
+            Err(e) => {
+                self.toast(
+                    ToastKind::Error,
+                    format!("Could not clear analytics data: {e}"),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
     }
 
     /// Switch per-project cache storage and migrate the open project now.
     fn set_cache_location(&mut self, location: CacheLocation, cx: &mut gpui::Context<Self>) {
+        if self.demo_mode {
+            self.toast(
+                ToastKind::Info,
+                "Demo mode keeps its cache in the temporary demo folder and removes it on close",
+                cx,
+            );
+            return;
+        }
         if self.settings.cache_target() == location {
             return;
         }
@@ -12933,7 +15307,7 @@ impl AppState {
         if entry.id.is_empty() {
             return false;
         }
-        let location = self.settings.cache_target();
+        let location = self.cache_target();
         for loc in [location, location.other()] {
             if let Some(cache) = cache_path_for(&entry.id, Some(&entry.path), loc) {
                 if mima_core::translation_lock_active(&cache) {
@@ -13431,7 +15805,7 @@ impl AppState {
         self.translate_indices(indices, format!("{file} (full)"), cx);
     }
 
-    /// Translate a specific set of string indices via Ollama.
+    /// Translate a specific set of string indices via the active AI provider.
     fn translate_indices(
         &mut self,
         indices: Vec<usize>,
@@ -13473,16 +15847,32 @@ impl AppState {
             return;
         }
 
-        let host = self.settings.url();
+        let ai = self
+            .settings
+            .provider_config_with_model(model_override.as_deref().unwrap_or(self.settings.active_model()));
+        let provider = ai.provider;
+        let label = provider.label();
+        let endpoint = ai.handler().endpoint;
+        if ai.model.trim().is_empty() {
+            self.toast(
+                ToastKind::Error,
+                format!("Select a {label} model first"),
+                cx,
+            );
+            return;
+        }
 
         // Don't start a run against a host we already know is offline: every
         // batch would fail instantly and the window would look frozen.
         if self.ollama_ok == Some(false) {
+            let hint = match provider {
+                AiProvider::Ollama => "start it with `ollama serve`",
+                AiProvider::OpenCode => "start it with `opencode serve`",
+                AiProvider::Claude => "check the API key and API base URL in Settings",
+            };
             self.toast(
                 ToastKind::Error,
-                format!(
-                    "Ollama is not reachable at {host} — start it with `ollama serve`"
-                ),
+                format!("{label} is not reachable at {endpoint} — {hint}"),
                 cx,
             );
             return;
@@ -13490,18 +15880,39 @@ impl AppState {
 
         // Verify reachability before queueing any work. The footer cache can be
         // up to 10s stale, and a dead host would fail every batch instantly.
-        cx.spawn(|this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+        // Health checks use lightweight endpoints and avoid model-store scans.
+        // For OpenCode also check the Go plan meters so we do not start a run
+        // against an exhausted allowance.
+        cx.spawn(move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let mut cx = cx.clone();
             async move {
                 let result = cx
-                    .background_spawn(async move { ollama_tags(&host) })
+                    .background_spawn(async move {
+                        ai.health()?;
+                        let usage = if provider == AiProvider::OpenCode {
+                            ai.usage().ok()
+                        } else {
+                            None
+                        };
+                        Ok::<Option<ProviderUsage>, anyhow::Error>(usage)
+                    })
                     .await;
                 let _ = this.update(&mut cx, |state: &mut Self, cx| {
                     match result {
-                        Ok(names) => {
+                        Ok(usage) => {
                             state.ollama_ok = Some(true);
-                            state.models = names;
-                            state.models_status = ModelsStatus::Loaded;
+                            if let Some(usage) = usage {
+                                if let Some(msg) = usage.go_limit_message() {
+                                    state.ai_usage = Some(usage);
+                                    state.ai_usage_status = ModelsStatus::Loaded;
+                                    state.log(msg.clone());
+                                    state.toast(ToastKind::Error, msg, cx);
+                                    cx.notify();
+                                    return;
+                                }
+                                state.ai_usage = Some(usage);
+                                state.ai_usage_status = ModelsStatus::Loaded;
+                            }
                             // A second click may have started a run while
                             // this check was in flight.
                             if !state.ai_running {
@@ -13515,14 +15926,20 @@ impl AppState {
                         }
                         Err(e) => {
                             state.ollama_ok = Some(false);
-                            state.models = Vec::new();
                             state.models_status = ModelsStatus::Error(e.to_string());
-                            state.log(format!("Ollama unreachable: {e}"));
-                            state.toast(
-                                ToastKind::Error,
-                                "Ollama is not running — start it with `ollama serve`, then try again",
-                                cx,
-                            );
+                            state.log(format!("{label} unreachable: {e}"));
+                            let msg = match provider {
+                                AiProvider::Ollama => {
+                                    "Ollama is not running — start it with `ollama serve`, then try again".to_string()
+                                }
+                                AiProvider::OpenCode => {
+                                    "OpenCode is not running — start it with `opencode serve`, then try again".to_string()
+                                }
+                                AiProvider::Claude => {
+                                    format!("Claude connection failed: {e}")
+                                }
+                            };
+                            state.toast(ToastKind::Error, msg, cx);
                         }
                     }
                     cx.notify();
@@ -13532,8 +15949,8 @@ impl AppState {
         .detach();
     }
 
-    /// Start an Ollama translation run. The caller has already built the item
-    /// list and confirmed the host is reachable.
+    /// Start a translation run with the active provider. The caller has
+    /// already built the item list and confirmed the backend is reachable.
     fn start_translation(
         &mut self,
         items: Vec<TranslateItem>,
@@ -13578,8 +15995,9 @@ impl AppState {
         ));
         cx.notify();
 
-        let host = self.settings.url();
-        let model = model_override.unwrap_or_else(|| self.settings.model.clone());
+        let model = model_override
+            .unwrap_or_else(|| self.settings.active_model().to_string());
+        let ai = self.settings.provider_config_with_model(&model);
         let source_lang = self.effective_source_lang();
         let target_lang = self.effective_target_lang();
         let instruction =
@@ -13588,24 +16006,26 @@ impl AppState {
         let batch_size = self.settings.batch_size.max(1);
         let engine = self.engine_id;
         let prompt = load_prompt_template(engine);
+        let (project_id, project_name, project_path) = self.analytics_project_context();
 
         self.ai_done = 0;
         self.ai_total = items.len();
+        self.ai_denied.clear();
+        self.ai_last_error = None;
         self.ai_processed = 0;
         self.ai_finish_at = None;
         self.ai_paused_at = None;
         self.ai_paused_total = std::time::Duration::ZERO;
 
-        // Run Ollama on a background thread; deliver each batch as it finishes
-        // so progress is visible and persisted immediately.
+        // Run the active provider on a background thread; deliver each batch
+        // as it finishes so progress is visible and persisted immediately.
         cx.spawn(move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let mut cx = cx.clone();
             async move {
                 let (tx, rx) = async_channel::unbounded::<mima_core::BatchOutcome>();
                 let job = cx.background_spawn(async move {
                     let opts = mima_core::translate::TranslateOptions {
-                        host: &host,
-                        model: &model,
+                        ai: &ai,
                         source_lang: &source_lang,
                         target_lang: &target_lang,
                         instruction: &instruction,
@@ -13613,6 +16033,10 @@ impl AppState {
                         engine,
                         prompt_override: prompt.as_deref(),
                         think,
+                        project_id: &project_id,
+                        project_name: &project_name,
+                        project_path: &project_path,
+                        operation: "translate",
                     };
                     let mut on_batch = move |outcome: mima_core::BatchOutcome| {
                         let _ = tx.try_send(outcome);
@@ -13622,7 +16046,7 @@ impl AppState {
 
                 while let Ok(outcome) = rx.recv().await {
                     let _ = this.update(&mut cx, |state: &mut Self, cx| {
-                        state.apply_batch(outcome);
+                        state.apply_batch(outcome, cx);
                         cx.notify();
                     });
                 }
@@ -13776,6 +16200,7 @@ impl AppState {
                             // from the translated game, losing the originals.
                             state.save_project_cache();
                             state.record_project();
+                            state.record_image_analytics(images.files as u64);
                             let applied = strings.applied + images.applied;
                             let files = strings.files + images.files;
                             let mut parts = Vec::new();
@@ -14278,11 +16703,21 @@ impl AppState {
     }
 
     /// Apply one finished batch to state and persist it immediately.
-    fn apply_batch(&mut self, outcome: mima_core::BatchOutcome) {
-        let got = outcome.results.len();
-        let lost = outcome.failed_ids.len();
+    fn apply_batch(&mut self, outcome: mima_core::BatchOutcome, cx: &mut gpui::Context<Self>) {
+        let mima_core::BatchOutcome {
+            results,
+            failed_ids,
+            denied,
+            error,
+            sent,
+        } = outcome;
+        if let Some(err) = error {
+            self.ai_last_error = Some(err);
+        }
+        let got = results.len();
+        let mut denied_previews = Vec::new();
         if let Some(table) = self.table.as_mut() {
-            for r in outcome.results {
+            for r in results {
                 if let Ok(idx) = r.id.parse::<usize>() {
                     if let Some(s) = table.strings.get_mut(idx) {
                         s.translation = Some(r.text);
@@ -14291,7 +16726,7 @@ impl AppState {
                     }
                 }
             }
-            for id in &outcome.failed_ids {
+            for id in &failed_ids {
                 if let Ok(idx) = id.parse::<usize>() {
                     if let Some(s) = table.strings.get_mut(idx) {
                         if s.translation.as_deref().unwrap_or("").is_empty() {
@@ -14300,10 +16735,37 @@ impl AppState {
                     }
                 }
             }
+            for d in &denied {
+                if let Ok(idx) = d.id.parse::<usize>() {
+                    if let Some(s) = table.strings.get_mut(idx) {
+                        s.problems = vec![format!("provider denied: {}", d.reason)];
+                    }
+                }
+                let preview: String = d.source.chars().take(70).collect();
+                let preview = if d.source.chars().count() > 70 {
+                    format!("{preview}…")
+                } else {
+                    preview
+                };
+                denied_previews.push(preview);
+            }
         }
         self.ai_done += got;
-        self.ai_processed += outcome.sent;
-        let _ = lost;
+        self.ai_processed += sent;
+        self.ai_denied.extend(denied_previews.iter().cloned());
+        if !denied_previews.is_empty() {
+            let count = denied_previews.len();
+            self.toast(
+                ToastKind::Error,
+                format!(
+                    "Provider denied {} string{}: \"{}\" — other strings still translated",
+                    count,
+                    if count == 1 { "" } else { "s" },
+                    denied_previews.join("\", \"")
+                ),
+                cx,
+            );
+        }
         self.recompute_eta();
         // Persist after every batch: a crash or close loses at most one batch.
         self.save_project_cache();
@@ -14468,6 +16930,7 @@ impl AppState {
         self.image_ai_preview_path = None;
         self.image_apply_busy = None;
         self.area_rename = None;
+        self.image_text_edit = None;
         self.text_style_edit = None;
         self.rotation_slider_dragging = false;
         self.selected_ocr_item = None;
@@ -14631,6 +17094,7 @@ impl AppState {
         }
         self.selected_image = Some(rel_path.clone());
         self.selected_ocr_item = None;
+        self.image_text_edit = None;
         self.image_box_drag = None;
         self.image_pan_drag = None;
         self.image_zoom = 1.0;
@@ -14767,12 +17231,21 @@ impl AppState {
             );
             return;
         }
-        let model = self.settings.model.trim().to_string();
-        if model.is_empty() {
-            self.toast(ToastKind::Error, "Select an Ollama model first", cx);
+        let label = self.settings.provider.label();
+        if self.settings.active_model().trim().is_empty() {
+            self.toast(
+                ToastKind::Error,
+                format!("Select a {label} model first"),
+                cx,
+            );
             return;
         }
-        let host = self.settings.url();
+        if self.active_model_lacks_vision() {
+            self.toast_current_model_no_vision(cx);
+            return;
+        }
+        let ai = self.settings.provider_config();
+        let (project_id, project_name, project_path) = self.analytics_project_context();
         let include = self.image_include.get(&rel_path).cloned().unwrap_or_default();
         let exclude = self.image_exclude.get(&rel_path).cloned().unwrap_or_default();
         let gen = self.image_scan_gen;
@@ -14793,8 +17266,10 @@ impl AppState {
                             std::path::Path::new(&scan_root),
                             &scan_rel,
                             &mima_core::ocr::OcrOptions {
-                                host: &host,
-                                model: &model,
+                                ai: &ai,
+                                project_id: &project_id,
+                                project_name: &project_name,
+                                project_path: &project_path,
                             },
                             &include,
                             &exclude,
@@ -14871,7 +17346,12 @@ impl AppState {
                                 "Extracted {} text item(s) from {rel_path}",
                                 regions.len()
                             ));
+                            let before = state.image_snapshot(&rel_path);
+                            let changed = state.image_text.get(&rel_path) != Some(&regions);
                             state.image_text.insert(rel_path.clone(), regions);
+                            if changed {
+                                state.push_image_history(&rel_path, before);
+                            }
                             state.save_images_cache();
                         }
                         Err(e) => {
@@ -14879,7 +17359,7 @@ impl AppState {
                             eprintln!("[mima] image OCR failed for {rel_path}: {msg}");
                             state.log(format!("Image text extraction failed: {msg}"));
                             state.image_text_errors.insert(rel_path.clone(), msg.clone());
-                            state.toast(ToastKind::Error, msg, cx);
+                            state.toast(ToastKind::Error, image_ai_error_toast(&msg), cx);
                         }
                     }
                     cx.notify();
@@ -14910,14 +17390,26 @@ impl AppState {
                 };
                 let mut updated_text = None;
                 if valid {
+                    let before = self.image_snapshot(&rel);
+                    let mut changed = false;
                     if let Some(regions) = self.image_text.get_mut(&rel) {
                         if let Some(region) = regions.get_mut(idx) {
-                            region.x0 = x0;
-                            region.y0 = y0;
-                            region.x1 = x1;
-                            region.y1 = y1;
+                            if (region.x0 - x0).abs() > 0.001
+                                || (region.y0 - y0).abs() > 0.001
+                                || (region.x1 - x1).abs() > 0.001
+                                || (region.y1 - y1).abs() > 0.001
+                            {
+                                region.x0 = x0;
+                                region.y0 = y0;
+                                region.x1 = x1;
+                                region.y1 = y1;
+                                changed = true;
+                            }
                             updated_text = Some(region.text.clone());
                         }
+                    }
+                    if changed {
+                        self.push_image_history(&rel, before);
                     }
                 }
                 if let Some(text) = updated_text {
@@ -14927,6 +17419,8 @@ impl AppState {
             }
             ImageTool::Include => {
                 if valid {
+                    let before = self.image_snapshot(&rel);
+                    self.push_image_history(&rel, before);
                     self.image_include
                         .entry(rel)
                         .or_default()
@@ -14937,6 +17431,8 @@ impl AppState {
             }
             ImageTool::Exclude => {
                 if valid {
+                    let before = self.image_snapshot(&rel);
+                    self.push_image_history(&rel, before);
                     let mask = ImageMaskRegion { x0, y0, x1, y1, name: String::new() };
                     if let Some(regions) = self.image_text.get_mut(&rel) {
                         regions.retain(|r| !region_covered_by_mask(r, &mask));
@@ -14968,6 +17464,7 @@ impl AppState {
             );
             return;
         }
+        let before = self.image_snapshot(rel);
         let removed = self
             .image_text
             .get_mut(rel)
@@ -14975,6 +17472,7 @@ impl AppState {
         let Some(region) = removed else {
             return;
         };
+        self.push_image_history(rel, before);
         match self.selected_ocr_item {
             Some(selected) if selected == index => self.selected_ocr_item = None,
             Some(selected) if selected > index => {
@@ -15014,6 +17512,7 @@ impl AppState {
         idx: usize,
         cx: &mut gpui::Context<Self>,
     ) {
+        let before = self.image_snapshot(rel);
         let removed = if include {
             self.image_include
                 .get_mut(rel)
@@ -15024,6 +17523,7 @@ impl AppState {
                 .and_then(|items| (idx < items.len()).then(|| items.remove(idx)))
         };
         if removed.is_some() {
+            self.push_image_history(rel, before);
             if !include && self.image_show_ai_view {
                 self.refresh_ai_preview();
             }
@@ -15034,6 +17534,145 @@ impl AppState {
             });
             self.save_images_cache();
         }
+        cx.notify();
+    }
+
+    fn image_snapshot(&self, rel: &str) -> ImageEditSnapshot {
+        ImageEditSnapshot {
+            has_texts: self.image_text.contains_key(rel),
+            texts: self.image_text.get(rel).cloned().unwrap_or_default(),
+            include: self.image_include.get(rel).cloned().unwrap_or_default(),
+            exclude: self.image_exclude.get(rel).cloned().unwrap_or_default(),
+            selected_ocr_item: if self.selected_image.as_deref() == Some(rel) {
+                self.selected_ocr_item
+            } else {
+                None
+            },
+        }
+    }
+
+    fn push_image_history(&mut self, rel: &str, before: ImageEditSnapshot) {
+        let history = self.image_history.entry(rel.to_string()).or_default();
+        history.undo.push(before);
+        if history.undo.len() > IMAGE_HISTORY_LIMIT {
+            history.undo.remove(0);
+        }
+        history.redo.clear();
+    }
+
+    fn restore_image_snapshot(&mut self, rel: &str, mut snapshot: ImageEditSnapshot) {
+        // Translation results are cached AI output and are not undone by the
+        // edit history; preserve live translations for matching regions.
+        let live_texts = self.image_text.get(rel).cloned().unwrap_or_default();
+        for region in &mut snapshot.texts {
+            if let Some(current) = live_texts
+                .iter()
+                .find(|current| image_text_regions_match(current, region))
+            {
+                if let Some(translation) = current
+                    .translation
+                    .clone()
+                    .filter(|value| !value.trim().is_empty())
+                {
+                    region.translation = Some(translation);
+                }
+            }
+        }
+        if snapshot.has_texts || !snapshot.texts.is_empty() {
+            self.image_text.insert(rel.to_string(), snapshot.texts);
+        } else {
+            self.image_text.remove(rel);
+        }
+        if snapshot.include.is_empty() {
+            self.image_include.remove(rel);
+        } else {
+            self.image_include.insert(rel.to_string(), snapshot.include);
+        }
+        if snapshot.exclude.is_empty() {
+            self.image_exclude.remove(rel);
+        } else {
+            self.image_exclude.insert(rel.to_string(), snapshot.exclude);
+        }
+        if self.selected_image.as_deref() == Some(rel) {
+            let region_count = self
+                .image_text
+                .get(rel)
+                .map(|regions| regions.len())
+                .unwrap_or(0);
+            self.selected_ocr_item = snapshot
+                .selected_ocr_item
+                .filter(|&index| index < region_count);
+            self.image_box_drag = None;
+            if self.image_show_ai_view {
+                self.refresh_ai_preview();
+            }
+        }
+        self.save_images_cache();
+    }
+
+    fn undo_image_edit(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(rel) = self.selected_image.clone() else {
+            return;
+        };
+        if self.image_text_loading.contains(&rel)
+            || self.image_translate_loading.contains(&rel)
+            || self.image_apply_busy.as_deref() == Some(rel.as_str())
+        {
+            self.toast(
+                ToastKind::Info,
+                "Wait for the image task to finish before undoing",
+                cx,
+            );
+            return;
+        }
+        let Some(previous) = self
+            .image_history
+            .get_mut(&rel)
+            .and_then(|history| history.undo.pop())
+        else {
+            return;
+        };
+        let current = self.image_snapshot(&rel);
+        self.image_history
+            .entry(rel.clone())
+            .or_default()
+            .redo
+            .push(current);
+        self.restore_image_snapshot(&rel, previous);
+        self.log("Undid image edit");
+        cx.notify();
+    }
+
+    fn redo_image_edit(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(rel) = self.selected_image.clone() else {
+            return;
+        };
+        if self.image_text_loading.contains(&rel)
+            || self.image_translate_loading.contains(&rel)
+            || self.image_apply_busy.as_deref() == Some(rel.as_str())
+        {
+            self.toast(
+                ToastKind::Info,
+                "Wait for the image task to finish before redoing",
+                cx,
+            );
+            return;
+        }
+        let Some(next) = self
+            .image_history
+            .get_mut(&rel)
+            .and_then(|history| history.redo.pop())
+        else {
+            return;
+        };
+        let current = self.image_snapshot(&rel);
+        self.image_history
+            .entry(rel.clone())
+            .or_default()
+            .undo
+            .push(current);
+        self.restore_image_snapshot(&rel, next);
+        self.log("Redid image edit");
         cx.notify();
     }
 
@@ -15066,6 +17705,80 @@ impl AppState {
                 self.image_ai_preview_path = None;
             }
         }
+    }
+
+    fn open_image_text_edit(
+        &mut self,
+        rel: String,
+        index: usize,
+        w: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let Some(region) = self
+            .image_text
+            .get(&rel)
+            .and_then(|regions| regions.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let source = region.text.replace('\n', " ");
+        let translation = region
+            .translation
+            .clone()
+            .unwrap_or_default()
+            .replace('\n', " ");
+        let focus = cx.focus_handle();
+        focus.focus(w);
+        self.selected_ocr_item = Some(index);
+        self.image_text_edit = Some(ImageTextEditState {
+            rel_path: rel,
+            index,
+            source_edit: LineEditState::at_end(&source),
+            translation_edit: LineEditState::at_end(&translation),
+            source,
+            translation,
+            active_field: 1,
+            focus,
+        });
+        cx.notify();
+    }
+
+    fn commit_image_text_edit(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(draft) = self.image_text_edit.take() else {
+            return;
+        };
+        let source = draft.source.trim().to_string();
+        if source.is_empty() {
+            self.image_text_edit = Some(draft);
+            self.toast(ToastKind::Error, "Detected text cannot be empty", cx);
+            cx.notify();
+            return;
+        }
+        let translation = draft.translation.trim();
+        let translation = if translation.is_empty() {
+            None
+        } else {
+            Some(translation.to_string())
+        };
+        let before = self.image_snapshot(&draft.rel_path);
+        let mut updated = false;
+        if let Some(regions) = self.image_text.get_mut(&draft.rel_path) {
+            if let Some(region) = regions.get_mut(draft.index) {
+                if region.text != source || region.translation != translation {
+                    region.text = source.clone();
+                    region.translation = translation;
+                    updated = true;
+                }
+            }
+        }
+        if updated {
+            self.push_image_history(&draft.rel_path, before);
+            self.selected_ocr_item = Some(draft.index);
+            self.log(format!("Edited image text manually: {source}"));
+            self.save_images_cache();
+        }
+        cx.notify();
     }
 
     fn open_text_style_edit(
@@ -15103,6 +17816,8 @@ impl AppState {
             outline: region.outline_color.clone().unwrap_or_default(),
             rotation: format_rotation_degrees(rotation),
             rotation_auto: region.rotation.is_none(),
+            wrap: region.wrap,
+            font_size: region.font_size.map(format_font_size_px).unwrap_or_default(),
             active_field: 0,
             focus,
         });
@@ -15176,6 +17891,25 @@ impl AppState {
                 }
             }
         };
+        let font_size = match draft.font_size.trim() {
+            "" => None,
+            raw => match raw.parse::<f32>() {
+                Ok(v) if v.is_finite() && (4.0..=200.0).contains(&v) => Some(v),
+                _ => {
+                    let mut restored = draft;
+                    restored.active_field = 3;
+                    self.text_style_edit = Some(restored);
+                    self.toast(
+                        ToastKind::Error,
+                        "Text size must be a number between 4 and 200 px",
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+        let before = self.image_snapshot(&draft.rel_path);
         let mut updated = false;
         if let Some(regions) = self.image_text.get_mut(&draft.rel_path) {
             if let Some(region) = regions.get_mut(draft.index) {
@@ -15187,10 +17921,20 @@ impl AppState {
                 } else {
                     Some(rotation)
                 };
+                region.wrap = draft.wrap;
+                region.font_size = font_size;
                 updated = true;
             }
         }
         if updated {
+            let changed =
+                self.image_text
+                    .get(&draft.rel_path)
+                    .and_then(|regions| regions.get(draft.index))
+                    != before.texts.get(draft.index);
+            if changed {
+                self.push_image_history(&draft.rel_path, before);
+            }
             self.log("Updated text style");
             self.save_images_cache();
         }
@@ -15207,6 +17951,76 @@ impl AppState {
                     .any(|f| f == &entry)
             })
             .unwrap_or(false)
+    }
+
+    /// Export the selected image as a normal decrypted/decoded image under
+    /// `<game root>/extract`, preserving its relative `img/...` path.
+    fn export_selected_image(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(rel) = self.selected_image.clone() else {
+            return;
+        };
+        let Some(root) = self.game_path.clone() else {
+            return;
+        };
+        let root_path = PathBuf::from(&root);
+        let export_root = mima_core::images::export_root_for_game(&root_path);
+        let export_root_for_task = export_root.clone();
+        let rel_for_task = rel.clone();
+        let log_rel = rel.clone();
+        self.log(format!(
+            "Exporting {rel} → {}…",
+            export_root.display()
+        ));
+        cx.spawn(move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let result = cx
+                    .background_spawn(async move {
+                        mima_core::images::export_image(
+                            &root_path,
+                            &rel_for_task,
+                            &export_root_for_task,
+                        )
+                        .map(|dest| {
+                            let rel_out = dest
+                                .strip_prefix(&export_root_for_task)
+                                .map(|p| p.to_path_buf())
+                                .unwrap_or_else(|_| dest.clone());
+                            (dest, rel_out)
+                        })
+                    })
+                    .await;
+                let log_rel_done = log_rel.clone();
+                let _ = this.update(&mut cx, |state: &mut Self, cx| {
+                    match result {
+                        Ok((dest, rel_out)) => {
+                            state.log(format!(
+                                "Exported image {log_rel_done} → {}",
+                                dest.display()
+                            ));
+                            state.toast(
+                                ToastKind::Info,
+                                format!(
+                                    "Exported decrypted image → extract/{}",
+                                    rel_out.display()
+                                ),
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            state.log(format!("Image export failed: {e}"));
+                            state.toast(
+                                ToastKind::Error,
+                                format!("Image export failed: {e}"),
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn apply_selected_image(&mut self, cx: &mut gpui::Context<Self>) {
@@ -15266,6 +18080,7 @@ impl AppState {
                                 mima_core::is_applied(&check_dir);
                             state.save_project_cache();
                             state.record_project();
+                            state.record_image_analytics(report.files as u64);
                             state.log(format!(
                                 "Applied {} image text item(s) to {rel}",
                                 report.applied
@@ -15368,27 +18183,12 @@ impl AppState {
         .detach();
     }
 
-    /// Translate the selected image's extracted text via Ollama and store the
-    /// results next to each source string in `Images.jsonl`.
+    /// Translate the selected image's untranslated text (or all of it when
+    /// every region already has a translation) via Ollama.
     fn translate_selected_image_text(&mut self, cx: &mut gpui::Context<Self>) {
         let Some(rel_path) = self.selected_image.clone() else {
             return;
         };
-        if self.image_text_loading.contains(&rel_path) {
-            self.toast(ToastKind::Info, "Wait for text extraction to finish", cx);
-            return;
-        }
-        if self.image_translate_loading.contains(&rel_path) {
-            return;
-        }
-        if self.ai_running || self.external_translation_running() {
-            self.toast(
-                ToastKind::Info,
-                "Another translation job is running",
-                cx,
-            );
-            return;
-        }
         let Some(regions) = self.image_text.get(&rel_path).cloned() else {
             return;
         };
@@ -15411,6 +18211,50 @@ impl AppState {
                 .map(|(i, _)| i)
                 .collect()
         };
+        self.translate_image_text_indices(rel_path, indices, cx);
+    }
+
+    /// Retranslate one image text region, replacing its cached translation.
+    fn retranslate_image_text_item(
+        &mut self,
+        rel_path: String,
+        index: usize,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.translate_image_text_indices(rel_path, vec![index], cx);
+    }
+
+    fn translate_image_text_indices(
+        &mut self,
+        rel_path: String,
+        mut indices: Vec<usize>,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.image_text_loading.contains(&rel_path) {
+            self.toast(ToastKind::Info, "Wait for text extraction to finish", cx);
+            return;
+        }
+        if self.image_translate_loading.contains(&rel_path) {
+            return;
+        }
+        if self.ai_running || self.external_translation_running() {
+            self.toast(
+                ToastKind::Info,
+                "Another translation job is running",
+                cx,
+            );
+            return;
+        }
+        let Some(regions) = self.image_text.get(&rel_path).cloned() else {
+            return;
+        };
+        if regions.is_empty() {
+            self.toast(ToastKind::Info, "Extract text first", cx);
+            return;
+        }
+        indices.retain(|&i| i < regions.len());
+        indices.sort_unstable();
+        indices.dedup();
         if indices.is_empty() {
             return;
         }
@@ -15433,12 +18277,20 @@ impl AppState {
                 .into_iter()
                 .cloned()
                 .collect();
-        let host = self.settings.url();
-        let model = self.settings.model.clone();
-        if model.trim().is_empty() {
-            self.toast(ToastKind::Error, "Select an Ollama model first", cx);
+        let label = self.settings.provider.label();
+        if self.settings.active_model().trim().is_empty() {
+            self.toast(
+                ToastKind::Error,
+                format!("Select a {label} model first"),
+                cx,
+            );
             return;
         }
+        if self.active_model_lacks_vision() {
+            self.toast_current_model_no_vision(cx);
+            return;
+        }
+        let ai = self.settings.provider_config();
         let source_lang = self.effective_source_lang();
         let target_lang = self.effective_target_lang();
         let instruction =
@@ -15446,9 +18298,14 @@ impl AppState {
                 .to_string();
         let think = self.settings.think;
         let batch_size = self.settings.batch_size.max(1);
-        let engine = self.engine_id;
-        let prompt = load_prompt_template(engine);
+        // Image text is plain display text, not KAG/TJS/Ren'Py script markup.
+        // Use the dedicated image prompt and disable engine-specific tag repair
+        // so visible bracketed labels like `[プログラム・スクリプト]` get
+        // translated instead of being preserved as script tags.
+        let engine = EngineId::Unsupported;
+        let prompt = Some(load_image_text_prompt());
         let game_path = self.game_path.clone();
+        let (project_id, project_name, project_path) = self.analytics_project_context();
 
         self.image_translate_loading.insert(rel_path.clone());
         self.log(format!(
@@ -15462,13 +18319,13 @@ impl AppState {
             async move {
                 let result = cx
                     .background_spawn(async move {
-                        mima_core::translate::require_vision_model(&host, &model)?;
+                        ai.require_vision()?;
                         let control = mima_core::TranslateControl::new();
                         let mut translations: Vec<(usize, String)> = Vec::new();
                         let mut failed = 0usize;
+                        let mut denied_sources: Vec<String> = Vec::new();
                         let opts = mima_core::translate::TranslateOptions {
-                            host: &host,
-                            model: &model,
+                            ai: &ai,
                             source_lang: &source_lang,
                             target_lang: &target_lang,
                             instruction: &instruction,
@@ -15476,6 +18333,10 @@ impl AppState {
                             engine,
                             prompt_override: prompt.as_deref(),
                             think,
+                            project_id: &project_id,
+                            project_name: &project_name,
+                            project_path: &project_path,
+                            operation: "image_text",
                         };
                         let mut on_batch = |outcome: mima_core::BatchOutcome| {
                             for item in outcome.results {
@@ -15484,6 +18345,9 @@ impl AppState {
                                 }
                             }
                             failed += outcome.failed_ids.len();
+                            for denied in outcome.denied {
+                                denied_sources.push(denied.source);
+                            }
                         };
                         match mima_core::translate_batch(
                             &opts,
@@ -15492,7 +18356,7 @@ impl AppState {
                             &control,
                             &mut on_batch,
                         ) {
-                            Ok(()) => Ok((translations, failed)),
+                            Ok(()) => Ok((translations, failed, denied_sources)),
                             Err(e) => Err(e),
                         }
                     })
@@ -15503,7 +18367,7 @@ impl AppState {
                     }
                     state.image_translate_loading.remove(&rel_path);
                     match result {
-                        Ok((translations, failed)) => {
+                        Ok((translations, failed, denied_sources)) => {
                             let mut applied = 0usize;
                             if let Some(regions) = state.image_text.get_mut(&rel_path) {
                                 for (idx, text) in translations {
@@ -15529,13 +18393,224 @@ impl AppState {
                                 msg.push_str(&format!(" ({failed} failed)"));
                             }
                             state.log(msg);
+                            if !denied_sources.is_empty() {
+                                let count = denied_sources.len();
+                                let previews: Vec<String> = denied_sources
+                                    .iter()
+                                    .take(3)
+                                    .map(|s| {
+                                        let p: String = s.chars().take(60).collect();
+                                        if s.chars().count() > 60 {
+                                            format!("{p}…")
+                                        } else {
+                                            p
+                                        }
+                                    })
+                                    .collect();
+                                state.toast(
+                                    ToastKind::Error,
+                                    format!(
+                                        "Provider denied {} image text item{}: \"{}\" — other items still translated",
+                                        count,
+                                        if count == 1 { "" } else { "s" },
+                                        previews.join("\", \"")
+                                    ),
+                                    cx,
+                                );
+                            }
                         }
                         Err(e) => {
                             let msg = e.to_string();
                             state.log(format!("Image text translation failed: {msg}"));
                             state.toast(
                                 ToastKind::Error,
-                                format!("Image text translation failed: {msg}"),
+                                if is_vision_unsupported_message(&msg) {
+                                    image_ai_error_toast(&msg)
+                                } else {
+                                    format!("Image text translation failed: {msg}")
+                                },
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// OCR + translate only one green check area. A small crop is much faster
+    /// than sending the whole image to the vision model.
+    fn translate_image_mask_area(
+        &mut self,
+        rel_path: String,
+        mask_index: usize,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        if self.image_text_loading.contains(&rel_path) {
+            self.toast(ToastKind::Info, "Wait for text extraction to finish", cx);
+            return;
+        }
+        if self.image_translate_loading.contains(&rel_path) {
+            return;
+        }
+        if self.ai_running || self.external_translation_running() {
+            self.toast(
+                ToastKind::Info,
+                "Another translation job is running",
+                cx,
+            );
+            return;
+        }
+        let Some(root) = self.game_path.clone() else {
+            return;
+        };
+        let Some(mask) = self
+            .image_include
+            .get(&rel_path)
+            .and_then(|masks| masks.get(mask_index))
+            .cloned()
+        else {
+            return;
+        };
+        let exclude = self
+            .image_exclude
+            .get(&rel_path)
+            .cloned()
+            .unwrap_or_default();
+        let label = self.settings.provider.label();
+        if self.settings.active_model().trim().is_empty() {
+            self.toast(
+                ToastKind::Error,
+                format!("Select a {label} model first"),
+                cx,
+            );
+            return;
+        }
+        if self.active_model_lacks_vision() {
+            self.toast_current_model_no_vision(cx);
+            return;
+        }
+        let ai = self.settings.provider_config();
+        let (project_id, project_name, project_path) = self.analytics_project_context();
+        let game_path = self.game_path.clone();
+        self.image_translate_loading.insert(rel_path.clone());
+        self.log(format!(
+            "Reading checked area {} of {rel_path}…",
+            mask_index + 1
+        ));
+        cx.notify();
+
+        cx.spawn(move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let root_for_task = root.clone();
+                let rel_for_task = rel_path.clone();
+                let result = cx
+                    .background_spawn(async move {
+                        mima_core::ocr::extract_image_text_in_mask(
+                            std::path::Path::new(&root_for_task),
+                            &rel_for_task,
+                            &mima_core::ocr::OcrOptions {
+                                ai: &ai,
+                                project_id: &project_id,
+                                project_name: &project_name,
+                                project_path: &project_path,
+                            },
+                            &mask,
+                            &exclude,
+                        )
+                    })
+                    .await;
+                let _ = this.update(&mut cx, |state: &mut Self, cx| {
+                    if state.game_path != game_path {
+                        return;
+                    }
+                    state.image_translate_loading.remove(&rel_path);
+                    match result {
+                        Ok(regions) if regions.is_empty() => {
+                            state.log(format!(
+                                "No text found in checked area in {rel_path}"
+                            ));
+                            state.toast(
+                                ToastKind::Info,
+                                "No text found in that checked area",
+                                cx,
+                            );
+                        }
+                        Ok(regions) => {
+                            let before = state.image_snapshot(&rel_path);
+                            let mut indices = Vec::new();
+                            {
+                                let existing = state
+                                    .image_text
+                                    .entry(rel_path.clone())
+                                    .or_default();
+                                for region in regions {
+                                    if let Some(idx) = existing
+                                        .iter()
+                                        .position(|r| image_text_regions_match(r, &region))
+                                    {
+                                        let target = &mut existing[idx];
+                                        target.text = region.text.clone();
+                                        target.x0 = region.x0;
+                                        target.y0 = region.y0;
+                                        target.x1 = region.x1;
+                                        target.y1 = region.y1;
+                                        if target.ai_fill_color.is_none() {
+                                            target.ai_fill_color =
+                                                region.ai_fill_color.clone();
+                                        }
+                                        if target.ai_outline_color.is_none() {
+                                            target.ai_outline_color =
+                                                region.ai_outline_color.clone();
+                                        }
+                                        if target.ai_rotation.is_none() {
+                                            target.ai_rotation = region.ai_rotation;
+                                        }
+                                        indices.push(idx);
+                                    } else {
+                                        indices.push(existing.len());
+                                        existing.push(region);
+                                    }
+                                }
+                            }
+                            let after_texts = state
+                                .image_text
+                                .get(&rel_path)
+                                .cloned()
+                                .unwrap_or_default();
+                            let changed = if before.has_texts {
+                                before.texts != after_texts
+                            } else {
+                                !after_texts.is_empty()
+                            };
+                            if changed {
+                                state.push_image_history(&rel_path, before);
+                            }
+                            if let Some(&first) = indices.first() {
+                                state.selected_ocr_item = Some(first);
+                            }
+                            state.save_images_cache();
+                            state.translate_image_text_indices(
+                                rel_path.clone(),
+                                indices,
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            state.log(format!(
+                                "Checked-area text extraction failed: {msg}"
+                            ));
+                            state.toast(
+                                ToastKind::Error,
+                                if is_vision_unsupported_message(&msg) {
+                                    image_ai_error_toast(&msg)
+                                } else {
+                                    format!("Checked-area extraction failed: {msg}")
+                                },
                                 cx,
                             );
                         }
@@ -15593,6 +18668,7 @@ impl AppState {
             return;
         };
         let name = draft.value.trim().to_string();
+        let before = self.image_snapshot(&draft.rel_path);
         let renamed = {
             let target = if draft.include {
                 self.image_include.get_mut(&draft.rel_path)
@@ -15600,13 +18676,18 @@ impl AppState {
                 self.image_exclude.get_mut(&draft.rel_path)
             };
             if let Some(mask) = target.and_then(|v| v.get_mut(draft.index)) {
-                mask.name = name;
-                true
+                if mask.name != name {
+                    mask.name = name;
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
         };
         if renamed {
+            self.push_image_history(&draft.rel_path, before);
             self.log("Renamed area");
             self.save_images_cache();
         }
@@ -15881,6 +18962,216 @@ impl AppState {
         Some((backdrop, panel))
     }
 
+    fn render_image_text_edit_modal(
+        &mut self,
+        w: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> Option<(gpui::Stateful<gpui::Div>, gpui::Stateful<gpui::Div>)> {
+        let (source, source_edit, translation, translation_edit, active_field, focus, focused) = {
+            let draft = self.image_text_edit.as_ref()?;
+            (
+                draft.source.clone(),
+                draft.source_edit.clone(),
+                draft.translation.clone(),
+                draft.translation_edit.clone(),
+                draft.active_field,
+                draft.focus.clone(),
+                draft.focus.is_focused(&*w),
+            )
+        };
+        let index = self.image_text_edit.as_ref().map(|d| d.index)?;
+        let win_w: f32 = w.bounds().size.width.into();
+        let win_h: f32 = w.bounds().size.height.into();
+        let panel_w = 560.0_f32.min(win_w - 48.0);
+        let left = (win_w - panel_w) / 2.0;
+        let top = 80.0_f32.max((win_h - 360.0) / 2.0);
+
+        let backdrop = gpui::div()
+            .id("image-text-edit-backdrop")
+            .occlude()
+            .absolute()
+            .left(px(0.))
+            .top(px(0.))
+            .w_full()
+            .h_full()
+            .bg(gpui::rgba(0x000000AA))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|state: &mut Self, _ev, _w, cx| {
+                    state.image_text_edit = None;
+                    cx.notify();
+                }),
+            );
+
+        let source_field = image_text_edit_field(
+            "image-text-edit-source",
+            &source,
+            &source_edit,
+            focused,
+            active_field == 0,
+            "Text detected in the image",
+            0,
+            &focus,
+            cx,
+        );
+        let translation_field = image_text_edit_field(
+            "image-text-edit-translation",
+            &translation,
+            &translation_edit,
+            focused,
+            active_field == 1,
+            "Translation (leave empty to clear)",
+            1,
+            &focus,
+            cx,
+        );
+
+        let panel = gpui::div()
+            .id("image-text-edit-modal")
+            .occlude()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(panel_w))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .bg(rgb(surface()))
+            .border_1()
+            .border_color(rgb(border()))
+            .rounded_lg()
+            .track_focus(&focus)
+            .on_key_down(cx.listener(
+                |state: &mut Self, ev: &gpui::KeyDownEvent, _w, cx| {
+                    if ev.keystroke.key == "tab" {
+                        if let Some(draft) = state.image_text_edit.as_mut() {
+                            draft.active_field = 1 - draft.active_field;
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    let action = {
+                        let Some(draft) = state.image_text_edit.as_mut() else {
+                            return;
+                        };
+                        let field = draft.active_field;
+                        let (text, edit) = if field == 0 {
+                            (&mut draft.source, &mut draft.source_edit)
+                        } else {
+                            (&mut draft.translation, &mut draft.translation_edit)
+                        };
+                        line_edit_key(text, edit, ev, LineEditMode::Any, cx)
+                    };
+                    match action {
+                        LineEditAction::Submitted => state.commit_image_text_edit(cx),
+                        LineEditAction::Cancelled => {
+                            state.image_text_edit = None;
+                            cx.notify();
+                        }
+                        LineEditAction::Edited | LineEditAction::None => cx.notify(),
+                    }
+                },
+            ))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                |_ev: &gpui::MouseDownEvent, _w, _cx| {},
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        gpui::div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(text_primary()))
+                            .child("Edit image text"),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child(format!(
+                                "Region {} · Enter saves · Esc cancels · Tab switches field",
+                                index + 1
+                            )),
+                    ),
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        gpui::div()
+                            .text_sm()
+                            .text_color(rgb(text_secondary()))
+                            .child("Detected text"),
+                    )
+                    .child(source_field),
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        gpui::div()
+                            .text_sm()
+                            .text_color(rgb(text_secondary()))
+                            .child("Translation"),
+                    )
+                    .child(translation_field),
+            )
+            .child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        gpui::div()
+                            .id("image-text-edit-cancel")
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(surface_alt()))
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(text_secondary()))
+                            .hover(|s| s.bg(rgb(border())))
+                            .on_click(cx.listener(
+                                |state: &mut Self, _ev, _w, cx| {
+                                    state.image_text_edit = None;
+                                    cx.notify();
+                                },
+                            ))
+                            .child("Cancel"),
+                    )
+                    .child(
+                        gpui::div()
+                            .id("image-text-edit-save")
+                            .px_4()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(cta()))
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(cta_text()))
+                            .hover(|s| s.bg(rgb(cta_hover())))
+                            .on_click(cx.listener(
+                                |state: &mut Self, _ev, _w, cx| {
+                                    state.commit_image_text_edit(cx);
+                                },
+                            ))
+                            .child("Save"),
+                    ),
+            );
+        Some((backdrop, panel))
+    }
+
     fn render_text_style_modal(
         &mut self,
         w: &mut gpui::Window,
@@ -15893,6 +19184,8 @@ impl AppState {
             outline,
             rotation,
             rotation_auto,
+            wrap_enabled,
+            font_size,
             active_field,
             focus,
             focused,
@@ -15905,6 +19198,8 @@ impl AppState {
                 draft.outline.clone(),
                 draft.rotation.clone(),
                 draft.rotation_auto,
+                draft.wrap,
+                draft.font_size.clone(),
                 draft.active_field,
                 draft.focus.clone(),
                 draft.focus.is_focused(&*w),
@@ -15944,9 +19239,12 @@ impl AppState {
 
         let win_w: f32 = w.bounds().size.width.into();
         let win_h: f32 = w.bounds().size.height.into();
-        let panel_w = 600.0_f32.min(win_w - 48.0);
+        let panel_w = 600.0_f32.min((win_w - 48.0).max(320.0));
         let left = (win_w - panel_w) / 2.0;
-        let top = 40.0_f32.max((win_h - 660.0) / 2.0);
+        let top = 24.0_f32
+            .max((win_h - 760.0) / 2.0)
+            .min((win_h - 360.0).max(24.0));
+        let panel_max_h = (win_h - top - 24.0).max(320.0);
 
         let parse_hex = |spec: &str| -> Option<u32> {
             let raw = spec.trim();
@@ -16351,6 +19649,45 @@ impl AppState {
             );
         }
 
+        let font_size_display = if font_size.trim().is_empty() {
+            "Auto (fit to the box)".to_string()
+        } else {
+            format!("{font_size} px")
+        };
+        let font_size_input = gpui::div()
+            .id("text-style-font-size")
+            .flex()
+            .items_center()
+            .w_full()
+            .px_3()
+            .py_2()
+            .bg(rgb(surface_alt()))
+            .border_1()
+            .border_color(if focused && active_field == 3 {
+                rgb(accent())
+            } else {
+                rgb(border())
+            })
+            .rounded_md()
+            .text_sm()
+            .text_color(rgb(if font_size.trim().is_empty() {
+                text_faint()
+            } else {
+                text_primary()
+            }))
+            .cursor_pointer()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|state: &mut Self, _ev, w, cx| {
+                    if let Some(draft) = state.text_style_edit.as_mut() {
+                        draft.active_field = 3;
+                        draft.focus.focus(w);
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(font_size_display);
+
         let mut panel = gpui::div()
             .id("text-style-modal")
             .occlude()
@@ -16358,6 +19695,8 @@ impl AppState {
             .left(px(left))
             .top(px(top))
             .w(px(panel_w))
+            .max_h(px(panel_max_h))
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap_3()
@@ -16386,9 +19725,9 @@ impl AppState {
                     if key == "tab" {
                         if let Some(draft) = state.text_style_edit.as_mut() {
                             draft.active_field = if ev.keystroke.modifiers.shift {
-                                (draft.active_field + 2) % 3
+                                (draft.active_field + 3) % 4
                             } else {
-                                (draft.active_field + 1) % 3
+                                (draft.active_field + 1) % 4
                             };
                         }
                         cx.notify();
@@ -16407,11 +19746,15 @@ impl AppState {
                             let target = match field {
                                 0 => &mut draft.fill,
                                 1 => &mut draft.outline,
-                                _ => &mut draft.rotation,
+                                2 => &mut draft.rotation,
+                                _ => &mut draft.font_size,
                             };
                             for c in text.chars() {
-                                if field == 2 {
-                                    if c.is_ascii_digit() || c == '-' || c == '.' || c == '+' {
+                                if field == 2 || field == 3 {
+                                    if c.is_ascii_digit()
+                                        || c == '.'
+                                        || (field == 2 && (c == '-' || c == '+'))
+                                    {
                                         target.push(c);
                                     }
                                 } else if c.is_ascii_alphanumeric() || c == '#' {
@@ -16430,7 +19773,8 @@ impl AppState {
                             match draft.active_field {
                                 0 => draft.fill.clear(),
                                 1 => draft.outline.clear(),
-                                _ => draft.rotation.clear(),
+                                2 => draft.rotation.clear(),
+                                _ => draft.font_size.clear(),
                             }
                         }
                         cx.notify();
@@ -16446,15 +19790,19 @@ impl AppState {
                         let target = match field {
                             0 => &mut draft.fill,
                             1 => &mut draft.outline,
-                            _ => &mut draft.rotation,
+                            2 => &mut draft.rotation,
+                            _ => &mut draft.font_size,
                         };
                         if key == "backspace" {
                             target.pop();
                         } else if !ctrl && !ev.keystroke.modifiers.alt {
                             if let Some(text) = ch {
                                 for c in text.chars() {
-                                    if field == 2 {
-                                        if c.is_ascii_digit() || c == '-' || c == '.' || c == '+' {
+                                    if field == 2 || field == 3 {
+                                        if c.is_ascii_digit()
+                                            || c == '.'
+                                            || (field == 2 && (c == '-' || c == '+'))
+                                        {
                                             target.push(c);
                                         }
                                     } else if c.is_ascii_alphanumeric() || c == '#' {
@@ -16475,6 +19823,7 @@ impl AppState {
                 gpui::div()
                     .flex()
                     .flex_col()
+                    .flex_shrink_0()
                     .gap_1()
                     .child(
                         gpui::div()
@@ -16485,12 +19834,24 @@ impl AppState {
                     )
                     .child(
                         gpui::div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .text_color(rgb(text_faint()))
                             .cjk_font_for(&source_text)
                             .child(format!("Region {} · {}", index_now + 1, source_text)),
                     ),
-            )
+            );
+        let mut body = gpui::div()
+            .id("text-style-body")
+            .flex()
+            .flex_col()
+            .gap_3()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        body = body
             .child(
                 gpui::div()
                     .flex()
@@ -16572,6 +19933,95 @@ impl AppState {
                                             .child("°"),
                                     ),
                             ),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                gpui::div()
+                                    .text_sm()
+                                    .text_color(rgb(text_secondary()))
+                                    .child("Text size (px)"),
+                            )
+                            .child(font_size_input)
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(rgb(text_faint()))
+                                    .child("Leave blank for auto-fit; 4–200 px. Long lines still shrink to fit the box."),
+                            ),
+                    )
+                    .child(
+                        gpui::div()
+                            .id("text-style-wrap")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgb(surface_alt()))
+                            .border_1()
+                            .border_color(rgb(border()))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(border())))
+                            .on_click(cx.listener(
+                                |state: &mut Self, _ev: &gpui::ClickEvent, w, cx| {
+                                    if let Some(draft) = state.text_style_edit.as_mut() {
+                                        draft.wrap = !draft.wrap;
+                                        draft.focus.focus(w);
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .child(
+                                gpui::div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(18.))
+                                    .h(px(18.))
+                                    .flex_shrink_0()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(if wrap_enabled {
+                                        rgb(accent())
+                                    } else {
+                                        rgb(border())
+                                    })
+                                    .bg(if wrap_enabled {
+                                        rgb(accent())
+                                    } else {
+                                        rgb(surface())
+                                    })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(cta_text()))
+                                    .child(if wrap_enabled { "✓" } else { "" }),
+                            )
+                            .child(
+                                gpui::div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        gpui::div()
+                                            .text_sm()
+                                            .text_color(rgb(text_primary()))
+                                            .child("Word wrap"),
+                                    )
+                                    .child(
+                                        gpui::div()
+                                            .text_xs()
+                                            .text_color(rgb(text_faint()))
+                                            .child("Wrap long translations across multiple lines to fit the text box instead of shrinking to one line."),
+                                    ),
+                            ),
                     ),
             );
         if ai_fill.is_some() || ai_outline.is_some() || ai_rotation.is_some() {
@@ -16586,7 +20036,7 @@ impl AppState {
                     .map(|v| format!("{}°", format_rotation_degrees(v)))
                     .unwrap_or_else(|| "—".to_string())
             );
-            panel = panel.child(
+            body = body.child(
                 gpui::div()
                     .flex()
                     .items_center()
@@ -16635,23 +20085,24 @@ impl AppState {
             );
         }
         let ai_rotation_for_reset = ai_rotation;
-        panel = panel
-            .child(
-                gpui::div()
-                    .text_xs()
-                    .text_color(rgb(text_faint()))
-                    .child(
-                        "Auto uses colors from the image pixels then the AI hint. \
-                         Rotation: negative = counter-clockwise, positive = clockwise; \
-                         Auto uses the AI rotation hint, else 0°. Use #rrggbb, \"none\" \
-                         for no outline, or leave colors blank for auto.",
-                    ),
-            )
-            .child(
+        body = body.child(
+            gpui::div()
+                .text_xs()
+                .text_color(rgb(text_faint()))
+                .child(
+                    "Auto uses colors from the image pixels then the AI hint. \
+                     Rotation: negative = counter-clockwise, positive = clockwise; \
+                     Auto uses the AI rotation hint, else 0°. Text size blank = auto-fit; \
+                     a px value caps the text size. Use #rrggbb, \"none\" for no outline, \
+                     or leave colors blank for auto.",
+                ),
+        );
+        panel = panel.child(body).child(
                 gpui::div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .flex_shrink_0()
                     .gap_2()
                     .child(
                         gpui::div()
@@ -16674,6 +20125,8 @@ impl AppState {
                                         draft.rotation = format_rotation_degrees(
                                             ai_rotation_for_reset.unwrap_or(0.0),
                                         );
+                                        draft.wrap = false;
+                                        draft.font_size.clear();
                                         draft.focus.focus(w);
                                     }
                                     cx.notify();
@@ -17666,6 +21119,8 @@ impl AppState {
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .w_full()
+                    .min_w_0()
                     .p_4()
                     .bg(rgb(surface()))
                     .border_1()
@@ -17721,10 +21176,13 @@ impl AppState {
                         gpui::div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_3()
+                            .w_full()
+                            .min_w_0()
                             .child(
                                 gpui::div()
                                     .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap_1()
@@ -17736,10 +21194,12 @@ impl AppState {
                                     )
                                     .child(
                                         gpui::div()
+                                            .w_full()
+                                            .min_w_0()
                                             .text_xs()
                                             .text_color(rgb(text_faint()))
                                             .child(
-                                                "Also translate hardcoded strings in js/plugins/*.js. \
+                                                "Also translate hardcoded strings in js/plugins (including subfolders). \
                                                  Off by default; toggling re-extracts the string list.",
                                             ),
                                     ),
@@ -17747,6 +21207,7 @@ impl AppState {
                             .child(
                                 gpui::div()
                                     .id("project-translate-plugins")
+                                    .flex_shrink_0()
                                     .px_3()
                                     .py_1()
                                     .rounded_full()
@@ -18175,30 +21636,59 @@ impl AppState {
                 cx,
             );
         } else if let Some(e) = err {
-            if e.downcast_ref::<mima_core::translate::OllamaUnreachable>()
-                .is_some()
-            {
+            if let Some(unreach) = e.downcast_ref::<ProviderUnreachable>() {
                 self.ollama_ok = Some(false);
-                self.toast(
-                    ToastKind::Error,
-                    "Ollama stopped responding — start it with `ollama serve`, then try again",
-                    cx,
-                );
+                let msg = match unreach.provider {
+                    AiProvider::Ollama => {
+                        "Ollama stopped responding — start it with `ollama serve`, then try again"
+                    }
+                    AiProvider::OpenCode => {
+                        "OpenCode stopped responding — start it with `opencode serve`, then try again"
+                    }
+                    AiProvider::Claude => {
+                        "Claude stopped responding — check the network and API base URL/API key, then try again"
+                    }
+                };
+                self.toast(ToastKind::Error, msg, cx);
             } else {
                 self.toast(ToastKind::Error, format!("Translation failed: {e}"), cx);
             }
         } else if done == 0 && total > 0 {
-            self.toast(
-                ToastKind::Error,
-                "Translation produced no usable result — check the model and log",
-                cx,
-            );
+            let msg = if let Some(err) = &self.ai_last_error {
+                format!("Translation failed: {err}")
+            } else {
+                "Translation produced no usable result — check the model and log".into()
+            };
+            self.toast(ToastKind::Error, msg, cx);
         } else if missing > 0 {
             self.toast(
                 ToastKind::Info,
                 format!("Translated {done} of {total} ({missing} failed — run again to retry)"),
                 cx,
             );
+        }
+        if !self.ai_denied.is_empty() {
+            let count = self.ai_denied.len();
+            let previews: Vec<String> = self.ai_denied.iter().take(3).cloned().collect();
+            let more = if count > previews.len() {
+                format!(" (+{} more)", count - previews.len())
+            } else {
+                String::new()
+            };
+            self.toast(
+                ToastKind::Error,
+                format!(
+                    "Provider denied {} string{}: \"{}\"{} — other strings translated",
+                    count,
+                    if count == 1 { "" } else { "s" },
+                    previews.join("\", \""),
+                    more
+                ),
+                cx,
+            );
+        }
+        if self.settings.provider == AiProvider::OpenCode {
+            self.fetch_usage(cx);
         }
         cx.notify();
     }
@@ -18746,6 +22236,64 @@ fn load_projects() -> Vec<ProjectEntry> {
     list
 }
 
+/// Drop stale `--demo` projects from the persisted project list and their
+/// leftover config cache/session folders. A live demo session's process is
+/// still running and its path exists, so it is kept until that window closes.
+fn cleanup_demo_projects_on_disk() {
+    let Some(file) = projects_file() else { return };
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return;
+    };
+    let Ok(mut list) = serde_json::from_str::<Vec<ProjectEntry>>(&text) else {
+        return;
+    };
+    let current_pid = std::process::id();
+    let is_stale_demo = |p: &ProjectEntry| {
+        if !mima_core::demo::is_demo_artifact_path(&p.path) {
+            return false;
+        }
+        let path_exists = PathBuf::from(&p.path).exists();
+        if !path_exists {
+            return true;
+        }
+        match mima_core::demo::demo_session_info(&p.path) {
+            Some((_, pid)) => pid != current_pid && !mima_core::demo::demo_pid_live(pid),
+            // Legacy persistent config demo folder (removed at startup) or
+            // some other non-session demo path: never keep it around.
+            None => true,
+        }
+    };
+    let removed: Vec<ProjectEntry> = list
+        .iter()
+        .filter(|p| is_stale_demo(p))
+        .cloned()
+        .collect();
+    if removed.is_empty() {
+        return;
+    }
+    list.retain(|p| !is_stale_demo(p));
+    if let Ok(json) = serde_json::to_string_pretty(&list) {
+        let tmp = file.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &file);
+        }
+    }
+    for entry in removed {
+        if let Some((session, _)) = mima_core::demo::demo_session_info(&entry.path) {
+            if PathBuf::from(&entry.path).exists() {
+                let _ = std::fs::remove_dir_all(&session);
+            }
+        }
+        if let Some(cfg) = mima_core::config_dir() {
+            if !entry.id.is_empty() {
+                let _ = std::fs::remove_dir_all(
+                    cfg.join("cache").join("projects").join(&entry.id),
+                );
+            }
+        }
+    }
+}
+
 /// Remove one entry from the persisted project index (matched by id or path).
 fn remove_project_from_disk(id: &str, path: &str) {
     let Some(file) = projects_file() else { return };
@@ -19112,7 +22660,21 @@ fn ensure_prompt_files() {
         if !renpy.exists() {
             let _ = std::fs::write(&renpy, mima_core::translate::DEFAULT_RENPY_PROMPT);
         }
+        let image = dir.join("image_text.txt");
+        if !image.exists() {
+            let _ = std::fs::write(
+                &image,
+                mima_core::translate::DEFAULT_IMAGE_TEXT_PROMPT,
+            );
+        }
     }
+}
+
+/// The user-editable prompt template for text baked into images.
+fn load_image_text_prompt() -> String {
+    prompts_dir()
+        .and_then(|dir| std::fs::read_to_string(dir.join("image_text.txt")).ok())
+        .unwrap_or_else(|| mima_core::translate::DEFAULT_IMAGE_TEXT_PROMPT.to_string())
 }
 
 /// The user-editable prompt template for an engine, if the file exists.
@@ -19311,7 +22873,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                         .iter()
                         .map(|p| (p.id.clone(), p.path.clone(), p.translate_plugins))
                         .collect::<Vec<_>>(),
-                    state.settings.cache_target(),
+                    state.cache_target(),
                 )
             })
             .ok()
@@ -19460,6 +23022,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                     .filter(|s| !s.translation.as_deref().unwrap_or("").is_empty())
                     .count();
                 let project_id = id.clone();
+                let encryption = table.encryption.clone();
                 let applied = state.backup_dir(&project_id)
                     .map(|dir| mima_core::is_applied(&dir))
                     .unwrap_or(false);
@@ -19475,6 +23038,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                             existing.name = name;
                         }
                         existing.engine = label.clone();
+                        existing.encryption = encryption.clone();
                         existing.strings = table.strings.len();
                         existing.translated = translated;
                     }
@@ -19483,6 +23047,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                         name,
                         path: path_str.clone(),
                         engine: label.clone(),
+                        encryption: encryption.clone(),
                         strings: table.strings.len(),
                         translated,
                         source_lang: None,
@@ -19499,6 +23064,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
 
                 state.game_path = Some(path_str);
                 state.engine_label = label;
+                state.encryption = encryption;
                 state.translations_applied = applied;
                 state.engine_id = match state.engine_label.as_str() {
                     "RPG Maker MZ" => EngineId::RpgMakerMz,
@@ -19543,6 +23109,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                 state.image_text.clear();
                 state.image_include.clear();
                 state.image_exclude.clear();
+                state.image_history.clear();
                 state.image_text_loading.clear();
                 state.image_text_errors.clear();
                 state.image_translate_loading.clear();
@@ -19553,6 +23120,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                 state.image_ai_preview_path = None;
                 state.image_apply_busy = None;
                 state.area_rename = None;
+                state.image_text_edit = None;
                 state.text_style_edit = None;
                 state.rotation_slider_dragging = false;
                 state.selected_ocr_item = None;
@@ -19793,8 +23361,14 @@ impl AppState {
                                         .w(px(18.))
                                         .flex()
                                         .justify_center()
-                                        .text_sm()
-                                        .child(if row.is_dir { "📁" } else { "🖼" }),
+                                        .child(if row.is_dir {
+                                            gpui::div().text_sm().child("📁").into_any_element()
+                                        } else {
+                                            gpui::img("assets/svgs/image.svg@36")
+                                                .w(px(18.))
+                                                .h(px(18.))
+                                                .into_any_element()
+                                        }),
                                 )
                                 .child(
                                     gpui::div()
@@ -19862,6 +23436,26 @@ impl AppState {
             .map(|v| v.len())
             .unwrap_or(0);
         let ai_view_active = self.image_show_ai_view && selected_excludes > 0;
+        let history_busy = selected
+            .as_ref()
+            .map(|rel| {
+                self.image_text_loading.contains(rel)
+                    || self.image_translate_loading.contains(rel)
+                    || self.image_apply_busy.as_deref() == Some(rel.as_str())
+            })
+            .unwrap_or(true);
+        let can_undo = !history_busy
+            && selected
+                .as_ref()
+                .and_then(|rel| self.image_history.get(rel))
+                .map(|history| !history.undo.is_empty())
+                .unwrap_or(false);
+        let can_redo = !history_busy
+            && selected
+                .as_ref()
+                .and_then(|rel| self.image_history.get(rel))
+                .map(|history| !history.redo.is_empty())
+                .unwrap_or(false);
 
         let (title, subtitle) = if let Some(rel) = &selected {
             let name = rel.rsplit('/').next().unwrap_or(rel.as_str());
@@ -19916,6 +23510,65 @@ impl AppState {
                 _ => None,
             });
 
+        if selected.is_some() {
+            let undo_color = if can_undo {
+                rgb(text_primary())
+            } else {
+                rgb(text_faint())
+            };
+            let redo_color = if can_redo {
+                rgb(text_primary())
+            } else {
+                rgb(text_faint())
+            };
+            header = header.child(
+                gpui::div()
+                    .id("image-undo-edit-btn")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .bg(rgb(surface_alt()))
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(undo_color)
+                    .hover(|s| s.bg(rgb(border())))
+                    .on_click(cx.listener(
+                        |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                            state.undo_image_edit(cx);
+                        },
+                    ))
+                    .child("↶ Undo"),
+            );
+            header = header.child(
+                gpui::div()
+                    .id("image-redo-edit-btn")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .bg(rgb(surface_alt()))
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(redo_color)
+                    .hover(|s| s.bg(rgb(border())))
+                    .on_click(cx.listener(
+                        |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                            state.redo_image_edit(cx);
+                        },
+                    ))
+                    .child("↷ Redo"),
+            );
+        }
+
         if selected.is_some() && ready_info.is_some() {
             let btn_color = if selected_loading {
                 rgb(text_faint())
@@ -19944,12 +23597,63 @@ impl AppState {
                         },
                     ))
                     .child(if selected_loading {
-                        "⏳ Detecting…"
+                        gpui::div().child("⏳ Detecting…").into_any_element()
                     } else if selected_has_text {
-                        "↻ Re-detect"
+                        gpui::div().child("↻ Re-detect").into_any_element()
                     } else {
-                        "🔍 Extract text"
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                gpui::img("assets/svgs/search.svg@16")
+                                    .w(px(14.))
+                                    .h(px(14.))
+                                    .flex_shrink_0(),
+                            )
+                            .child("Extract text")
+                            .into_any_element()
                     }),
+            );
+            let export_dir_label = self
+                .game_path
+                .as_deref()
+                .map(|root| {
+                    mima_core::images::export_root_for_game(std::path::Path::new(root))
+                        .display()
+                        .to_string()
+                })
+                .unwrap_or_else(|| "extract".into());
+            let export_tip = format!(
+                "Export this decrypted/decoded image to {export_dir_label}, preserving its img path"
+            );
+            header = header.child(
+                gpui::div()
+                    .id("export-image-btn")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .bg(rgb(surface_alt()))
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(rgb(text_primary()))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(border())))
+                    .on_click(cx.listener(
+                        |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                            state.export_selected_image(cx);
+                        },
+                    ))
+                    .tooltip(move |_w, cx| {
+                        let text = export_tip.clone();
+                        cx.new(move |_| CheatTooltip { text }).into()
+                    })
+                    .child("⬇ Export"),
             );
         }
 
@@ -19962,17 +23666,33 @@ impl AppState {
                 header = header.child(image_info_badge(format!("{w} × {h}")));
             }
             header = header.child(image_info_badge(format_file_size(info.size)));
-            header = header.child(image_info_badge(if info.encrypted {
-                "🔒 RPG Maker encrypted".to_string()
+            header = header.child(if info.encrypted {
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(surface_alt()))
+                    .text_xs()
+                    .text_color(rgb(text_secondary()))
+                    .child(
+                        gpui::img("assets/svgs/encryption.svg@14")
+                            .w(px(12.))
+                            .h(px(12.))
+                            .flex_shrink_0(),
+                    )
+                    .child("RPG Maker encrypted")
             } else {
-                "Plain image".to_string()
-            }));
+                image_info_badge("Plain image".to_string())
+            });
         }
 
         let mut body = gpui::div().flex().flex_1().min_h_0().w_full();
         if self.image_loading {
             body = body.child(image_empty_state(
-                "🖼",
+                "assets/svgs/image.svg@72",
                 "Scanning images…",
                 "Reading the game's img folder",
             ));
@@ -19983,14 +23703,14 @@ impl AppState {
                 "No images found under img/".to_string()
             };
             body = body.child(image_empty_state(
-                "🖼",
+                "assets/svgs/image.svg@72",
                 "Select an image to preview",
                 &subtitle,
             ));
         } else {
             match self.image_preview.as_ref().map(|preview| &preview.state) {
                 Some(ImagePreviewStatus::Loading) => {
-                    body = body.child(image_empty_state("🖼", "Loading preview…", ""));
+                    body = body.child(image_empty_state("assets/svgs/image.svg@72", "Loading preview…", ""));
                 }
                 Some(ImagePreviewStatus::Error(err)) => {
                     body = body.child(image_empty_state(
@@ -21040,7 +24760,10 @@ impl AppState {
                         side_body = side_body.child(image_empty_state(
                             "⏳",
                             "Detecting text…",
-                            "Reading this image with the Ollama vision model",
+                            &format!(
+                                "Reading this image with the {} vision model",
+                                self.settings.provider.label()
+                            ),
                         ));
                     } else if let Some(err) = text_error {
                         side_body = side_body.child(
@@ -21111,6 +24834,7 @@ impl AppState {
                                 let w_px = px1.saturating_sub(px0);
                                 let h_px = py1.saturating_sub(py0);
                                 let is_selected = self.selected_ocr_item == Some(i);
+                                let rel_menu = rel_path.clone();
                                 side_body = side_body.child(
                                     gpui::div()
                                         .id(("ocr-item", i))
@@ -21127,6 +24851,27 @@ impl AppState {
                                         .border_b_1()
                                         .border_color(rgb(border_soft()))
                                         .hover(|s| s.bg(rgb(surface_alt())))
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Right,
+                                            cx.listener(
+                                                move |state: &mut Self,
+                                                      ev: &gpui::MouseDownEvent,
+                                                      _w,
+                                                      cx| {
+                                                    state.selected_ocr_item = Some(i);
+                                                    state.menu = Some(ContextMenuState {
+                                                        target: MenuTarget::ImageText {
+                                                            rel: rel_menu.clone(),
+                                                            index: i,
+                                                        },
+                                                        x: ev.position.x.into(),
+                                                        y: ev.position.y.into(),
+                                                        submenu_open: false,
+                                                    });
+                                                    cx.notify();
+                                                },
+                                            ),
+                                        )
                                         .on_click(cx.listener(
                                             move |state: &mut Self,
                                                   _ev: &gpui::ClickEvent,
@@ -21352,7 +25097,7 @@ impl AppState {
                 }
                 None => {
                     body = body.child(image_empty_state(
-                        "🖼",
+                        "assets/svgs/image.svg@72",
                         "Select an image to preview",
                         "",
                     ));
@@ -21474,8 +25219,9 @@ impl gpui::Render for AppState {
         let nav_items: Vec<(&str, Option<&'static str>, &str)> = vec![
             ("📂", Some("assets/svgs/projects-grid.svg"), "Projects"),
             ("💾", Some("assets/svgs/floppy-pencil.svg"), "Save Editor"),
-            ("🎮", None, "Cheats"),
-            ("⚙", None, "Settings"),
+            ("🎮", Some("assets/svgs/cheats.svg"), "Cheats"),
+            ("📊", Some("assets/svgs/analythics.svg"), "Analytics"),
+            ("⚙", Some("assets/svgs/settings.svg"), "Settings"),
         ];
 
         for (ni, (icon, icon_path, label)) in nav_items.iter().enumerate() {
@@ -21483,6 +25229,7 @@ impl gpui::Render for AppState {
                 0 => NavPage::Projects,
                 1 => NavPage::SaveEditor,
                 2 => NavPage::Cheats,
+                3 => NavPage::Analytics,
                 _ => NavPage::Settings,
             };
             let is_active = self.active_nav == page;
@@ -21737,10 +25484,9 @@ impl gpui::Render for AppState {
                         .w_full()
                         .py_16()
                         .child(
-                            gpui::div()
-                                .text_2xl()
-                                .text_color(rgb(text_faint()))
-                                .child("📖"),
+                            gpui::img("assets/svgs/glossary.svg@56")
+                                .w(px(56.))
+                                .h(px(56.)),
                         )
                         .child(
                             gpui::div()
@@ -21885,13 +25631,30 @@ impl gpui::Render for AppState {
                                 gpui::div()
                                     .text_sm()
                                     .text_color(rgb(text_secondary()))
-                                    .child("Mima runs fully local — point it at your Ollama instance."),
+                                    .child(
+                                        "Choose one AI provider — Ollama (local), OpenCode (local/cloud models) or Claude (Anthropic API).",
+                                    ),
                             ),
                     )
                     .child(gpui::div().flex_1()),
             );
 
             // ── AI Engine card ──
+            let provider = self.settings.provider;
+            let provider_label = provider.label();
+            let status_dot = match &self.models_status {
+                ModelsStatus::Loaded => rgb(green()),
+                ModelsStatus::Loading => rgb(yellow()),
+                ModelsStatus::Error(_) => rgb(red()),
+                ModelsStatus::NotLoaded => rgb(text_faint()),
+            };
+            let opencode_url_focused = self.opencode_url_focus.is_focused(&*w);
+            let opencode_password_focused = self.opencode_password_focus.is_focused(&*w);
+            let claude_url_focused = self.claude_url_focus.is_focused(&*w);
+            let claude_api_key_focused = self.claude_api_key_focus.is_focused(&*w);
+            let opencode_endpoint = self.settings.provider_config().handler().endpoint;
+            let claude_endpoint = self.settings.provider_config().handler().endpoint;
+
             let mut ai_card = gpui::div()
                 .id("ai-card")
                 .flex()
@@ -21905,9 +25668,7 @@ impl gpui::Render for AppState {
                 .bg(rgb(surface()))
                 .border_1()
                 .border_color(rgb(border()))
-                .rounded_lg();
-
-            ai_card = ai_card
+                .rounded_lg()
                 .child(
                     gpui::div()
                         .flex()
@@ -21917,7 +25678,7 @@ impl gpui::Render for AppState {
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(rgb(text_faint()))
-                                .child("OLLAMA"),
+                                .child("AI PROVIDER"),
                         )
                         .child(gpui::div().flex_1())
                         .child(
@@ -21936,9 +25697,53 @@ impl gpui::Render for AppState {
                                 ))
                                 .child("↻ Refresh"),
                         ),
-                )
-                // host row
+                );
+
+            // Provider selector — only one active backend at a time.
+            let mut provider_row = gpui::div().flex().items_center().gap_1().flex_wrap();
+            for (i, (p, label)) in [
+                (AiProvider::Ollama, "Ollama"),
+                (AiProvider::OpenCode, "OpenCode"),
+                (AiProvider::Claude, "Claude"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let selected = self.settings.provider == p;
+                provider_row = provider_row.child(
+                    gpui::div()
+                        .id(("provider", i))
+                        .px_3()
+                        .py_1()
+                        .rounded_sm()
+                        .text_sm()
+                        .bg(if selected { rgb(accent()) } else { rgb(surface_alt()) })
+                        .text_color(if selected {
+                            rgb(cta_text())
+                        } else {
+                            rgb(text_secondary())
+                        })
+                        .hover(|s| s.bg(rgb(border())))
+                        .on_click(cx.listener(
+                            move |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                state.set_provider(p, cx);
+                            },
+                        ))
+                        .child(label),
+                );
+            }
+            ai_card = ai_card
+                .child(provider_row)
                 .child(
+                    gpui::div()
+                        .text_xs()
+                        .text_color(rgb(text_faint()))
+                        .child("Only the selected provider is used for translation, image OCR and save-field explanations."),
+                );
+
+            if provider == AiProvider::Ollama {
+                // host row
+                ai_card = ai_card.child(
                     gpui::div()
                         .flex()
                         .items_center()
@@ -21958,16 +25763,11 @@ impl gpui::Render for AppState {
                                 .child(self.settings.ollama_host.clone()),
                         )
                         .child(
-                            gpui::div().w_2().h_2().rounded_full().bg(match &self.models_status {
-                                ModelsStatus::Loaded => rgb(green()),
-                                ModelsStatus::Loading => rgb(yellow()),
-                                ModelsStatus::Error(_) => rgb(red()),
-                                ModelsStatus::NotLoaded => rgb(text_faint()),
-                            }),
+                            gpui::div().w_2().h_2().rounded_full().bg(status_dot),
                         ),
-                )
+                );
                 // port row with stepper
-                .child(
+                ai_card = ai_card.child(
                     gpui::div()
                         .flex()
                         .items_center()
@@ -22040,6 +25840,467 @@ impl gpui::Render for AppState {
                                 .child("+"),
                         ),
                 );
+            } else if provider == AiProvider::OpenCode {
+                // OpenCode server + optional credentials. Blank URL/password
+                // auto-discovers the local `opencode serve` service.
+                ai_card = ai_card
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                gpui::div()
+                                    .text_sm()
+                                    .text_color(rgb(text_secondary()))
+                                    .child("OpenCode server"),
+                            )
+                            .child(gpui::div().flex_1())
+                            .child(
+                                gpui::div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(text_primary()))
+                                    .child(opencode_endpoint.clone()),
+                            )
+                            .child(gpui::div().w_2().h_2().rounded_full().bg(status_dot)),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(text_faint()))
+                                    .child("SERVER URL"),
+                            )
+                            .child(
+                                gpui::div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(settings_text_input(
+                                        SettingsInputField::OpenCodeUrl,
+                                        &self.opencode_url_input,
+                                        &self.opencode_url_edit,
+                                        &self.opencode_url_focus,
+                                        opencode_url_focused,
+                                        cx,
+                                    ))
+                                    .child(
+                                        gpui::div()
+                                            .id("opencode-url-apply")
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(cta()))
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(cta_text()))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(cta_hover())))
+                                            .on_click(cx.listener(
+                                                |state: &mut Self, _ev, _w, cx| {
+                                                    state.apply_opencode_settings(cx);
+                                                },
+                                            ))
+                                            .child("Save"),
+                                    )
+                                    .child(
+                                        gpui::div()
+                                            .id("opencode-use-local")
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(surface_alt()))
+                                            .border_1()
+                                            .border_color(rgb(border()))
+                                            .text_sm()
+                                            .text_color(rgb(text_secondary()))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(border())))
+                                            .on_click(cx.listener(
+                                                |state: &mut Self, _ev, _w, cx| {
+                                                    state.reset_opencode_local_service(cx);
+                                                },
+                                            ))
+                                            .child("Local service"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(text_faint()))
+                                    .child("PASSWORD"),
+                            )
+                            .child(
+                                gpui::div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(settings_text_input(
+                                        SettingsInputField::OpenCodePassword,
+                                        &self.opencode_password_input,
+                                        &self.opencode_password_edit,
+                                        &self.opencode_password_focus,
+                                        opencode_password_focused,
+                                        cx,
+                                    ))
+                                    .child(
+                                        gpui::div()
+                                            .id("opencode-password-apply")
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(cta()))
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(cta_text()))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(cta_hover())))
+                                            .on_click(cx.listener(
+                                                |state: &mut Self, _ev, _w, cx| {
+                                                    state.apply_opencode_settings(cx);
+                                                },
+                                            ))
+                                            .child("Save"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        gpui::div()
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child("Leave URL and password blank to use the local OpenCode service (~/.local/state/opencode/service.json). Start it with `opencode serve` if needed."),
+                    )
+                    .child(gpui::div().h(px(1.)).w_full().bg(rgb(border())))
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(text_faint()))
+                                    .child("USAGE & LIMITS"),
+                            )
+                            .child(gpui::div().flex_1())
+                            .child(
+                                gpui::div()
+                                    .id("refresh-usage-btn")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .text_xs()
+                                    .text_color(rgb(accent()))
+                                    .hover(|s| s.bg(rgb(surface_alt())))
+                                    .on_click(cx.listener(
+                                        |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                            state.fetch_usage(cx);
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child("↻ Refresh"),
+                            ),
+                    );
+
+                ai_card = match &self.ai_usage_status {
+                    ModelsStatus::NotLoaded => ai_card.child(
+                        gpui::div()
+                            .text_sm()
+                            .text_color(rgb(text_faint()))
+                            .child("Usage info not loaded yet."),
+                    ),
+                    ModelsStatus::Loading => ai_card.child(
+                        gpui::div()
+                            .text_sm()
+                            .text_color(rgb(text_secondary()))
+                            .child("Loading OpenCode usage and plan limits…"),
+                    ),
+                    ModelsStatus::Error(e) => ai_card.child(
+                        gpui::div()
+                            .text_sm()
+                            .text_color(rgb(red()))
+                            .child(format!("Usage unavailable: {e}")),
+                    ),
+                    ModelsStatus::Loaded => {
+                        if let Some(usage) = self.ai_usage.as_ref() {
+                            let mut body = gpui::div().flex().flex_col().gap_2();
+                            if let Some(go) = &usage.go {
+                                body = body
+                                    .child(usage_meter_line("Rolling", &go.rolling))
+                                    .child(usage_meter_line("Weekly", &go.weekly))
+                                    .child(usage_meter_line("Monthly", &go.monthly));
+                            } else if usage.note.is_none() {
+                                body = body.child(
+                                    gpui::div()
+                                        .text_sm()
+                                        .text_color(rgb(text_faint()))
+                                        .child("OpenCode Go plan usage is not available for this credential/server."),
+                                );
+                            }
+                            for budget in &usage.budgets {
+                                let reset = budget
+                                    .resets_at_ms
+                                    .map(|ms| format!(" · resets {}", format_reset_eta(ms)))
+                                    .unwrap_or_default();
+                                let label = if budget.id.trim().is_empty() {
+                                    "Console budget".to_string()
+                                } else {
+                                    format!("Console budget {}", budget.id)
+                                };
+                                body = body.child(
+                                    gpui::div()
+                                        .text_sm()
+                                        .text_color(rgb(text_secondary()))
+                                        .child(format!(
+                                            "{label}: {} spent of {}{reset}",
+                                            format_usd_amount(budget.spent_usd),
+                                            format_usd_amount(budget.limit_usd),
+                                        )),
+                                );
+                            }
+                            if let Some(t) = &usage.session_tokens {
+                                let total = t
+                                    .input
+                                    .saturating_add(t.output)
+                                    .saturating_add(t.reasoning);
+                                body = body.child(
+                                    gpui::div()
+                                        .text_sm()
+                                        .text_color(rgb(text_secondary()))
+                                        .child(format!(
+                                            "Tokens used in OpenCode local sessions: {} total ({} input · {} output · {} reasoning · {} cache read)",
+                                            format_token_count(total),
+                                            format_token_count(t.input),
+                                            format_token_count(t.output),
+                                            format_token_count(t.reasoning),
+                                            format_token_count(t.cache_read),
+                                        )),
+                                );
+                            }
+                            if let Some(m) = &usage.selected_model {
+                                body = body.child(
+                                    gpui::div()
+                                        .text_sm()
+                                        .text_color(rgb(text_secondary()))
+                                        .child(format!(
+                                            "Selected model {}/{}: {} tokens ({} in · {} out · {} reasoning) · {} steps",
+                                            m.provider_id,
+                                            m.model_id,
+                                            format_token_count(
+                                                m.tokens.input
+                                                    .saturating_add(m.tokens.output)
+                                                    .saturating_add(m.tokens.reasoning)
+                                            ),
+                                            format_token_count(m.tokens.input),
+                                            format_token_count(m.tokens.output),
+                                            format_token_count(m.tokens.reasoning),
+                                            m.steps,
+                                        )),
+                                );
+                            }
+                            if let Some(cost) = usage.session_cost {
+                                if cost > 0.0 {
+                                    body = body.child(
+                                        gpui::div()
+                                            .text_sm()
+                                            .text_color(rgb(text_secondary()))
+                                            .child(format!(
+                                                "OpenCode local session cost: {}",
+                                                format_usd_amount(cost)
+                                            )),
+                                    );
+                                }
+                            }
+                            body = body.child(
+                                gpui::div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(rgb(text_faint()))
+                                    .child("Go meters include every request on the OpenCode Go key, including Mima's. Token totals are from OpenCode's local session history. Free models (`opencode/*-free`) use OpenCode's separate free-plan quota and report a retry time when exhausted."),
+                            );
+                            if let Some(note) = &usage.note {
+                                body = body.child(
+                                    gpui::div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(rgb(yellow()))
+                                        .child(note.clone()),
+                                );
+                            }
+                            ai_card.child(body)
+                        } else {
+                            ai_card.child(
+                                gpui::div()
+                                    .text_sm()
+                                    .text_color(rgb(text_faint()))
+                                    .child("No usage information returned."),
+                            )
+                        }
+                    }
+                };
+            } else {
+                // Claude (Anthropic Messages API) + API key.
+                ai_card = ai_card
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                gpui::div()
+                                    .text_sm()
+                                    .text_color(rgb(text_secondary()))
+                                    .child("Claude API"),
+                            )
+                            .child(gpui::div().flex_1())
+                            .child(
+                                gpui::div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(text_primary()))
+                                    .child(claude_endpoint.clone()),
+                            )
+                            .child(gpui::div().w_2().h_2().rounded_full().bg(status_dot)),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(text_faint()))
+                                    .child("API BASE URL"),
+                            )
+                            .child(
+                                gpui::div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(settings_text_input(
+                                        SettingsInputField::ClaudeUrl,
+                                        &self.claude_url_input,
+                                        &self.claude_url_edit,
+                                        &self.claude_url_focus,
+                                        claude_url_focused,
+                                        cx,
+                                    ))
+                                    .child(
+                                        gpui::div()
+                                            .id("claude-url-apply")
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(cta()))
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(cta_text()))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(cta_hover())))
+                                            .on_click(cx.listener(
+                                                |state: &mut Self, _ev, _w, cx| {
+                                                    state.apply_claude_settings(cx);
+                                                },
+                                            ))
+                                            .child("Save"),
+                                    )
+                                    .child(
+                                        gpui::div()
+                                            .id("claude-url-default")
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(surface_alt()))
+                                            .border_1()
+                                            .border_color(rgb(border()))
+                                            .text_sm()
+                                            .text_color(rgb(text_secondary()))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(border())))
+                                            .on_click(cx.listener(
+                                                |state: &mut Self, _ev, _w, cx| {
+                                                    state.reset_claude_url(cx);
+                                                },
+                                            ))
+                                            .child("Default URL"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(text_faint()))
+                                    .child("API KEY"),
+                            )
+                            .child(
+                                gpui::div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(settings_text_input(
+                                        SettingsInputField::ClaudeApiKey,
+                                        &self.claude_api_key_input,
+                                        &self.claude_api_key_edit,
+                                        &self.claude_api_key_focus,
+                                        claude_api_key_focused,
+                                        cx,
+                                    ))
+                                    .child(
+                                        gpui::div()
+                                            .id("claude-api-key-apply")
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(cta()))
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(cta_text()))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(cta_hover())))
+                                            .on_click(cx.listener(
+                                                |state: &mut Self, _ev, _w, cx| {
+                                                    state.apply_claude_settings(cx);
+                                                },
+                                            ))
+                                            .child("Save"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        gpui::div()
+                            .w_full()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child("Uses Anthropic's Messages API with x-api-key auth. Paste a key from console.anthropic.com; models load from /v1/models. Token usage is recorded exactly in Analytics."),
+                    );
+            }
 
             // model list
             ai_card = match &self.models_status {
@@ -22053,7 +26314,7 @@ impl gpui::Render for AppState {
                     gpui::div()
                         .text_sm()
                         .text_color(rgb(text_secondary()))
-                        .child("Fetching installed models from Ollama…"),
+                        .child(format!("Fetching models from {provider_label}…")),
                 ),
                 ModelsStatus::Error(e) => ai_card.child(
                     gpui::div()
@@ -22064,13 +26325,21 @@ impl gpui::Render for AppState {
                             gpui::div()
                                 .text_sm()
                                 .text_color(rgb(red()))
-                                .child(format!("Cannot reach Ollama: {e}")),
+                                .child(format!("Cannot reach {provider_label}: {e}")),
                         )
                         .child(
                             gpui::div()
                                 .text_sm()
                                 .text_color(rgb(text_faint()))
-                                .child("Start it with: ollama serve"),
+                                .child(match provider {
+                                    AiProvider::Ollama => "Start it with: ollama serve",
+                                    AiProvider::OpenCode => {
+                                        "Start it with: opencode serve (or check the server URL and password above)"
+                                    }
+                                    AiProvider::Claude => {
+                                        "Check the API key and API base URL above, then refresh"
+                                    }
+                                }),
                         ),
                 ),
                 ModelsStatus::Loaded => {
@@ -22079,81 +26348,226 @@ impl gpui::Render for AppState {
                             gpui::div()
                                 .text_sm()
                                 .text_color(rgb(text_secondary()))
-                                .child("No models installed. Run: ollama pull <model>"),
+                                .child(match provider {
+                                    AiProvider::Ollama => {
+                                        "No models installed. Run: ollama pull <model>"
+                                    }
+                                    AiProvider::OpenCode => {
+                                        "No models available. Configure a provider or credential in OpenCode, then refresh."
+                                    }
+                                    AiProvider::Claude => {
+                                        "No models returned. Check that the API key is valid and has Claude model access."
+                                    }
+                                }),
                         )
                     } else {
-                        let mut list = gpui::div()
-                            .id("model-list")
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .max_h_96()
-                            .overflow_y_scroll();
-
-                        for (mi, name) in self.models.iter().enumerate() {
-                            let selected = *name == self.settings.model;
-                            list = list.child(
-                                gpui::div()
-                                    .id(("model", mi))
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(if selected {
-                                        rgb(surface_alt())
-                                    } else {
-                                        rgb(surface())
-                                    })
-                                    .border_1()
-                                    .border_color(if selected {
-                                        rgb(accent())
-                                    } else {
-                                        rgb(border())
-                                    })
-                                    .hover(|s| s.bg(rgb(surface_alt())))
-                                    .on_click({
-                                        let n = name.clone();
-                                        cx.listener(
-                                            move |state: &mut Self,
-                                                  _ev: &gpui::ClickEvent,
-                                                  _w,
-                                                  cx| {
-                                                state.settings.model = n.clone();
-                                                save_settings(&state.settings);
-                                                state.log(format!(
-                                                    "Model set to {}",
-                                                    state.settings.model
-                                                ));
-                                                cx.notify();
-                                            },
-                                        )
-                                    })
-                                    .child(if selected {
-                                        gpui::div()
-                                            .text_sm()
-                                            .text_color(rgb(accent()))
-                                            .child("✓")
-                                    } else {
-                                        gpui::div()
-                                            .text_sm()
-                                            .text_color(rgb(text_faint()))
-                                            .child("○")
-                                    })
-                                    .child(
-                                        gpui::div()
-                                            .text_sm()
-                                            .text_color(if selected {
-                                                rgb(text_primary())
+                        let weak = cx.entity().downgrade();
+                        let models = std::sync::Arc::new(self.models.clone());
+                        let model_count = models.len();
+                        let content_height = model_count as f32 * 58.0;
+                        let list_height = content_height.min(360.0).max(1.0);
+                        let list = gpui::uniform_list(
+                            "model-list",
+                            model_count,
+                            move |range, _w, cx: &mut gpui::App| {
+                                let models = models.clone();
+                                let Some(entity) = weak.upgrade() else {
+                                    return Vec::new();
+                                };
+                                let (active_model, is_opencode) = {
+                                    let state = entity.read(cx);
+                                    (
+                                        state.settings.active_model().to_string(),
+                                        state.settings.provider == AiProvider::OpenCode,
+                                    )
+                                };
+                                range
+                                    .map(|mi| {
+                                        let model = &models[mi];
+                                        let selected = model.id == active_model;
+                                        let model_id = model.id.clone();
+                                        let model_name = model.name.clone();
+                                        let vision = model.supports_vision == Some(true);
+                                        let tier_text = match model.tier.as_str() {
+                                            "go" => "Go".to_string(),
+                                            "free" => "Free".to_string(),
+                                            "local" => "Local".to_string(),
+                                            "claude" => "Claude".to_string(),
+                                            other if !other.is_empty() => other.to_string(),
+                                            _ => String::new(),
+                                        };
+                                        let tier_color = match model.tier.as_str() {
+                                            "go" => rgb(accent()),
+                                            "free" => rgb(green()),
+                                            "claude" => rgb(yellow()),
+                                            _ => rgb(text_faint()),
+                                        };
+                                        let cost_text = match (model.input_cost, model.output_cost) {
+                                            (Some(i), Some(o)) if i > 0.0 || o > 0.0 => {
+                                                Some(format!("${i:.2} in / ${o:.2} out per 1M tokens"))
+                                            }
+                                            _ => None,
+                                        };
+                                        let mut details = gpui::div()
+                                            .flex()
+                                            .flex_col()
+                                            .justify_center()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(
+                                                gpui::div()
+                                                    .text_sm()
+                                                    .truncate()
+                                                    .text_color(if selected {
+                                                        rgb(text_primary())
+                                                    } else {
+                                                        rgb(text_secondary())
+                                                    })
+                                                    .child(model_id.clone()),
+                                            );
+                                        if model_name != model_id {
+                                            details = details.child(
+                                                gpui::div()
+                                                    .text_xs()
+                                                    .truncate()
+                                                    .text_color(rgb(text_faint()))
+                                                    .child(model_name),
+                                            );
+                                        }
+                                        if let Some(cost) = &cost_text {
+                                            details = details.child(
+                                                gpui::div()
+                                                    .text_xs()
+                                                    .truncate()
+                                                    .text_color(rgb(text_faint()))
+                                                    .child(cost.clone()),
+                                            );
+                                        }
+                                        let click_weak = entity.downgrade();
+                                        let n = model_id.clone();
+                                        let mut row = gpui::div()
+                                            .id(("model", mi))
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .w_full()
+                                            .h(px(58.))
+                                            .px_3()
+                                            .rounded_md()
+                                            .overflow_hidden()
+                                            .bg(if selected {
+                                                rgb(surface_alt())
                                             } else {
-                                                rgb(text_secondary())
+                                                rgb(surface())
                                             })
-                                            .child(name.clone()),
-                                    ),
-                            );
+                                            .border_1()
+                                            .border_color(if selected {
+                                                rgb(accent())
+                                            } else {
+                                                rgb(border())
+                                            })
+                                            .hover(|s| s.bg(rgb(surface_alt())))
+                                            .on_click(move |_ev: &gpui::ClickEvent,
+                                                            _w: &mut gpui::Window,
+                                                            cx: &mut gpui::App| {
+                                                let Some(entity) = click_weak.upgrade() else {
+                                                    return;
+                                                };
+                                                let n = n.clone();
+                                                let _ = entity.update(
+                                                    cx,
+                                                    |state: &mut AppState,
+                                                     cx: &mut gpui::Context<AppState>| {
+                                                        state.settings.set_active_model(n);
+                                                        save_settings(&state.settings);
+                                                        state.log(format!(
+                                                            "Model set to {}",
+                                                            state.settings.active_model()
+                                                        ));
+                                                        if is_opencode {
+                                                            state.fetch_usage(cx);
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                );
+                                            })
+                                            .child(if selected {
+                                                gpui::div()
+                                                    .text_sm()
+                                                    .text_color(rgb(accent()))
+                                                    .child("✓")
+                                            } else {
+                                                gpui::div()
+                                                    .text_sm()
+                                                    .text_color(rgb(text_faint()))
+                                                    .child("○")
+                                            })
+                                            .child(details);
+                                        if !tier_text.is_empty() {
+                                            row = row.child(
+                                                gpui::div()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .text_xs()
+                                                    .bg(rgb(surface_alt()))
+                                                    .text_color(tier_color)
+                                                    .child(tier_text),
+                                            );
+                                        }
+                                        if vision {
+                                            row = row.child(
+                                                gpui::div()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .text_xs()
+                                                    .bg(rgb(surface_alt()))
+                                                    .text_color(rgb(text_faint()))
+                                                    .child("vision"),
+                                            );
+                                        }
+                                        row
+                                    })
+                                    .collect::<Vec<_>>()
+                            },
+                        )
+                        .w_full()
+                        .h(px(list_height))
+                        .track_scroll(self.models_scroll.clone());
+                        let mut list_wrap = gpui::div()
+                            .id("model-list-wrap")
+                            .relative()
+                            .flex()
+                            .w_full()
+                            .rounded_md()
+                            .bg(rgb(surface()))
+                            .overflow_hidden()
+                            .on_scroll_wheel(cx.listener(
+                                |_state: &mut Self,
+                                 _ev: &gpui::ScrollWheelEvent,
+                                 _w,
+                                 cx| {
+                                    // Scrolling the model chooser must not also
+                                    // scroll the settings page behind it.
+                                    cx.stop_propagation();
+                                },
+                            ))
+                            .child(list);
+                        if let Some(geom) = scrollbar_geom_for_content(
+                            &self.models_scroll.0.borrow(),
+                            content_height,
+                            list_height,
+                        ) {
+                            list_wrap = list_wrap.child(scrollbar_overlay(
+                                geom,
+                                self.models_scroll.clone(),
+                                ScrollTarget::Models,
+                                cx.entity().downgrade(),
+                                self.scroll_drag.map(|d| d.target)
+                                    == Some(ScrollTarget::Models),
+                            ));
                         }
-                        ai_card.child(list)
+                        ai_card.child(list_wrap)
                     }
                 }
             };
@@ -22610,7 +27024,7 @@ impl gpui::Render for AppState {
                                 .flex_wrap()
                                 .child({
                                     let selected =
-                                        self.settings.cache_target() == CacheLocation::Config;
+                                        self.cache_target() == CacheLocation::Config;
                                     gpui::div()
                                         .id("cache-location-config")
                                         .px_3()
@@ -22640,7 +27054,7 @@ impl gpui::Render for AppState {
                                 })
                                 .child({
                                     let selected =
-                                        self.settings.cache_target() == CacheLocation::Project;
+                                        self.cache_target() == CacheLocation::Project;
                                     gpui::div()
                                         .id("cache-location-project")
                                         .px_3()
@@ -22739,6 +27153,113 @@ impl gpui::Render for AppState {
                         .text_sm()
                         .text_color(rgb(text_faint()))
                         .child("Projects and settings are stored as plain JSON — edit or back them up freely."),
+                )
+                .child(gpui::div().h(px(1.)).w_full().bg(rgb(border())))
+                .child(
+                    gpui::div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            gpui::div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    gpui::div()
+                                        .text_sm()
+                                        .text_color(rgb(text_secondary()))
+                                        .child("Local-only analytics"),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(rgb(text_faint()))
+                                        .child("Strings/images translated, tokens used, projects, models and providers are recorded only in ~/.config/Mima/analytics.jsonl and never sent online. Disable to stop collecting new events; existing history remains until cleared."),
+                                ),
+                        )
+                        .child(
+                            gpui::div()
+                                .id("analytics-toggle")
+                                .px_3()
+                                .py_1()
+                                .rounded_full()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .bg(if self.settings.analytics_enabled {
+                                    rgb(accent())
+                                } else {
+                                    rgb(surface_alt())
+                                })
+                                .text_color(if self.settings.analytics_enabled {
+                                    rgb(cta_text())
+                                } else {
+                                    rgb(text_secondary())
+                                })
+                                .hover(|s| s.bg(rgb(border())))
+                                .on_click(cx.listener(
+                                    |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                                        state.settings.analytics_enabled =
+                                            !state.settings.analytics_enabled;
+                                        save_settings(&state.settings);
+                                        state.log(format!(
+                                            "Local analytics {}",
+                                            if state.settings.analytics_enabled {
+                                                "enabled"
+                                            } else {
+                                                "disabled"
+                                            }
+                                        ));
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(if self.settings.analytics_enabled {
+                                    "On"
+                                } else {
+                                    "Off"
+                                }),
+                        ),
+                )
+                .child(
+                    gpui::div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            gpui::div()
+                                .text_xs()
+                                .text_color(rgb(text_faint()))
+                                .child(
+                                    mima_core::analytics::analytics_path()
+                                        .map(|p| short_path(&p))
+                                        .unwrap_or_else(|| "~/.config/Mima/analytics.jsonl".into()),
+                                ),
+                        )
+                        .child(gpui::div().flex_1())
+                        .child(
+                            gpui::div()
+                                .id("analytics-clear-btn")
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(surface_alt()))
+                                .border_1()
+                                .border_color(rgb(border()))
+                                .text_sm()
+                                .text_color(rgb(text_secondary()))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(border())))
+                                .on_click(cx.listener(
+                                    |state: &mut Self, _ev, _w, cx| {
+                                        state.clear_analytics_data(cx);
+                                    },
+                                ))
+                                .child("Clear analytics data"),
+                        ),
                 );
 
             // ── Games card ──
@@ -22796,7 +27317,8 @@ impl gpui::Render for AppState {
                                 .items_center()
                                 .gap_2()
                                 .w_full()
-                                .child(settings_games_prefix_input(
+                                .child(settings_text_input(
+                                    SettingsInputField::GamesPrefix,
                                     &self.games_prefix_input,
                                     &self.games_prefix_edit,
                                     &self.games_prefix_focus,
@@ -23207,6 +27729,236 @@ impl gpui::Render for AppState {
                         .child("Local-only. Translation tools write the project cache. The server starts with Mima and stops when Mima quits; changing the port restarts it."),
                 );
 
+            let ok_count = self
+                .system_checks
+                .iter()
+                .filter(|i| i.status == CheckStatus::Ok)
+                .count();
+            let warn_count = self
+                .system_checks
+                .iter()
+                .filter(|i| i.status == CheckStatus::Warning)
+                .count();
+            let error_count = self
+                .system_checks
+                .iter()
+                .filter(|i| i.status == CheckStatus::Error)
+                .count();
+            let mut checks_card = gpui::div()
+                .id("checks-card")
+                .flex()
+                .flex_col()
+                .gap_3()
+                .w_full()
+                .max_w(px(960.))
+                .flex_shrink_0()
+                .px_4()
+                .py_4()
+                .bg(rgb(surface()))
+                .border_1()
+                .border_color(rgb(border()))
+                .rounded_lg()
+                .child(
+                    gpui::div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            gpui::div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    gpui::div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(text_faint()))
+                                        .child("SYSTEM CHECK"),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .text_xs()
+                                        .text_color(rgb(text_secondary()))
+                                        .child("Checks local tools, the active AI provider, fonts/images and storage. Missing optional tools only disable the features that need them."),
+                                ),
+                        )
+                        .child(
+                            gpui::div()
+                                .id("checks-refresh-btn")
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(cta()))
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(cta_text()))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(cta_hover())))
+                                .on_click(cx.listener(
+                                    |state: &mut Self, _ev, _w, cx| {
+                                        state.run_system_checks(cx);
+                                    },
+                                ))
+                                .child(if self.system_checks_loading {
+                                    "Checking…"
+                                } else {
+                                    "Run checks"
+                                }),
+                        ),
+                );
+            if self.system_checks_loading && self.system_checks.is_empty() {
+                checks_card = checks_card.child(
+                    gpui::div()
+                        .text_sm()
+                        .text_color(rgb(text_secondary()))
+                        .child("Checking local tools and provider connection…"),
+                );
+            } else if self.system_checks_loaded {
+                if self.system_checks_at_ms > 0 {
+                    checks_card = checks_card.child(
+                        gpui::div()
+                            .text_xs()
+                            .text_color(rgb(text_faint()))
+                            .child(format!(
+                                "Last checked {}",
+                                mima_core::format_unix_ms_utc(self.system_checks_at_ms)
+                            )),
+                    );
+                }
+                checks_card = checks_card.child(
+                    gpui::div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            gpui::div()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgb(surface_alt()))
+                                .text_xs()
+                                .text_color(rgb(green()))
+                                .child(format!("{ok_count} OK")),
+                        )
+                        .child(
+                            gpui::div()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgb(surface_alt()))
+                                .text_xs()
+                                .text_color(rgb(if warn_count > 0 {
+                                    yellow()
+                                } else {
+                                    text_faint()
+                                }))
+                                .child(format!("{warn_count} warning{}", if warn_count == 1 { "" } else { "s" })),
+                        )
+                        .child(
+                            gpui::div()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgb(surface_alt()))
+                                .text_xs()
+                                .text_color(rgb(if error_count > 0 {
+                                    red()
+                                } else {
+                                    text_faint()
+                                }))
+                                .child(format!("{error_count} error{}", if error_count == 1 { "" } else { "s" })),
+                        ),
+                );
+                let mut last_category = String::new();
+                for item in &self.system_checks {
+                    if item.category != last_category {
+                        last_category = item.category.clone();
+                        checks_card = checks_card.child(
+                            gpui::div()
+                                .pt_1()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(text_faint()))
+                                .child(item.category.to_uppercase()),
+                        );
+                    }
+                    let (dot, badge, badge_color) = match item.status {
+                        CheckStatus::Ok => (green(), "OK", green()),
+                        CheckStatus::Warning => (yellow(), "WARN", yellow()),
+                        CheckStatus::Error => (red(), "ERROR", red()),
+                    };
+                    let mut row = gpui::div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(surface_alt()))
+                        .border_1()
+                        .border_color(rgb(border()))
+                        .child(
+                            gpui::div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .w_full()
+                                .child(gpui::div().w_2().h_2().rounded_full().bg(rgb(dot)))
+                                .child(
+                                    gpui::div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(text_primary()))
+                                        .child(item.label.clone()),
+                                )
+                                .child(
+                                    gpui::div()
+                                        .px_2()
+                                        .py(px(1.))
+                                        .rounded_sm()
+                                        .bg(rgb(surface()))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(badge_color))
+                                        .child(badge),
+                                ),
+                        )
+                        .child(
+                            gpui::div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(rgb(text_secondary()))
+                                .child(item.detail.clone()),
+                        );
+                    if let Some(hint) = &item.hint {
+                        row = row.child(
+                            gpui::div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(rgb(yellow()))
+                                .child(format!("Fix: {hint}")),
+                        );
+                    }
+                    checks_card = checks_card.child(row);
+                }
+            } else {
+                checks_card = checks_card.child(
+                    gpui::div()
+                        .text_sm()
+                        .text_color(rgb(text_faint()))
+                        .child("Click Run checks to inspect this computer."),
+                );
+            }
+
             let mut settings_nav = gpui::div()
                 .id("settings-nav")
                 .flex()
@@ -23220,7 +27972,8 @@ impl gpui::Render for AppState {
                 (SettingsTab::Translation, "⇄", "Translation"),
                 (SettingsTab::Appearance, "◐", "Appearance"),
                 (SettingsTab::Storage, "▤", "Storage"),
-                (SettingsTab::Games, "🎮", "Games"),
+                (SettingsTab::Games, "assets/svgs/cheats.svg@18", "Games"),
+                (SettingsTab::Checks, "✓", "System Check"),
                 (SettingsTab::Mcp, "⚡", "MCP Server"),
             ];
             for (index, (tab, icon, label)) in tabs.iter().copied().enumerate() {
@@ -23252,6 +28005,9 @@ impl gpui::Render for AppState {
                         .on_click(cx.listener(
                             move |state: &mut Self, _ev, _w, cx| {
                                 state.settings_tab = tab;
+                                if tab == SettingsTab::Checks {
+                                    state.run_system_checks(cx);
+                                }
                                 cx.notify();
                             },
                         ))
@@ -23264,7 +28020,14 @@ impl gpui::Render for AppState {
                                 } else {
                                     rgb(text_faint())
                                 })
-                                .child(icon),
+                                .child(if icon.starts_with("assets/") {
+                                    gpui::img(icon)
+                                        .w(px(18.))
+                                        .h(px(18.))
+                                        .into_any_element()
+                                } else {
+                                    gpui::div().child(icon).into_any_element()
+                                }),
                         )
                         .child(label),
                 );
@@ -23276,6 +28039,7 @@ impl gpui::Render for AppState {
                 SettingsTab::Appearance => theme_card,
                 SettingsTab::Storage => storage_card,
                 SettingsTab::Games => games_card,
+                SettingsTab::Checks => checks_card,
                 SettingsTab::Mcp => mcp_card,
             };
 
@@ -23302,6 +28066,9 @@ impl gpui::Render for AppState {
                     .child(settings_content),
             );
             content = content.child(settings_view);
+
+        } else if self.active_nav == NavPage::Analytics {
+            content = content.child(self.render_analytics_page(w, cx));
 
         } else if self.active_nav == NavPage::SaveEditor {
             content = content.child(self.render_save_editor(w, cx));
@@ -23574,6 +28341,15 @@ impl gpui::Render for AppState {
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(rgb(text_primary()))
                                             .child(entry.name.clone()),
+                                    )
+                                    .child(
+                                        {
+                                            let mut row = gpui::div();
+                                            if entry.encryption.is_some() {
+                                                row = row.child(encryption_badge("Encrypted"));
+                                            }
+                                            row
+                                        },
                                     ),
                             )
                             // Row 2: path
@@ -23600,6 +28376,30 @@ impl gpui::Render for AppState {
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(rgb(text_secondary()))
                                             .child(engine_tag),
+                                    )
+                                    .child(
+                                        {
+                                            let mut row = gpui::div();
+                                            if let Some(enc) = entry.encryption.as_deref() {
+                                                row = row.child(
+                                                    gpui::div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .text_sm()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(rgb(yellow()))
+                                                        .child(
+                                                            gpui::img("assets/svgs/encryption.svg@14")
+                                                                .w(px(13.))
+                                                                .h(px(13.))
+                                                                .flex_shrink_0(),
+                                                        )
+                                                        .child(enc.to_string()),
+                                                );
+                                            }
+                                            row
+                                        },
                                     )
                                     .child(
                                         gpui::div()
@@ -23681,14 +28481,29 @@ impl gpui::Render for AppState {
                         .flex_col()
                         .gap_1()
                         .child(
-                            gpui::div()
-                                .max_w(px(640.))
-                                .text_2xl()
-                                .cjk_font_for(&game_name)
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(rgb(text_primary()))
-                                .truncate()
-                                .child(game_name),
+                            {
+                                let mut title_row = gpui::div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        gpui::div()
+                                            .max_w(px(640.))
+                                            .text_2xl()
+                                            .cjk_font_for(&game_name)
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(text_primary()))
+                                            .truncate()
+                                            .child(game_name),
+                                    );
+                                if let Some(enc) = self.encryption.as_deref() {
+                                    title_row = title_row.child(encryption_badge(&format!(
+                                        "Encrypted · {enc}"
+                                    )));
+                                }
+                                title_row
+                            },
                         )
                         .child(
                             gpui::div()
@@ -23734,8 +28549,8 @@ impl gpui::Render for AppState {
                     .items_center()
                     .gap_2()
                     .mr_2()
+                    .h(px(36.))
                     .px_3()
-                    .py_2()
                     .bg(rgb(surface_alt()))
                     .rounded_md()
                     .text_sm()
@@ -23748,7 +28563,12 @@ impl gpui::Render for AppState {
                             cx.notify();
                         },
                     ))
-                    .child(format!("📖 Glossary · {}", self.glossary.entries.len())),
+                    .child(
+                        gpui::img("assets/svgs/glossary.svg@20")
+                            .w(px(18.))
+                            .h(px(18.)),
+                    )
+                    .child(format!("Glossary · {}", self.glossary.entries.len())),
             );
 
             // Per-project settings: languages, style, name.
@@ -23759,19 +28579,21 @@ impl gpui::Render for AppState {
                     .items_center()
                     .justify_center()
                     .mr_2()
-                    .w_9()
-                    .py_2()
+                    .w(px(36.))
+                    .h(px(36.))
                     .bg(rgb(surface_alt()))
                     .rounded_md()
-                    .text_sm()
-                    .text_color(rgb(text_primary()))
                     .hover(|s| s.bg(rgb(border())))
                     .on_click(cx.listener(
                         |state: &mut Self, _ev: &gpui::ClickEvent, w, cx| {
                             state.open_project_settings(w, cx);
                         },
                     ))
-                    .child("⚙"),
+                    .child(
+                        gpui::img("assets/svgs/settings.svg@20")
+                            .w(px(20.))
+                            .h(px(20.)),
+                    ),
             );
 
             // Translate split button: main action + options menu
@@ -24060,9 +28882,13 @@ impl gpui::Render for AppState {
                 .bg(rgb(surface()))
                 .border_b_1()
                 .border_color(rgb(border()));
-            for (index, (tab, label)) in [
-                (ProjectTab::Strings, "Strings"),
-                (ProjectTab::Images, "Images"),
+            for (index, (tab, label, icon_path)) in [
+                (ProjectTab::Strings, "Strings", None),
+                (
+                    ProjectTab::Images,
+                    "Images",
+                    Some("assets/svgs/image.svg@32"),
+                ),
             ]
             .into_iter()
             .enumerate()
@@ -24109,7 +28935,20 @@ impl gpui::Render for AppState {
                                 cx.notify();
                             },
                         ))
-                        .child(label),
+                        .child(
+                            gpui::div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(match icon_path {
+                                    Some(path) => gpui::img(path)
+                                        .w(px(16.))
+                                        .h(px(16.))
+                                        .into_any_element(),
+                                    None => gpui::div().into_any_element(),
+                                })
+                                .child(label),
+                        ),
                 );
             }
             sidebar = sidebar.child(tab_strip);
@@ -24228,10 +29067,10 @@ impl gpui::Render for AppState {
                     ),
                 )
                 .child(
-                    gpui::div()
-                        .text_sm()
-                        .text_color(rgb(text_faint()))
-                        .child("🔍"),
+                    gpui::img("assets/svgs/search.svg@18")
+                        .w(px(16.))
+                        .h(px(16.))
+                        .flex_shrink_0(),
                 )
                 .child({
                     let mut text_row = gpui::div()
@@ -25531,7 +30370,7 @@ impl gpui::Render for AppState {
                     gpui::div()
                         .text_sm()
                         .text_color(rgb(text_secondary()))
-                        .child("Ollama"),
+                        .child(self.settings.provider.label()),
                 )
                 .child(gpui::div().w_2().h_2().rounded_full().bg(match self.ollama_ok {
                     Some(true) => rgb(green()),
@@ -25727,9 +30566,10 @@ impl gpui::Render for AppState {
                             }
                         },
                     ));
-                    panel = panel.child(menu_item(
+                    panel = panel.child(menu_item_with_icon(
                         ("menu", 5),
-                        "📖 Add translation to glossary",
+                        "assets/svgs/glossary.svg@22",
+                        "Add translation to glossary",
                         has_translation,
                         cx.listener(
                             move |state: &mut Self,
@@ -25954,9 +30794,36 @@ impl gpui::Render for AppState {
                     include,
                     index,
                 } => {
+                    if include {
+                        let rel_translate = rel.clone();
+                        let busy = self.image_text_loading.contains(&rel)
+                            || self.image_translate_loading.contains(&rel);
+                        panel = panel.child(menu_item(
+                            ("menu", 0),
+                            "⚡ Translate checked area",
+                            !busy,
+                            cx.listener(
+                                move |state: &mut Self,
+                                      _ev: &gpui::ClickEvent,
+                                      _w,
+                                      cx| {
+                                    state.menu = None;
+                                    state.translate_image_mask_area(
+                                        rel_translate.clone(),
+                                        index,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                },
+                            ),
+                        ));
+                        panel = panel.child(menu_divider());
+                    }
+                    let rename_id = if include { 1 } else { 0 };
+                    let delete_id = if include { 2 } else { 1 };
                     let rel_rename = rel.clone();
                     panel = panel.child(menu_item(
-                        ("menu", 0),
+                        ("menu", rename_id),
                         "✎ Rename area",
                         true,
                         cx.listener(
@@ -25978,7 +30845,7 @@ impl gpui::Render for AppState {
                     ));
                     panel = panel.child(menu_divider());
                     panel = panel.child(menu_item(
-                        ("menu", 1),
+                        ("menu", delete_id),
                         "🗑 Delete area",
                         true,
                         cx.listener(
@@ -25988,6 +30855,67 @@ impl gpui::Render for AppState {
                                   cx| {
                                 state.menu = None;
                                 state.remove_image_mask(&rel, include, index, cx);
+                                cx.notify();
+                            },
+                        ),
+                    ));
+                }
+                MenuTarget::ImageText { rel, index } => {
+                    let rel_retranslate = rel.clone();
+                    let busy = self.image_text_loading.contains(&rel)
+                        || self.image_translate_loading.contains(&rel);
+                    panel = panel.child(menu_item(
+                        ("menu", 0),
+                        "♻ Retranslate string",
+                        !busy,
+                        cx.listener(
+                            move |state: &mut Self,
+                                  _ev: &gpui::ClickEvent,
+                                  _w,
+                                  cx| {
+                                state.menu = None;
+                                state.retranslate_image_text_item(
+                                    rel_retranslate.clone(),
+                                    index,
+                                    cx,
+                                );
+                                cx.notify();
+                            },
+                        ),
+                    ));
+                    let rel_edit = rel.clone();
+                    panel = panel.child(menu_item(
+                        ("menu", 1),
+                        "✎ Edit text manually…",
+                        true,
+                        cx.listener(
+                            move |state: &mut Self,
+                                  _ev: &gpui::ClickEvent,
+                                  w: &mut gpui::Window,
+                                  cx| {
+                                state.menu = None;
+                                state.open_image_text_edit(
+                                    rel_edit.clone(),
+                                    index,
+                                    w,
+                                    cx,
+                                );
+                                cx.notify();
+                            },
+                        ),
+                    ));
+                    panel = panel.child(menu_divider());
+                    panel = panel.child(menu_item(
+                        ("menu", 2),
+                        "Hide text",
+                        true,
+                        cx.listener(
+                            move |state: &mut Self,
+                                  _ev: &gpui::ClickEvent,
+                                  _w,
+                                  cx| {
+                                state.menu = None;
+                                state.hide_image_text(&rel, index, cx);
                                 cx.notify();
                             },
                         ),
@@ -26183,7 +31111,7 @@ impl gpui::Render for AppState {
                         );
 
                     let default_label =
-                        format!("Default · {}", self.settings.model);
+                        format!("Default · {}", self.settings.active_model());
                     {
                         let inds = indices.clone();
                         sub = sub.child(menu_item(
@@ -26209,7 +31137,7 @@ impl gpui::Render for AppState {
                     }
                     for (mi, model) in self.models.iter().enumerate() {
                         let inds = indices.clone();
-                        let model = model.clone();
+                        let model = model.id.clone();
                         let label = model.clone();
                         sub = sub.child(menu_item(
                             ("submenu", mi + 1),
@@ -26404,6 +31332,7 @@ impl gpui::Render for AppState {
                                         ScrollTarget::CheatLocale => {
                                             state.cheat_locale_scroll.clone()
                                         }
+                                        ScrollTarget::Models => state.models_scroll.clone(),
                                     };
                                     handle.0.borrow().base_handle.set_offset(
                                         gpui::Point::new(px(0.), px(-pos)),
@@ -26693,6 +31622,23 @@ impl gpui::Render for AppState {
                 .with_priority(100),
             );
         }
+        if let Some((backdrop, panel)) = self.render_image_text_edit_modal(w, cx) {
+            root = root.child(
+                gpui::deferred(
+                    gpui::div()
+                        .id("modal-layer")
+                        .occlude()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .w_full()
+                        .h_full()
+                        .child(backdrop)
+                        .child(panel),
+                )
+                .with_priority(100),
+            );
+        }
         if let Some((backdrop, panel)) = self.render_text_style_modal(w, cx) {
             let mut layer = gpui::div()
                 .id("modal-layer")
@@ -26852,6 +31798,34 @@ impl gpui::AssetSource for MimaAssets {
                 include_str!("../../../assets/svgs/floppy-pencil.svg"),
                 26,
             ),
+            "assets/svgs/image.svg" => (
+                include_str!("../../../assets/svgs/image.svg"),
+                32,
+            ),
+            "assets/svgs/analythics.svg" => (
+                include_str!("../../../assets/svgs/analythics.svg"),
+                26,
+            ),
+            "assets/svgs/settings.svg" => (
+                include_str!("../../../assets/svgs/settings.svg"),
+                26,
+            ),
+            "assets/svgs/cheats.svg" => (
+                include_str!("../../../assets/svgs/cheats.svg"),
+                26,
+            ),
+            "assets/svgs/search.svg" => (
+                include_str!("../../../assets/svgs/search.svg"),
+                20,
+            ),
+            "assets/svgs/glossary.svg" => (
+                include_str!("../../../assets/svgs/glossary.svg"),
+                26,
+            ),
+            "assets/svgs/encryption.svg" => (
+                include_str!("../../../assets/svgs/encryption.svg"),
+                18,
+            ),
             "assets/svgs/floppy-base.svg" => (
                 include_str!("../../../assets/svgs/floppy-base.svg"),
                 22,
@@ -26902,9 +31876,44 @@ impl gpui::AssetSource for MimaAssets {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let demo_mode = args.iter().skip(1).any(|arg| arg == "--demo");
+    let game_path = if demo_mode {
+        None
+    } else {
+        args.get(1).cloned()
+    };
+
+    // Demo sessions are ephemeral: clean stale leftovers from older builds or
+    // crashed sessions, suppress local analytics, and create a fresh temp game.
+    mima_core::demo::cleanup_stale_demo_artifacts();
+    cleanup_demo_projects_on_disk();
+    if demo_mode {
+        mima_core::analytics::set_demo_mode(true);
+    }
+    let (demo_path, demo_error) = if demo_mode {
+        match mima_core::demo::create_demo_session() {
+            Ok(path) => (Some(path), None),
+            Err(e) => {
+                eprintln!("[mima] demo game failed: {e}");
+                (None, Some(format!("{e}")))
+            }
+        }
+    } else {
+        (None, None)
+    };
 
     Application::new().with_assets(MimaAssets).run(move |cx: &mut App| {
-        let game_path = args.get(1).cloned();
+        let cleanup_root = demo_path.clone();
+        cx.on_window_closed(move |cx| {
+            if let Some(root) = &cleanup_root {
+                mima_core::demo::remove_demo_session(root);
+                cleanup_demo_projects_on_disk();
+            }
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
 
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         let opts = WindowOptions {
@@ -26917,10 +31926,29 @@ fn main() {
             ..Default::default()
         };
 
-        cx.open_window(opts, |_window, cx| {
+        let demo_path_for_window = demo_path.clone();
+        let demo_error_for_window = demo_error.clone();
+        let game_path_for_window = game_path.clone();
+        cx.open_window(opts, move |_window, cx| {
             cx.new(move |ctx: &mut gpui::Context<AppState>| {
-                let mut state = AppState::new(ctx);
-                if let Some(path) = game_path {
+                let mut state = AppState::new(ctx, demo_mode);
+                if demo_mode {
+                    if let Some(path) = demo_path_for_window.clone() {
+                        state.open_path(path, ctx);
+                        state.toast(
+                            ToastKind::Info,
+                            "Demo mode — temporary demo files/translations are removed when Mima closes",
+                            ctx,
+                        );
+                    } else if let Some(err) = demo_error_for_window.clone() {
+                        state.log(format!("Demo game failed: {err}"));
+                        state.toast(
+                            ToastKind::Error,
+                            format!("Demo game failed: {err}"),
+                            ctx,
+                        );
+                    }
+                } else if let Some(path) = game_path_for_window.clone() {
                     state.open_path(PathBuf::from(path), ctx);
                 }
                 if std::env::var("MIMA_SIM_FILES").is_ok() {
@@ -27303,6 +32331,17 @@ mod save_browser_tests {
         )
         .unwrap();
         assert_eq!(custom.games_prefix, "~/Games/Prefix/Mima/custom");
+
+        let claude: Settings = serde_json::from_str(
+            "{\"provider\":\"claude\",\"claude_url\":\"https://api.anthropic.com\",\"claude_api_key\":\"sk-ant-test\",\"claude_model\":\"claude-sonnet-4-5\"}",
+        )
+        .unwrap();
+        assert_eq!(claude.provider, AiProvider::Claude);
+        assert_eq!(claude.active_model(), "claude-sonnet-4-5");
+        let handler = claude.provider_config().handler();
+        assert_eq!(handler.provider, AiProvider::Claude);
+        assert_eq!(handler.endpoint, "https://api.anthropic.com");
+        assert_eq!(handler.model, "claude-sonnet-4-5");
     }
 
     #[test]

@@ -1,9 +1,8 @@
-//! Detect and extract text baked into game images using a vision-capable
-//! Ollama model.
+//! Detect and extract text baked into game images using the active
+//! vision-capable AI provider.
 
 use crate::images::ImageMaskRegion;
-use anyhow::{anyhow, Context, Result};
-use base64::Engine as _;
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
@@ -38,6 +37,16 @@ pub struct ImageTextRegion {
     /// Optional rotation hint returned by the vision OCR model, in degrees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_rotation: Option<f32>,
+    /// Word-wrap the translated text across multiple lines to fit the box.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wrap: bool,
+    /// Optional manual text size in pixels; None = auto-fit to the box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<f32>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl ImageTextRegion {
@@ -55,8 +64,11 @@ impl ImageTextRegion {
 
 /// Options for [`extract_image_text`].
 pub struct OcrOptions<'a> {
-    pub host: &'a str,
-    pub model: &'a str,
+    pub ai: &'a crate::provider::ProviderConfig,
+    /// Local analytics attribution (optional empty strings are allowed).
+    pub project_id: &'a str,
+    pub project_name: &'a str,
+    pub project_path: &'a str,
 }
 
 const OCR_PROMPT: &str = r##"You are an OCR engine for a game UI image. Extract every visible piece of text, exactly as shown, without translating or explaining.
@@ -77,34 +89,6 @@ fn ocr_prompt(width: u32, height: u32) -> String {
     OCR_PROMPT.replace("{DIMS}", &dims)
 }
 
-#[derive(Serialize)]
-struct OcrMessage {
-    role: String,
-    content: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    images: Vec<String>,
-}
-
-#[derive(Serialize)]
-struct OcrRequest {
-    model: String,
-    messages: Vec<OcrMessage>,
-    stream: bool,
-    think: bool,
-    options: serde_json::Value,
-}
-
-#[derive(Deserialize)]
-struct OcrResponse {
-    message: OcrMessageResponse,
-}
-
-#[derive(Deserialize)]
-struct OcrMessageResponse {
-    #[serde(default)]
-    content: String,
-}
-
 /// Decrypt/prepare `rel_path` and ask a vision model to extract its text.
 pub fn extract_image_text(
     root: &Path,
@@ -112,6 +96,40 @@ pub fn extract_image_text(
     opts: &OcrOptions,
 ) -> Result<Vec<ImageTextRegion>> {
     extract_image_text_with_regions(root, rel_path, opts, &[], &[])
+}
+
+/// Extract only text inside one user-selected check area. This sends a single
+/// upscaled crop (with hidden areas masked) to the vision model instead of the
+/// whole image, making a targeted OCR pass much faster.
+pub fn extract_image_text_in_mask(
+    root: &Path,
+    rel_path: &str,
+    opts: &OcrOptions,
+    mask: &ImageMaskRegion,
+    exclude: &[ImageMaskRegion],
+) -> Result<Vec<ImageTextRegion>> {
+    opts.ai.require_vision()?;
+    let preview = crate::images::load_image_preview(root, rel_path)?;
+    let preview_bytes = std::fs::read(&preview.cache_path)
+        .with_context(|| format!("failed to read preview {}", preview.cache_path.display()))?;
+    let mut img = image::load_from_memory(&preview_bytes)
+        .with_context(|| format!("failed to decode preview for {rel_path}"))?
+        .to_rgba8();
+    let (width, height) = img.dimensions();
+    if width == 0 || height == 0 {
+        bail!("image {rel_path} has no dimensions");
+    }
+    if !exclude.is_empty() {
+        apply_exclude_masks(&mut img, exclude);
+    }
+    let rect = mask.pixel_rect(width, height);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .build()?;
+    let mut regions = ocr_rect_all(&img, rect, &client, opts)?;
+    sort_regions(&mut regions);
+    drop_contained_duplicates(&mut regions);
+    Ok(regions)
 }
 
 /// Extract image text with forced-check (`include`) areas and hidden
@@ -125,7 +143,7 @@ pub fn extract_image_text_with_regions(
     include: &[ImageMaskRegion],
     exclude: &[ImageMaskRegion],
 ) -> Result<Vec<ImageTextRegion>> {
-    crate::translate::require_vision_model(opts.host, opts.model)?;
+    opts.ai.require_vision()?;
     let preview = crate::images::load_image_preview(root, rel_path)?;
     let preview_bytes = std::fs::read(&preview.cache_path)
         .with_context(|| format!("failed to read preview {}", preview.cache_path.display()))?;
@@ -156,10 +174,8 @@ pub fn extract_image_text_with_regions(
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(300))
         .build()?;
-    let url = format!("{}/api/chat", opts.host.trim_end_matches('/'));
     let content = request_ocr(
         &client,
-        &url,
         opts,
         ocr_prompt(width, height),
         &ai_bytes,
@@ -168,11 +184,11 @@ pub fn extract_image_text_with_regions(
 
     if let Some(orig) = &original {
         let ai = ai_image.as_ref().unwrap_or(orig);
-        refine_regions(orig, ai, &mut regions, &client, &url, opts);
+        refine_regions(orig, ai, &mut regions, &client, opts);
         regions.retain(|region| !region_excluded_by_masks(region, exclude));
         for mask in include {
             let rect = mask.pixel_rect(width, height);
-            for found in ocr_rect_all(ai, rect, &client, &url, opts) {
+            for found in ocr_rect_all(ai, rect, &client, opts).unwrap_or_default() {
                 if region_excluded_by_masks(&found, exclude) {
                     continue;
                 }
@@ -357,12 +373,11 @@ fn ocr_rect_all(
     img: &image::RgbaImage,
     rect: (u32, u32, u32, u32),
     client: &reqwest::blocking::Client,
-    url: &str,
     opts: &OcrOptions,
-) -> Vec<ImageTextRegion> {
+) -> Result<Vec<ImageTextRegion>> {
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let pad = 4i32;
     let cx0 = (rect.0 as i32 - pad).clamp(0, w as i32 - 1) as u32;
@@ -372,15 +387,11 @@ fn ocr_rect_all(
     let cw = cx1.saturating_sub(cx0);
     let ch = cy1.saturating_sub(cy0);
     let Some((png_bytes, sw, sh)) = prepare_crop_png(img, cx0, cy0, cw, ch) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let prompt = ocr_prompt(sw, sh);
-    let Ok(content) = request_ocr(client, url, opts, prompt, &png_bytes) else {
-        return Vec::new();
-    };
-    let Ok(crop_regions) = parse_ocr_answer(&content, sw, sh) else {
-        return Vec::new();
-    };
+    let content = request_ocr(client, opts, prompt, &png_bytes)?;
+    let crop_regions = parse_ocr_answer(&content, sw, sh)?;
     let mut out = Vec::new();
     for r in crop_regions {
         let x0 = (cx0 as f32 + r.x0 / 1000.0 * cw as f32) / w as f32 * 1000.0;
@@ -402,49 +413,42 @@ fn ocr_rect_all(
                 ai_outline_color: r.ai_outline_color,
                 rotation: None,
                 ai_rotation: r.ai_rotation,
-            });
+                        wrap: false,
+                        font_size: None,
+        });
         }
     }
-    out
+    Ok(out)
 }
 
 fn request_ocr(
     client: &reqwest::blocking::Client,
-    url: &str,
     opts: &OcrOptions,
     prompt: String,
     image_bytes: &[u8],
 ) -> Result<String> {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(image_bytes);
-    let request = OcrRequest {
-        model: opts.model.to_string(),
-        messages: vec![OcrMessage {
-            role: "user".into(),
-            content: prompt,
-            images: vec![encoded],
-        }],
-        stream: false,
-        think: false,
-        options: serde_json::json!({"temperature": 0.1, "num_predict": 1500}),
-    };
-    let response = client.post(url).json(&request).send().map_err(|e| {
-        if e.is_connect() || e.is_timeout() {
-            anyhow!(
-                "Ollama is not running or unreachable at {} — start it with `ollama serve` and try again",
-                opts.host
-            )
-        } else {
-            anyhow!("Ollama request failed: {e}")
-        }
-    })?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().unwrap_or_default();
-        let snippet: String = body.chars().take(500).collect();
-        return Err(anyhow!("Ollama {status}: {snippet}"));
+    let reply = opts
+        .ai
+        .chat_image_reply(client, &prompt, image_bytes, 0.1, 1500)?;
+    let token_total = reply.tokens.input
+        + reply.tokens.output
+        + reply.tokens.reasoning
+        + reply.tokens.cache_read
+        + reply.tokens.cache_write;
+    if token_total > 0 {
+        crate::analytics::record_analytics_event(crate::analytics::AnalyticsEvent {
+            operation: "ocr".into(),
+            tokens: reply.tokens,
+            tokens_estimated: reply.estimated,
+            project_id: opts.project_id.to_string(),
+            project_name: opts.project_name.to_string(),
+            project_path: opts.project_path.to_string(),
+            provider: opts.ai.provider.id().to_string(),
+            model: opts.ai.model.clone(),
+            ..Default::default()
+        });
     }
-    let body: OcrResponse = response.json()?;
-    Ok(body.message.content)
+    Ok(reply.text)
 }
 
 fn is_badge_like_text(text: &str) -> bool {
@@ -472,7 +476,6 @@ fn refine_regions(
     ai_img: &image::RgbaImage,
     regions: &mut [ImageTextRegion],
     client: &reqwest::blocking::Client,
-    url: &str,
     opts: &OcrOptions,
 ) {
     let (w, h) = img.dimensions();
@@ -524,9 +527,9 @@ fn refine_regions(
             }
         }
         let refined = refine_region_box(img, region);
-        let mut crop = refine_region_with_crop(ai_img, region, client, url, opts);
+        let mut crop = refine_region_with_crop(ai_img, region, client, opts);
         if crop.is_none() && badge_like {
-            crop = refine_region_with_crop(ai_img, region, client, url, opts);
+            crop = refine_region_with_crop(ai_img, region, client, opts);
         }
         if debug {
             eprintln!("[ocr]   refined {refined:?} crop {crop:?}");
@@ -891,7 +894,6 @@ fn refine_region_with_crop(
     img: &image::RgbaImage,
     region: &ImageTextRegion,
     client: &reqwest::blocking::Client,
-    url: &str,
     opts: &OcrOptions,
 ) -> Option<(f32, f32, f32, f32)> {
     let (w, h) = img.dimensions();
@@ -958,7 +960,7 @@ fn refine_region_with_crop(
          bbox is a TIGHT box around only the glyphs in normalized 0..1000 coordinates relative to this cropped image (x0,y0 top-left, x1,y1 bottom-right).\n\
          Keep the exact text; do not translate. If there is no text, return {{\"items\":[]}}."
     );
-    let content = request_ocr(client, url, opts, prompt, &png_bytes).ok()?;
+    let content = request_ocr(client, opts, prompt, &png_bytes).ok()?;
     let crop_regions = parse_ocr_answer(&content, sw, sh).ok()?;
     if crop_regions.is_empty() {
         return None;
@@ -1433,6 +1435,8 @@ pub fn parse_ocr_answer(
             ai_outline_color: color_field(&["outline", "outline_color", "outer", "outer_color"]),
             rotation: None,
             ai_rotation,
+                    wrap: false,
+                    font_size: None,
         });
     }
     regions.sort_by(|a, b| {
@@ -1526,6 +1530,8 @@ mod tests {
             ai_outline_color: None,
             rotation: None,
             ai_rotation: None,
+                    wrap: false,
+                    font_size: None,
         };
         let mut regions = vec![
             mk("オークの", 395.0, 218.0, 604.0, 337.0),
@@ -1578,6 +1584,8 @@ mod tests {
             ai_outline_color: None,
             rotation: None,
             ai_rotation: None,
+                    wrap: false,
+                    font_size: None,
         }];
         let refined = pixel_refine(&img, regions.remove(0));
         assert_eq!(refined.pixel_rect(200, 100), (80, 40, 131, 56));
@@ -1605,6 +1613,8 @@ mod tests {
             ai_outline_color: None,
             rotation: None,
             ai_rotation: None,
+                    wrap: false,
+                    font_size: None,
         }];
         let refined = pixel_refine(&img, regions.remove(0));
         assert_eq!(refined.pixel_rect(200, 100), (50, 20, 101, 36));
@@ -1627,6 +1637,8 @@ mod tests {
             ai_outline_color: None,
             rotation: None,
             ai_rotation: None,
+                    wrap: false,
+                    font_size: None,
         };
         let mut regions = vec![original.clone()];
         let refined = pixel_refine(&img, regions.remove(0));
@@ -1658,6 +1670,8 @@ mod tests {
             ai_outline_color: None,
             rotation: None,
             ai_rotation: None,
+                    wrap: false,
+                    font_size: None,
         };
         let matched = match_line_box(200, 100, &region, &lines).unwrap();
         assert_eq!(matched, (60, 30, 140, 44));
@@ -1690,6 +1704,8 @@ mod tests {
             ai_outline_color: None,
             rotation: None,
             ai_rotation: None,
+                    wrap: false,
+                    font_size: None,
         };
         let outside = ImageTextRegion {
             text: "y".into(),
@@ -1705,6 +1721,8 @@ mod tests {
             ai_outline_color: None,
             rotation: None,
             ai_rotation: None,
+                    wrap: false,
+                    font_size: None,
         };
         assert!(region_covered_by_mask(&inside, &mask));
         assert!(!region_covered_by_mask(&outside, &mask));
@@ -1718,5 +1736,27 @@ mod tests {
         assert!(!is_badge_like_text("1000"));
         assert!(!is_badge_like_text("ツリーガード"));
         assert_eq!(normalize_ocr_text(" S R "), "sr");
+    }
+
+    #[test]
+    fn image_text_region_wrap_and_font_size_roundtrip() {
+        let base: ImageTextRegion = serde_json::from_str(
+            r#"{"text":"Mina's Secret Base","x0":0,"y0":0,"x1":100,"y1":100}"#,
+        )
+        .unwrap();
+        assert!(!base.wrap);
+        assert!(base.font_size.is_none());
+        let plain = serde_json::to_string(&base).unwrap();
+        assert!(!plain.contains("\"wrap\""));
+        assert!(!plain.contains("font_size"));
+        let mut styled = base.clone();
+        styled.wrap = true;
+        styled.font_size = Some(12.5);
+        let encoded = serde_json::to_string(&styled).unwrap();
+        assert!(encoded.contains("\"wrap\":true"));
+        assert!(encoded.contains("\"font_size\":12.5"));
+        let decoded: ImageTextRegion = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.wrap);
+        assert_eq!(decoded.font_size, Some(12.5));
     }
 }

@@ -170,6 +170,7 @@ fn handle_connection(stream: TcpStream) -> io::Result<()> {
                     "get_file", "search_strings", "get_glossary",
                     "translate_project", "translate_files", "translate_strings",
                     "translation_status", "translation_cancel",
+                    "get_encryption_info", "verify_encryption_roundtrip",
                     "load_save", "get_save_info", "list_save_fields",
                     "get_save_field", "set_save_values", "write_save",
                     "discard_save_changes"

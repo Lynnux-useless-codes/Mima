@@ -1981,6 +1981,7 @@ pub fn extract_renpy(root: &Path) -> Result<StringTable> {
             .unwrap_or_default(),
         engine: "Ren'Py".into(),
         language: "ja".into(),
+        encryption: None,
         strings: ctx.strings,
     })
 }

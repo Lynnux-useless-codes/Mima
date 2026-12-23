@@ -136,9 +136,13 @@ pub fn apply_rpgm_opts(
         }
 
         // Plugin script literals: keys carry the byte offset of the quote.
+        // Plugins may live in subfolders (`js/plugins/option/GameOptions.js`).
         if let Some(rel) = file.strip_prefix("js/plugins/") {
-            if rel.ends_with(".js")
-                && !rel.contains('/')
+            let safe_rel = rel.ends_with(".js")
+                && rel
+                    .split('/')
+                    .all(|part| !part.is_empty() && part != "." && part != "..");
+            if safe_rel
                 && !already_backed_up
                     .iter()
                     .any(|f| f == &format!("root:{file}"))
@@ -966,53 +970,49 @@ fn plan_wrap_inserts(
         .collect();
     candidates.sort_by_key(|(event_id, page, start, _, _)| (*event_id, *page, *start));
 
+    // `json` is the original (unwrapped) page layout: cache keys use its
+    // command indices. Do not add cumulative shift when locating entries
+    // here — that shift only applies to the live file, after earlier
+    // messages have already inserted commands. Looking up `start + shift`
+    // in the unwrapped source skipped past later messages and corrupted
+    // pages with more than one wrapped message.
     let mut plan = InsertPlan::new();
-    let mut shifts: BTreeMap<(u64, usize), usize> = BTreeMap::new();
     for (event_id, page, start, rest, text) in candidates {
         let Some(list) = event_list_ref(json, event_id, page) else {
             continue;
         };
-        let shift = shifts.entry((event_id, page)).or_default();
-        let position = start.saturating_add(*shift);
-        if position > list.len() {
+        if start > list.len() {
             continue;
         }
-        let current_run = dialogue_run_len(list, position);
+        let current_run = dialogue_run_len(list, start);
+        if current_run == 0 {
+            continue;
+        }
 
-        // Cached sources still describe the original layout after wrapping.
+        // Cached sources describe the original line count after wrapping.
         let source = sources
             .get(&format!("{file}#{rest}"))
             .filter(|source| !source.is_empty());
-        let (original_run, existing_extra) = match source {
-            Some(source) => {
-                let original = source.split('\n').count().max(1);
-                (original, current_run.saturating_sub(original))
-            }
-            None => {
-                if current_run == 0 {
-                    continue;
-                }
-                (current_run, 0)
-            }
+        let original_run = match source {
+            Some(source) => source.split('\n').count().max(1),
+            None => current_run,
         };
         let wrapped = match layout {
-            Some(layout) => layout.wrap_dialogue(text, dialogue_has_face(list, position)),
+            Some(layout) => layout.wrap_dialogue(text, dialogue_has_face(list, start)),
             None => text.to_string(),
         };
         let lines = wrapped.split('\n').count();
         let desired_run = lines.max(current_run).max(original_run);
-        let missing = desired_run.saturating_sub(current_run);
-        let message_shift = existing_extra + missing;
-        if message_shift == 0 && current_run == original_run {
+        let extra = desired_run.saturating_sub(original_run);
+        if extra == 0 && current_run == original_run {
             continue;
         }
-        *shift += message_shift;
         plan.entry((event_id, page)).or_default().push(DialogueInsert {
             start,
             end: start + original_run,
             original_run,
             desired_run,
-            extra: message_shift,
+            extra,
         });
     }
     plan
@@ -1471,7 +1471,9 @@ fn render_plugin_literal(
         let Ok(offset) = rest.parse::<usize>() else {
             continue;
         };
-        if offset >= bytes.len() || (bytes[offset] != b'"' && bytes[offset] != b'\'') {
+        if offset >= bytes.len()
+            || !matches!(bytes[offset], b'"' | b'\'' | b'`')
+        {
             continue;
         }
         let Some((_, end)) = crate::jsstr::parse(bytes, offset) else {
@@ -1827,6 +1829,52 @@ mod tests {
     }
 
     #[test]
+    fn nested_plugin_literals_apply_and_undo() {
+        let root = temp_dir("plugin-nested-apply");
+        let data = root.join("data");
+        let backup = temp_dir("plugin-nested-backup");
+        write(&data.join("System.json"), &serde_json::json!({"gameTitle": "T"}));
+        let plugin_path = root
+            .join("js")
+            .join("plugins")
+            .join("option")
+            .join("GameOptions.js");
+        std::fs::create_dir_all(plugin_path.parent().unwrap()).unwrap();
+        let original = "this.addCommand('タイトルへ', 'goto_title');\nthis.addCommand('やめる', 'close_options');\nconst msg = `習得した${this._tab.name}スキルはありません`;\n";
+        std::fs::write(&plugin_path, original).unwrap();
+        let title_offset = original.find("'タイトルへ'").unwrap();
+        let quit_offset = original.find("'やめる'").unwrap();
+        let template_offset = original.find('`').unwrap();
+        let pairs = vec![
+            (
+                format!("js/plugins/option/GameOptions.js#{title_offset}"),
+                "To Title".to_string(),
+            ),
+            (
+                format!("js/plugins/option/GameOptions.js#{quit_offset}"),
+                "Quit".to_string(),
+            ),
+            (
+                format!("js/plugins/option/GameOptions.js#{template_offset}"),
+                "No learned ${this._tab.name} skills".to_string(),
+            ),
+        ];
+        let report = apply_rpgm(&root, &pairs, &backup).unwrap();
+        assert_eq!(report.applied, 3);
+        let applied = std::fs::read_to_string(&plugin_path).unwrap();
+        assert!(applied.contains("'To Title'"));
+        assert!(applied.contains("'Quit'"));
+        assert!(applied.contains("`No learned ${this._tab.name} skills`"));
+        assert_eq!(
+            applied_files(&backup),
+            vec!["root:js/plugins/option/GameOptions.js".to_string()]
+        );
+        let undo = undo_file_rpgm(&root, &backup, "root:js/plugins/option/GameOptions.js").unwrap();
+        assert_eq!(undo.remaining, 0);
+        assert_eq!(std::fs::read_to_string(&plugin_path).unwrap(), original);
+    }
+
+    #[test]
     fn apply_then_undo_restores_originals() {
         let root = temp_dir("rpgm");
         let data = root.join("data");
@@ -1920,6 +1968,75 @@ mod tests {
         assert_eq!(system_back["terms"]["basic"][0], "Attack");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wrapping_multiple_messages_does_not_shift_source_lookups() {
+        let root = temp_dir("wrap-multi");
+        let data = root.join("data");
+        let backup = temp_dir("wrap-multi-backup");
+        write(&data.join("System.json"), &serde_json::json!({"gameTitle": "T"}));
+        let map = serde_json::json!({
+            "events": [{
+                "id": 1,
+                "pages": [{"list": [
+                    {"code": 101, "parameters": ["", 0, 0, 2, "まお"]},
+                    {"code": 401, "parameters": ["一行目"]},
+                    {"code": 101, "parameters": ["", 0, 0, 2, "ファナ"]},
+                    {"code": 401, "parameters": ["二行目"]},
+                    {"code": 101, "parameters": ["", 0, 0, 2, "まお"]},
+                    {"code": 401, "parameters": ["三行目"]},
+                    {"code": 0, "parameters": []}
+                ]}]
+            }]
+        });
+        write(&data.join("Map001.json"), &map);
+        let long = "This is a deliberately long English line that has to wrap across several message commands inside the game window.";
+        let pairs = vec![
+            ("Map001.json#e1/p0/n0".to_string(), "Mao".to_string()),
+            ("Map001.json#e1/p0/i1".to_string(), long.to_string()),
+            ("Map001.json#e1/p0/n2".to_string(), "Fana".to_string()),
+            ("Map001.json#e1/p0/i3".to_string(), long.replace("deliberately", "very").to_string()),
+            ("Map001.json#e1/p0/n4".to_string(), "Mao".to_string()),
+            ("Map001.json#e1/p0/i5".to_string(), long.replace("long", "short").to_string()),
+        ];
+        let report = apply_rpgm(&root, &pairs, &backup).unwrap();
+        assert_eq!(report.applied, pairs.len());
+        let now: Value = serde_json::from_str(
+            &std::fs::read_to_string(data.join("Map001.json")).unwrap(),
+        )
+        .unwrap();
+        let list = now["events"][0]["pages"][0]["list"].as_array().unwrap();
+        let names: Vec<&str> = list
+            .iter()
+            .filter(|c| c["code"].as_i64() == Some(101))
+            .map(|c| c["parameters"][4].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["Mao", "Fana", "Mao"]);
+        // Three 101 message groups, each with wrapped text and no gaps/holes.
+        let mut got = Vec::new();
+        let mut current = Vec::new();
+        for cmd in list {
+            match cmd["code"].as_i64() {
+                Some(101) => {
+                    if !current.is_empty() {
+                        got.push(current.join(" "));
+                        current.clear();
+                    }
+                }
+                Some(401) => current.push(cmd["parameters"][0].as_str().unwrap().to_string()),
+                _ => {}
+            }
+        }
+        if !current.is_empty() {
+            got.push(current.join(" "));
+        }
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(got[0].contains("deliberately long"));
+        assert!(got[1].contains("very long"));
+        assert!(got[2].contains("short"));
+        // Every 401 belongs to its own speaker group, not another group's leftover.
+        assert_eq!(list.iter().filter(|c| c["code"].as_i64() == Some(101)).count(), 3);
     }
 
     #[test]

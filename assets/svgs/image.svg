@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48" role="img" aria-label="Image file">
+  <title>Image file</title>
+  <!-- frame -->
+  <rect x="8" y="9" width="32" height="30" rx="4" fill="#D8E1EE" stroke="#94A3B8" stroke-width="2"/>
+  <!-- sun -->
+  <circle cx="32" cy="17.5" r="2.6" fill="#F59E0B"/>
+  <!-- mountains -->
+  <path d="M11 34L20 24l4.5 4.5L29 25l8 9z" fill="#60A5FA"/>
+</svg>
