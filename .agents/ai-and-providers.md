@@ -20,7 +20,8 @@ Key points:
   default base URL `https://api.anthropic.com`), models from `/v1/models`
   (tier `claude`), `stop_reason: "refusal"` / content-policy errors mapped to
   `ProviderContentDenial`, and HTTP 429 mapped to `Claude rate limit: ...`.
-  No plan-usage API; Settings hides the usage panel.
+  No plan-usage API; Settings hides the usage panel. `temperature` is omitted
+  from `/v1/messages` because newer Claude models reject it as deprecated.
 - OpenCode models use canonical `providerID/modelID`; `opencode-go` -> Go,
   Ollama -> Local. OpenCode `opencode/*` free models are CLI-app only and not
   callable via the API/server, so they are filtered from list_models and
@@ -33,9 +34,10 @@ Key points:
 - OpenCode local service auto-discovery: `~/.local/state/opencode/service.json`
   (URL + password; HTTP Basic username `opencode`). Custom URL/password can be
   set in Settings.
-- Claude uses Anthropic `/v1/messages` (`x-api-key`, `anthropic-version`),
-  paginated `/v1/models`, exact token/cache counts, vision image blocks and
-  `stop_reason: "refusal"`/content-policy denial handling.
+- Claude uses Anthropic `/v1/messages` (`x-api-key`, `anthropic-version`,
+  omits deprecated `temperature`), paginated `/v1/models`, exact token/cache
+  counts, vision image blocks and `stop_reason: "refusal"`/content-policy
+  denial handling.
 - Settings → System Check runs the active backend's `health()` plus a model
   check on demand (background); it does not call other providers or add
   background calls beyond existing user-triggered/footer health checks.

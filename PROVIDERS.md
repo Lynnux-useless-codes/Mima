@@ -83,7 +83,8 @@ Direct Anthropic Messages API (`https://api.anthropic.com` by default).
   `anthropic-version: 2023-06-01`
 - **Models**: paginated `GET /v1/models`; vision support is enabled for
   Claude 3+ models (`claude-2*`/`claude-instant*` rejected for images)
-- **Text**: `POST /v1/messages`; exact `input_tokens`, `output_tokens`,
+- **Text**: `POST /v1/messages` (omits `temperature`, which newer Claude models
+  reject as deprecated); exact `input_tokens`, `output_tokens`,
   `cache_read_input_tokens` and `cache_creation_input_tokens` are returned in
   `ProviderReply.tokens` (`estimated: false`)
 - **Images**: `POST /v1/messages` with base64 PNG image content blocks; token

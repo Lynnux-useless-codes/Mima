@@ -1747,13 +1747,13 @@ impl ClaudeBackend {
         model: &str,
         system: Option<&str>,
         content: Value,
-        temperature: f32,
         max_tokens: u32,
     ) -> Result<ProviderReply> {
         let mut body = serde_json::Map::new();
         body.insert("model".into(), json!(model));
         body.insert("max_tokens".into(), json!(max_tokens.max(1)));
-        body.insert("temperature".into(), json!(temperature.clamp(0.0, 1.0)));
+        // Newer Claude models reject the `temperature` parameter as deprecated,
+        // so omit it and use the API default for all models.
         if let Some(system) = system.filter(|s| !s.trim().is_empty()) {
             body.insert("system".into(), json!(system));
         }
@@ -1851,7 +1851,7 @@ impl ProviderBackend for ClaudeBackend {
         model: &str,
         system: &str,
         user: &str,
-        temperature: f32,
+        _temperature: f32,
         num_predict: u32,
         _think: bool,
     ) -> Result<ProviderReply> {
@@ -1861,7 +1861,6 @@ impl ProviderBackend for ClaudeBackend {
             model,
             Some(system),
             json!(user),
-            temperature,
             num_predict,
         )
     }
@@ -1872,7 +1871,7 @@ impl ProviderBackend for ClaudeBackend {
         model: &str,
         prompt: &str,
         image_bytes: &[u8],
-        temperature: f32,
+        _temperature: f32,
         num_predict: u32,
     ) -> Result<ProviderReply> {
         let encoded = base64::engine::general_purpose::STANDARD.encode(image_bytes);
@@ -1892,7 +1891,6 @@ impl ProviderBackend for ClaudeBackend {
             model,
             None,
             content,
-            temperature,
             num_predict,
         )
     }
@@ -2130,7 +2128,19 @@ mod tests {
                         .pointer("/messages/0/content")
                         .map(|c| c.is_array())
                         .unwrap_or(false);
-                    if request_text.contains("RATE_MARKER") {
+                    if request.get("temperature").is_some() {
+                        (
+                            "400 Bad Request",
+                            json!({
+                                "type": "error",
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "message": "'temperature' is deprecated for this model."
+                                }
+                            }),
+                            "",
+                        )
+                    } else if request_text.contains("RATE_MARKER") {
                         (
                             "429 Too Many Requests",
                             json!({
