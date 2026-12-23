@@ -21,12 +21,15 @@ Key points:
   (tier `claude`), `stop_reason: "refusal"` / content-policy errors mapped to
   `ProviderContentDenial`, and HTTP 429 mapped to `Claude rate limit: ...`.
   No plan-usage API; Settings hides the usage panel.
-- OpenCode models use canonical `providerID/modelID`; tiers: `opencode-go` ->
-  Go, `opencode` -> Free, Ollama -> Local. OpenCode usage panel reads Go
-  allowance meters (`/api/experimental/usage/limits`, fallback `/zen/go/v1/usage`
-  using stored `opencode-go` credential) and local session token totals
-  (`/api/experimental/session/stats`). If Go reports rate-limited, string
-  translation preflight blocks starting and shows reset time.
+- OpenCode models use canonical `providerID/modelID`; `opencode-go` -> Go,
+  Ollama -> Local. OpenCode `opencode/*` free models are CLI-app only and not
+  callable via the API/server, so they are filtered from list_models and
+  rejected by parse_model_ref with a clear CLI-only error. OpenCode usage
+  panel reads Go allowance meters (`/api/experimental/usage/limits`, fallback
+  `/zen/go/v1/usage` using stored `opencode-go` credential) and local session
+  token totals (`/api/experimental/session/stats`). If Go reports
+  rate-limited, string translation preflight blocks starting and shows reset
+  time.
 - OpenCode local service auto-discovery: `~/.local/state/opencode/service.json`
   (URL + password; HTTP Basic username `opencode`). Custom URL/password can be
   set in Settings.
@@ -63,9 +66,10 @@ Key points:
   - Missing/empty item in a valid JSON response -> retried via recursive split;
     single item still missing -> denied “provider returned no translation”.
     Non-denial generic errors retry once then emit `failed_ids` + `error`.
-  - Be careful with keyword lists: `utm_medium=refusal` in OpenCode free-limit
-    URLs previously matched a denial keyword; rate-limit checks must come first
-    and denial matching should stay specific.
+  - Be careful with keyword lists: `utm_medium=refusal` in OpenCode's
+    free-limit URL (seen in older/CLI-only responses) previously matched a
+    denial keyword; rate-limit checks must come first and denial matching
+    should stay specific.
 - Analytics recording happens per provider response (tokens + translated count)
   via `record_translate_analytics`; batch splits record each request/sub-result.
 

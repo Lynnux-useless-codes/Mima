@@ -40,12 +40,15 @@ Uses an OpenCode server (local background service or custom URL).
   - `opencode_password` — empty means read the password from that local
     service file; auth is HTTP Basic with username `opencode`
   - `opencode_model` — canonical `providerID/modelID`, e.g.
-    `opencode-go/deepseek-v4.1-flash` or `opencode/muse-ember-1.1-free`
+    `opencode-go/deepseek-v4.1-flash` (free `opencode/*` models are rejected
+    because they are CLI-app only and unavailable via the API/server)
 - **Health**: `GET /api/info`
 - **Models**: `GET /api/model`; maps `providerID/modelID` to tier badges:
   - `opencode-go` → **Go** (OpenCode Go subscription models, priced per 1M
     tokens)
-  - `opencode` → **Free** (free-plan models, separate quota)
+  - `opencode` → free models are CLI-app only and not callable via the API,
+    so Mima filters them out of the list and rejects `opencode/*` refs with a
+    clear CLI-only error.
 - **Text**: `POST /api/experimental/generate/text` (stateless). OpenCode does
   not return token usage from this endpoint, so Mima records a token estimate
   flagged `tokens_estimated: true`.
@@ -61,8 +64,8 @@ Uses an OpenCode server (local background service or custom URL).
     OpenCode Go gateway `/zen/go/v1/usage` using the stored `opencode-go`
     credential from `GET /api/credential`.
   - Local session token totals from `GET /api/experimental/session/stats`.
-  - Free-plan quota is separate; when exhausted OpenCode returns a rate-limit
-    error and Mima shows its retry time.
+  - Go usage requires an OpenCode Go subscription/credential; missing meters
+    include a note explaining that free `opencode/*` models are CLI-only.
 - **Rate limits**: provider errors whose body has `reason: "rate_limit"` or
   status 429 are surfaced as `OpenCode rate limit: ... (retry in ...)` and stop
   the run instead of being treated as content denials.

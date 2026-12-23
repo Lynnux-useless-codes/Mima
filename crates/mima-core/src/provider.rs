@@ -127,7 +127,7 @@ pub struct ProviderModel {
     pub provider: String,
     /// `Some(true/false)` when the provider reports image support.
     pub supports_vision: Option<bool>,
-    /// Plan/tier hint for UI badges: `local`, `free`, `go`, or the provider id.
+    /// Plan/tier hint for UI badges: `local`, `go`, or the provider id.
     #[serde(default)]
     pub tier: String,
     /// Input price per million tokens, when the provider reports pricing.
@@ -1026,6 +1026,11 @@ impl OpenCodeBackend {
                     "OpenCode model \"{model}\" must use the provider/model format (for example opencode-go/deepseek-v4.1-flash)."
                 )
             })?;
+        if provider.eq_ignore_ascii_case("opencode") {
+            bail!(
+                "OpenCode free models (`opencode/*`) only work in the OpenCode CLI app and are not available through the API/server. Select an `opencode-go/*` model or another configured provider in Settings."
+            );
+        }
         Ok((provider.to_string(), id.to_string()))
     }
 
@@ -1288,12 +1293,17 @@ impl ProviderBackend for OpenCodeBackend {
             .data
             .into_iter()
             .filter(|m| m.enabled)
-            .map(|m| {
+            .filter_map(|m| {
                 let provider = if m.provider_id.is_empty() {
                     "opencode".to_string()
                 } else {
                     m.provider_id.clone()
                 };
+                // Free `opencode/*` models are CLI-app only and cannot be
+                // called through the API/server, so don't offer them here.
+                if provider.eq_ignore_ascii_case("opencode") {
+                    return None;
+                }
                 let id = if m.provider_id.is_empty() {
                     m.id.clone()
                 } else {
@@ -1306,13 +1316,12 @@ impl ProviderBackend for OpenCodeBackend {
                     .any(|kind| kind.eq_ignore_ascii_case("image"));
                 let tier = match provider.as_str() {
                     "opencode-go" => "go",
-                    "opencode" => "free",
                     other => other,
                 }
                 .to_string();
                 let input_cost = m.cost.first().map(|c| c.input);
                 let output_cost = m.cost.first().map(|c| c.output);
-                ProviderModel {
+                Some(ProviderModel {
                     name: if m.name.is_empty() {
                         id.clone()
                     } else {
@@ -1324,7 +1333,7 @@ impl ProviderBackend for OpenCodeBackend {
                     tier,
                     input_cost,
                     output_cost,
-                }
+                })
             })
             .collect();
         models.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)));
@@ -1581,10 +1590,10 @@ impl ProviderBackend for OpenCodeBackend {
         if out.go.is_none() {
             match limits_error {
                 Some(e) => notes.push(format!(
-                    "OpenCode Go usage unavailable: {e} (free models use OpenCode's separate free-plan quota)"
+                    "OpenCode Go usage unavailable: {e} (OpenCode Go requires a Go subscription/credential; free `opencode/*` models are CLI-only)"
                 )),
                 None => notes.push(
-                    "OpenCode Go usage unavailable — no OpenCode Go credential on this server (free models use OpenCode's separate free-plan quota)".into(),
+                    "OpenCode Go usage unavailable — no OpenCode Go credential on this server (free `opencode/*` models are CLI-only)".into(),
                 ),
             }
         }
@@ -2017,6 +2026,10 @@ mod tests {
         assert_eq!(model, "deepseek-v4.1-flash");
 
         assert!(OpenCodeBackend::parse_model_ref("deepseek-v4.1-flash").is_err());
+        let cli_only = OpenCodeBackend::parse_model_ref("opencode/muse-ember-1.1-free")
+            .unwrap_err()
+            .to_string();
+        assert!(cli_only.contains("CLI"), "{cli_only}");
     }
 
     #[test]

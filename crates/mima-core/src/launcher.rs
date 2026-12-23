@@ -130,7 +130,17 @@ pub fn resolve_proton_dir() -> Result<PathBuf, String> {
     ))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TOOL_OVERRIDES: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 fn resolve_tool(name: &str, home: &Path) -> Result<String, String> {
+    #[cfg(test)]
+    if let Some(path) = TEST_TOOL_OVERRIDES.with(|m| m.borrow().get(name).cloned()) {
+        return Ok(path);
+    }
     if name.contains('/') {
         return Ok(name.to_string());
     }
@@ -1053,6 +1063,31 @@ mod tests {
         }
     }
 
+    /// Install fake tool paths for this test thread so launch-plan tests do
+    /// not require host-installed bubblewrap/umu-run/python3.
+    struct FakeTools {
+        dir: PathBuf,
+    }
+
+    impl Drop for FakeTools {
+        fn drop(&mut self) {
+            TEST_TOOL_OVERRIDES.with(|m| m.borrow_mut().clear());
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn fake_tools(names: &[&str]) -> FakeTools {
+        let dir = temp_dir("fake-tools");
+        let mut map = std::collections::HashMap::new();
+        for name in names {
+            let path = dir.join(name);
+            write_exec(&path, "#!/bin/sh\nexit 0\n");
+            map.insert((*name).to_string(), path.to_string_lossy().into_owned());
+        }
+        TEST_TOOL_OVERRIDES.with(|m| *m.borrow_mut() = map);
+        FakeTools { dir }
+    }
+
     #[test]
     fn finds_and_sorts_game_executables() {
         let dir = temp_dir("find");
@@ -1080,6 +1115,7 @@ mod tests {
 
     #[test]
     fn builds_exe_plan_with_bwrap_umu_locale_and_network_toggle() {
+        let _tools = fake_tools(&["bwrap", "umu-run"]);
         let dir = temp_dir("exe-plan");
         let exe = dir.join("Game.exe");
         write_exec(&exe, "MZ");
@@ -1146,6 +1182,7 @@ mod tests {
         if !Path::new("/run/current-system/sw/lib").is_dir() {
             return;
         }
+        let _tools = fake_tools(&["bwrap"]);
         let dir = temp_dir("audio-env");
         let sh = dir.join("Launch.sh");
         write_exec(&sh, "#!/bin/sh\nexit 0\n");
@@ -1173,6 +1210,7 @@ mod tests {
 
     #[test]
     fn builds_shell_python_and_native_plans_in_bwrap() {
+        let _tools = fake_tools(&["bwrap", "python3"]);
         let dir = temp_dir("native-plan");
         let sh = dir.join("Launch.sh");
         write_exec(&sh, "#!/bin/sh\necho hi\n");
@@ -1291,6 +1329,7 @@ mod tests {
 
     #[test]
     fn custom_bubblewrap_options_toggle_args() {
+        let _tools = fake_tools(&["bwrap", "umu-run"]);
         let dir = temp_dir("bwrap-options");
         let exe = dir.join("Game.exe");
         write_exec(&exe, "MZ");
@@ -1343,6 +1382,7 @@ mod tests {
 
     #[test]
     fn custom_and_default_prefix_paths_are_expanded_and_bound() {
+        let _tools = fake_tools(&["bwrap", "umu-run"]);
         let dir = temp_dir("prefix-plan");
         let exe = dir.join("Game.exe");
         write_exec(&exe, "MZ");

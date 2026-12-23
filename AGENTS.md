@@ -94,7 +94,11 @@ nix develop --command cargo build --release --workspace
 ```
 
 - CI (`.github/workflows/ci.yml`) runs `cargo test -p mima-core` and
-  `cargo check --workspace --all-targets` inside `nix develop`.
+  `cargo check --workspace --all-targets` inside `nix develop` on
+  `Main`/`main`/`master` branches and PRs.
+- Release CI (`.github/workflows/release.yml`) runs on `v*` tags or manual
+  dispatch, builds Linux x86_64 binaries on `ubuntu-latest`, and publishes a
+  GitHub Release with `mima-<tag>-linux-x86_64.tar.gz` and `SHA256SUMS`.
 - When the user expects runnable binaries after a change, rebuild both debug
   and release (`target/debug/mima`, `target/release/mima`, `mima-mcp`).
 - Run `git diff --check` before finishing.

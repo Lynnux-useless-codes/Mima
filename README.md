@@ -19,6 +19,23 @@ entry are deleted when Mima closes, including leftover sessions from crashes or
 older builds, and demo runs do not write to local Analytics. Handy for testing a
 provider such as Claude without a real game or leaving anything behind.
 
+## Releases
+
+Pushing a version tag builds and publishes a GitHub Release automatically:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The **Release** workflow (`.github/workflows/release.yml`) tests `mima-core`,
+builds `mima` and `mima-mcp` in release mode, and attaches
+`mima-<tag>-linux-x86_64.tar.gz` (binaries plus README, LICENSE and
+PROVIDERS.md) and `SHA256SUMS` to the GitHub Release page with generated
+release notes. You can also run the workflow manually from **Actions →
+Release** by entering a `v...` tag. Release binaries expect Linux desktop
+runtime libraries (OpenSSL, fontconfig/freetype, X11/Wayland/XKB, Vulkan).
+
 ## Supported engines
 
 Mima detects a project's engine from its files and runs an engine-specific
@@ -290,10 +307,12 @@ Providers and how to add new ones are documented in [`PROVIDERS.md`](PROVIDERS.m
 - **OpenCode** — uses an OpenCode server. By default the local server is
   auto-discovered from `~/.local/state/opencode/service.json` (start it with
   `opencode serve`); a custom server URL and password can be entered in
-  Settings. Models are listed as `provider/model`, so non-local/cloud models
-  configured in OpenCode can be selected directly. For image OCR Mima uses a
-  temporary OpenCode session with all tool permissions denied and deletes it
-  afterwards.
+  Settings. Models are listed as `provider/model`, so configured cloud/local
+  providers (for example `opencode-go/*`) can be selected directly. OpenCode
+  free models (`opencode/*`) are only usable inside the OpenCode CLI app and
+  not through the API/server, so Mima hides and rejects them. For image OCR
+  Mima uses a temporary OpenCode session with all tool permissions denied and
+  deletes it afterwards.
 - **Claude** — uses Anthropic's Messages API directly (`https://api.anthropic.com`
   by default; custom base URL and API key can be entered in Settings). Paste an
   API key from `console.anthropic.com`; available models load from `/v1/models`
@@ -311,11 +330,12 @@ For OpenCode, **Settings → AI Provider** also shows **Usage & limits**:
 - **Tokens used** from OpenCode's local session statistics (total and selected
   model breakdown: input/output/reasoning/cache tokens and steps). The Go
   meters include Mima's stateless translation/OCR requests as well.
-- Free models (`opencode/*-free`, e.g. `opencode/muse-ember-1.1-free`) and Go
-  models (`opencode-go/*`, e.g. `opencode-go/deepseek-v4.1-flash`) are listed
-  together with **Free / Go** badges and per-million-token prices. Free models
-  use OpenCode's separate free-plan quota; if it is exhausted OpenCode returns
-  a rate-limit error with the retry time.
+- Go models (`opencode-go/*`, e.g. `opencode-go/deepseek-v4.1-flash`) are
+  listed with **Go** badges and per-million-token prices. OpenCode's free
+  `opencode/*` models can only be used in the OpenCode CLI app, not via the
+  API/server; Mima hides them from the list and rejects an already-selected
+  `opencode/*` model with a clear error. Use Go or another provider (Ollama or
+  Claude) for Mima translations.
 
 The active provider's model, status and model list are shown in Settings and
 the footer dot reflects the active backend. Click any model in the list to make

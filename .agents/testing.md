@@ -55,10 +55,12 @@ CI runs core tests and `cargo check --workspace --all-targets`.
   shapes (rate limit vs content denial), and vision checks. Live OpenCode
   tests can run against the local server (`~/.local/state/opencode/service.json`)
   but do not hard-code keys or leave live tests ignored in the repo.
-  - Free OpenCode models (`opencode/*-free`) may return a 502 wrapping
+  - OpenCode `opencode/*` free models are CLI-app only and unavailable through
+    the API/server; Mima filters them from the model list and rejects them with
+    a CLI-only error. Older free-limit responses could return a 502 wrapping
     `ProviderRequestError` with inner `status: 429`, `reason: "rate_limit"`,
     `retryAfterMs`, and an `opencode.ai` URL containing `utm_medium=refusal`.
-  - That is a rate limit, not a content denial.
+    That is a rate limit, not a content denial.
 - `mima --demo` loads a temporary synthetic RPG Maker MV game (Japanese text +
   one text-baked PNG image); files, cache, translations and project entry are
   removed on close and Analytics recording is suppressed. Try it with a real
@@ -74,6 +76,14 @@ CI runs core tests and `cargo check --workspace --all-targets`.
   rebuild debug/release when the user uses binaries, and mention restart.
 
 ## Release / artifact hygiene
+
+`.github/workflows/release.yml` runs on `v*` tag pushes or manual workflow
+dispatch (entering a `v...` tag). It installs Ubuntu build dependencies, runs
+`cargo test -p mima-core --locked`, builds the workspace in release mode, and
+publishes a GitHub Release with `mima-<tag>-linux-x86_64.tar.gz` (including
+`mima`, `mima-mcp`, README, LICENSE, PROVIDERS.md) and `SHA256SUMS`.
+Local/CI `.github/workflows/ci.yml` tests/checks on `Main`, `main`, `master`
+branches and pull requests.
 
 When packaging or producing clean game folders, exclude:
 - `.mima/` directories and temporary Mima files

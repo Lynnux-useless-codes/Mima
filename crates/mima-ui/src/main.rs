@@ -26133,7 +26133,7 @@ impl gpui::Render for AppState {
                                     .min_w_0()
                                     .text_xs()
                                     .text_color(rgb(text_faint()))
-                                    .child("Go meters include every request on the OpenCode Go key, including Mima's. Token totals are from OpenCode's local session history. Free models (`opencode/*-free`) use OpenCode's separate free-plan quota and report a retry time when exhausted."),
+                                    .child("Go meters include every request on the OpenCode Go key, including Mima's. Token totals are from OpenCode's local session history. OpenCode free (`opencode/*`) models are CLI-only and unavailable through the API/server; use Go or another provider."),
                             );
                             if let Some(note) = &usage.note {
                                 body = body.child(
