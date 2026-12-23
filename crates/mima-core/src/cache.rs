@@ -558,7 +558,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let cache = dir.join("strings.jsonl");
-        let mut t = table(vec![
+        let t = table(vec![
             gs("Map001.json#e1/p0/c1", "技を教えてもらう<習得可:ドナ>", None),
             gs("js/plugins/Foo.js#12", "習得した${this._tab.name}スキルはありません", None),
         ]);

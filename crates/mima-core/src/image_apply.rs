@@ -748,7 +748,7 @@ fn infer_style(
     // background color, but they are enclosed by text and not exterior.
     let mut exterior = vec![false; sw * sh];
     let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
-    let mut add_exterior = |x: usize, y: usize, exterior: &mut Vec<bool>, queue: &mut VecDeque<(usize, usize)>| {
+    let add_exterior = |x: usize, y: usize, exterior: &mut Vec<bool>, queue: &mut VecDeque<(usize, usize)>| {
         let idx = y * sw + x;
         if !mask[idx] && !exterior[idx] {
             exterior[idx] = true;

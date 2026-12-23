@@ -833,6 +833,7 @@ fn region_is_transparent_layer(img: &image::RgbaImage, region: &ImageTextRegion)
     transparent as f64 / total.max(1) as f64 > 0.90
 }
 
+#[cfg(test)]
 fn match_line_box(
     img_w: u32,
     img_h: u32,

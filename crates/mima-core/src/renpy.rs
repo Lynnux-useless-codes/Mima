@@ -56,8 +56,6 @@ struct RpaChunk {
 }
 
 struct RpaIndex {
-    version: String,
-    key: u64,
     entries: HashMap<String, Vec<RpaChunk>>,
 }
 
@@ -138,11 +136,7 @@ fn parse_rpa(path: &Path) -> Result<RpaIndex> {
             entries.insert(name.to_string(), chunks);
         }
     }
-    Ok(RpaIndex {
-        version,
-        key,
-        entries,
-    })
+    Ok(RpaIndex { entries })
 }
 
 fn read_rpa_entry(path: &Path, chunks: &[RpaChunk]) -> Result<Vec<u8>> {
@@ -467,7 +461,6 @@ enum PVal {
     Null,
     Bool(bool),
     Int(i64),
-    Float(f64),
     Str(Rc<str>),
     Bytes(Rc<Vec<u8>>),
     Tuple(Rc<Vec<PVal>>),
@@ -514,12 +507,6 @@ impl PVal {
         match self {
             PVal::List(l) => Some(l.borrow().clone()),
             PVal::Tuple(t) => Some(t.as_ref().clone()),
-            _ => None,
-        }
-    }
-    fn as_dict(&self) -> Option<Vec<(PVal, PVal)>> {
-        match self {
-            PVal::Dict(d) => Some(d.borrow().clone()),
             _ => None,
         }
     }
