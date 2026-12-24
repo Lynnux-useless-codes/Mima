@@ -253,6 +253,117 @@ mod tests {
             encode_layout_spaces("[emb  exp=\"f.name\"]テストです。");
         assert!(tag_runs.is_empty());
         assert_eq!(tag_encoded, "[emb  exp=\"f.name\"]テストです。");
+
+        // A layout run next to an inline tag must land outside the tag.
+        let line = "……えっ？\u{3000}[emb exp=\"f.name_chara00_change\"]くん……？";
+        assert_eq!(
+            preserve_layout_spacing(line, "…eh? [emb exp=\"f.name_chara00_change\"]..."),
+            "…eh?\u{3000}[emb exp=\"f.name_chara00_change\"]..."
+        );
+        // Already-corrupted cached translations get the tag restored exactly.
+        assert_eq!(
+            preserve_layout_spacing(
+                line,
+                "…eh?\u{3000}[emb\u{3000}exp=\"f.name_chara00_change\"]..."
+            ),
+            "…eh?\u{3000}[emb exp=\"f.name_chara00_change\"]..."
+        );
+        assert_eq!(
+            preserve_layout_spacing(
+                "[emb  exp=\"f.name\"]テストです。",
+                "[emb\u{3000}exp=\"f.name\"]It is a test."
+            ),
+            "[emb  exp=\"f.name\"]It is a test."
+        );
+    }
+
+    #[test]
+    fn apply_repairs_tag_whitespace_and_keeps_call_prefix() {
+        let root = temp_root("apply-tags");
+        let ks = concat!(
+            "[call target=\"*hp_chara00\"][emb exp=\"f.name_chara00\"]",
+            "は70のダメージを受けた。[r][p]\n",
+        );
+        write_game_asar(&root, &[("data/scenario/001.ks", ks.as_bytes())]);
+        let backup = temp_root("apply-tags-backup");
+        let table = extract_tyrano(&root).unwrap();
+        let key_line = table
+            .strings
+            .iter()
+            .find(|s| s.source.starts_with("[emb exp=\"f.name_chara00\"]"))
+            .unwrap()
+            .key
+            .clone();
+        let corrupted =
+            "[emb\u{3000}exp=\"f.name_chara00\"] took 70 damage.[r][p]";
+        let report = apply_tyrano(
+            &root,
+            &[(key_line, corrupted.to_string())],
+            &backup,
+        )
+        .unwrap();
+        assert_eq!(report.applied, 1);
+        let changed = read_archive_entry_bytes(
+            &root,
+            "resources/app.asar/data/scenario/001.ks",
+        )
+        .unwrap();
+        let changed_text = String::from_utf8(changed).unwrap();
+        assert_eq!(
+            changed_text,
+            "[call target=\"*hp_chara00\"][emb exp=\"f.name_chara00\"] took 70 damage.[r][p]\n"
+        );
+        assert!(!changed_text.contains('\u{3000}'));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+
+    #[test]
+    fn apply_sanitizes_brackets_in_tag_values() {
+        let root = temp_root("apply-brackets");
+        let ks = concat!(
+            "[glink text=\"プレイする\" target=\"*プレイ\"]\n",
+            "[eval exp=\"f.name = '主人公'\"]\n",
+        );
+        write_game_asar(&root, &[("data/scenario/a.ks", ks.as_bytes())]);
+        let backup = temp_root("apply-brackets-backup");
+        let table = extract_tyrano(&root).unwrap();
+        let key_attr = table
+            .strings
+            .iter()
+            .find(|s| s.source == "プレイする")
+            .unwrap()
+            .key
+            .clone();
+        let key_expr = table
+            .strings
+            .iter()
+            .find(|s| s.source == "主人公")
+            .unwrap()
+            .key
+            .clone();
+        apply_tyrano(
+            &root,
+            &[
+                (key_attr, "Play [NEW]".to_string()),
+                (key_expr, "Hero [x]".to_string()),
+            ],
+            &backup,
+        )
+        .unwrap();
+        let changed = read_archive_entry_bytes(
+            &root,
+            "resources/app.asar/data/scenario/a.ks",
+        )
+        .unwrap();
+        let changed_text = String::from_utf8(changed).unwrap();
+        assert!(changed_text.contains("text=\"Play ［NEW］\""), "{changed_text}");
+        assert!(
+            changed_text.contains("f.name = 'Hero ［x］'"),
+            "{changed_text}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&backup);
     }
 
     #[test]

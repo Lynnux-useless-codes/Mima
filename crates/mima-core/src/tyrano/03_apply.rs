@@ -58,7 +58,12 @@ fn replace_attr_named(
                             let safe = crate::kirikiri::sanitize_attr_translation(
                                 replacement,
                                 attr.quote,
-                            );
+                            )
+                            // Tyrano's scenario parser finds `]` without
+                            // quote awareness; brackets in a value would end
+                            // the tag early and corrupt the line.
+                            .replace('[', "［")
+                            .replace(']', "］");
                             let mut out = String::with_capacity(line.len() + safe.len());
                             out.push_str(&line[..pos + attr.value_start]);
                             out.push_str(&safe);
@@ -78,7 +83,8 @@ fn replace_attr_named(
 }
 
 fn replace_js_literal(line: &str, ordinal: usize, replacement: &str) -> Option<String> {
-    let literals = crate::kirikiri::scan_tjs_literals(line);
+    let code = strip_js_line_comment(line);
+    let literals = crate::kirikiri::scan_tjs_literals(code);
     let lit = literals.get(ordinal)?;
     let safe = crate::kirikiri::sanitize_expr_translation(replacement, lit.quote);
     let mut out = String::with_capacity(line.len() + safe.len());
@@ -120,11 +126,12 @@ fn apply_tyrano_line_updates(
                     }
                 }
                 for ((tag_ordinal, lit_ordinal), value) in &update.exprs {
+                    let safe = value.replace('[', "［").replace(']', "］");
                     if let Some(next) = crate::kirikiri::replace_eval_string(
                         &new_content,
                         *tag_ordinal,
                         *lit_ordinal,
-                        value,
+                        &safe,
                     ) {
                         new_content = next;
                         changed = true;
