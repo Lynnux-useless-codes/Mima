@@ -30,6 +30,8 @@ impl AppState {
                 "KiriKiri"
             } else if entry.engine.to_ascii_lowercase().contains("ren") {
                 "Ren'Py"
+            } else if entry.engine.to_ascii_lowercase().contains("tyrano") {
+                "Tyrano"
             } else if entry.engine.contains("MZ") {
                 "MZ"
             } else if entry.engine.contains("MV") {

@@ -157,7 +157,7 @@ fn rebuild_xp3(
 // ─── Text encoding helpers ───────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScriptEncoding {
+pub(crate) enum ScriptEncoding {
     Utf8,
     Utf8Bom,
     Utf16Le,
@@ -165,7 +165,7 @@ enum ScriptEncoding {
     ShiftJis,
 }
 
-fn decode_script(bytes: &[u8]) -> (String, ScriptEncoding, Vec<u8>) {
+pub(crate) fn decode_script(bytes: &[u8]) -> (String, ScriptEncoding, Vec<u8>) {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return (
             String::from_utf8_lossy(&bytes[3..]).into_owned(),
@@ -202,7 +202,7 @@ fn decode_script(bytes: &[u8]) -> (String, ScriptEncoding, Vec<u8>) {
     (text.into_owned(), ScriptEncoding::ShiftJis, Vec::new())
 }
 
-fn encode_script(text: &str, encoding: ScriptEncoding, bom: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_script(text: &str, encoding: ScriptEncoding, bom: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     match encoding {
         ScriptEncoding::Utf8 | ScriptEncoding::Utf8Bom => {
@@ -257,7 +257,7 @@ fn encode_script(text: &str, encoding: ScriptEncoding, bom: &[u8]) -> Vec<u8> {
 
 // ─── KAG parsing ─────────────────────────────────────────────────────────
 
-fn has_japanese_letters(text: &str) -> bool {
+pub(crate) fn has_japanese_letters(text: &str) -> bool {
     text.chars().any(|c| {
         let o = c as u32;
         (0x3041..=0x3096).contains(&o) // hiragana
@@ -272,7 +272,7 @@ fn has_japanese_letters(text: &str) -> bool {
 
 /// True when a KAG message string has Japanese outside `[...]` tags; Japanese
 /// attribute values inside tags (like character identifiers) do not count.
-fn has_visible_japanese(text: &str) -> bool {
+pub(crate) fn has_visible_japanese(text: &str) -> bool {
     let mut pos = 0usize;
     while pos < text.len() {
         let ch = text[pos..].chars().next().unwrap();
@@ -290,7 +290,7 @@ fn has_visible_japanese(text: &str) -> bool {
     false
 }
 
-fn is_script_boundary(trimmed: &str, name: &str) -> bool {
+pub(crate) fn is_script_boundary(trimmed: &str, name: &str) -> bool {
     if trimmed.starts_with('@') {
         let rest = &trimmed[1..];
         rest == name || rest.starts_with(&format!("{name} "))
@@ -308,7 +308,7 @@ fn is_script_boundary(trimmed: &str, name: &str) -> bool {
 }
 
 /// Byte offset just after the `]` that closes the tag starting at `start`.
-fn tag_end(line: &str, start: usize) -> Option<usize> {
+pub(crate) fn tag_end(line: &str, start: usize) -> Option<usize> {
     if !line[start..].starts_with('[') {
         return None;
     }
@@ -343,7 +343,7 @@ fn tag_end(line: &str, start: usize) -> Option<usize> {
 
 /// Tags that draw text themselves: they belong to the message even when
 /// they are the first thing on a line.
-fn is_inline_text_tag(tag: &str) -> bool {
+pub(crate) fn is_inline_text_tag(tag: &str) -> bool {
     let name = tag
         .strip_prefix('[')
         .unwrap_or(tag)

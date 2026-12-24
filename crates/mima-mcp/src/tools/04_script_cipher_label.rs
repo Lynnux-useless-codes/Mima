@@ -136,6 +136,20 @@ fn get_encryption_info(args: &Value) -> Result<Value, String> {
             "archives": [],
             "notes": ["No archive encryption is handled for Ren'Py projects."],
         })),
+        mima_core::EngineId::TyranoScript => Ok(json!({
+            "path": root_str,
+            "engine": engine.label(),
+            "encrypted": false,
+            "encryption_type": null,
+            "read_supported": true,
+            "write_supported": true,
+            "decrypt_on_read": false,
+            "reencrypt_on_write": false,
+            "script_cipher": null,
+            "details": {},
+            "archives": [],
+            "notes": ["TyranoScript projects are read from Electron app.asar or loose data/scenario .ks scripts; no archive encryption is applied."],
+        })),
         mima_core::EngineId::Unsupported => {
             Err(format!("no supported game found under {}", root.display()))
         }

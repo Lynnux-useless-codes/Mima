@@ -108,13 +108,13 @@ fn parse_slot(rest: &str) -> Option<(usize, Slot)> {
     Some((line, Slot::Whole))
 }
 
-fn sanitize_line_translation(text: &str) -> String {
+pub(crate) fn sanitize_line_translation(text: &str) -> String {
     text.replace("\r\n", "[r]")
         .replace('\n', "[r]")
         .replace('\r', "[r]")
 }
 
-fn sanitize_attr_translation(text: &str, quote: char) -> String {
+pub(crate) fn sanitize_attr_translation(text: &str, quote: char) -> String {
     let mut out = text
         .replace("\r\n", " ")
         .replace('\n', " ")
@@ -127,7 +127,7 @@ fn sanitize_attr_translation(text: &str, quote: char) -> String {
     out
 }
 
-fn sanitize_expr_translation(text: &str, quote: char) -> String {
+pub(crate) fn sanitize_expr_translation(text: &str, quote: char) -> String {
     let out = text
         .replace("\r\n", " ")
         .replace('\n', " ")
@@ -141,7 +141,7 @@ fn sanitize_expr_translation(text: &str, quote: char) -> String {
 
 /// Replace the `lit_ordinal`-th quoted string literal inside the
 /// `tag_ordinal`-th `[eval ...]` tag on a line.
-fn replace_eval_string(
+pub(crate) fn replace_eval_string(
     line: &str,
     tag_ordinal: usize,
     lit_ordinal: usize,
@@ -217,7 +217,7 @@ fn replace_attr(line: &str, ordinal: usize, replacement: &str) -> Option<String>
     None
 }
 
-fn split_line_piece(piece: &str) -> (&str, &str) {
+pub(crate) fn split_line_piece(piece: &str) -> (&str, &str) {
     if let Some(s) = piece.strip_suffix("\r\n") {
         (s, "\r\n")
     } else if let Some(s) = piece.strip_suffix('\n') {

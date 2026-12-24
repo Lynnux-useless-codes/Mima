@@ -7,8 +7,8 @@ working on Mima. Read it before editing. Deeper topic notes live in
 
 ## What Mima is
 
-Mima is a **local game-translation suite** for RPG Maker MV/MZ, Ren'Py and
-KiriKiri games. It is a Rust workspace with three crates:
+Mima is a **local game-translation suite** for RPG Maker MV/MZ, Ren'Py,
+KiriKiri and TyranoScript games. It is a Rust workspace with three crates:
 
 | Crate | Purpose |
 | --- | --- |
@@ -34,7 +34,7 @@ image text to AI tools with shell/file permissions.
 3. **Respect engine markup.**
    - RPG Maker control codes/plugin `<...>` tags and MPP_ChoiceEX conditions
      must survive translation.
-   - KiriKiri KAG tags (including `[emb ...]`, `[pcms]`, etc.) stay exact.
+   - KiriKiri/TyranoScript KAG tags (including `[emb ...]`, `[pcms]`, etc.) stay exact.
    - Ren'Py `{tags}` and `[interpolation]` stay exact.
    - Image text is plain visible text — its prompt intentionally does **not**
      preserve KAG/Ren'Py markup (brackets like `[label]` are translated).
@@ -140,6 +140,8 @@ so every `.rs` file stays at or below **400 lines**:
   `tl/mima` pack generation.
 - `crates/mima-core/src/kirikiri.rs`, `ksd.rs` — XP3 archives, Protected XP3
   crypto, KAG/TJS extraction/patches, KSD metadata.
+- `crates/mima-core/src/tyrano.rs` — TyranoScript `.ks` extraction/apply and
+  Electron `app.asar` read/rewrite.
 - `crates/mima-core/src/demo.rs` — ephemeral `mima --demo` RPG Maker MV game
   (dialogue, choices, items, plugin params, bookshelf, OCR menu image);
   generated in `~/.config/Mima/demo-sessions`, cleaned on close/startup

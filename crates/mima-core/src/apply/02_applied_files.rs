@@ -58,6 +58,16 @@ fn restore_manifest_file(
             let _ = std::fs::remove_file(&src);
             return Ok(());
         }
+        if crate::tyrano::split_tyrano_path(extra).is_some() {
+            let src = backup_dir.join("embedded").join(extra);
+            if !src.is_file() {
+                anyhow::bail!("backup file is missing: {}", src.display());
+            }
+            let bytes = std::fs::read(&src)?;
+            crate::tyrano::replace_archive_entry_bytes(root, extra, &bytes)?;
+            let _ = std::fs::remove_file(&src);
+            return Ok(());
+        }
         (
             backup_dir.join("files").join(extra_path),
             root.join(extra_path),
@@ -174,6 +184,31 @@ pub(crate) fn backup_root_file(root: &Path, file: &Path, backup_dir: &Path) -> a
     }
     std::fs::copy(file, &dst)?;
     Ok(())
+}
+
+/// Back up a root file that the caller will replace atomically (write temp +
+/// rename). Prefer a hard link so large archives (e.g. Electron app.asar) do
+/// not duplicate disk space; fall back to a byte copy across filesystems.
+pub(crate) fn backup_root_file_link_or_copy(
+    root: &Path,
+    file: &Path,
+    backup_dir: &Path,
+) -> anyhow::Result<()> {
+    let rel = file.strip_prefix(root)?;
+    let dst = backup_dir.join("files").join(rel);
+    if dst.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::hard_link(file, &dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            std::fs::copy(file, &dst)?;
+            Ok(())
+        }
+    }
 }
 
 /// Replace line `L<n>` (0-based) in a text document, preserving the rest.

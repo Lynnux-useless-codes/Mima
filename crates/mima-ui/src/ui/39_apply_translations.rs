@@ -28,7 +28,10 @@ impl AppState {
                 if raw.trim().is_empty() {
                     continue;
                 }
-                let text = if engine == EngineId::Kirikiri {
+                let text = if matches!(
+                    engine,
+                    EngineId::Kirikiri | EngineId::TyranoScript
+                ) {
                     mima_core::guard::enforce(&s.source, &s.keep, &raw).text
                 } else {
                     raw.clone()
@@ -99,6 +102,12 @@ impl AppState {
                             )
                         } else if engine == EngineId::RenPy {
                             mima_core::apply_renpy(
+                                &root,
+                                &translations,
+                                &backup_dir,
+                            )
+                        } else if engine == EngineId::TyranoScript {
+                            mima_core::apply_tyrano(
                                 &root,
                                 &translations,
                                 &backup_dir,

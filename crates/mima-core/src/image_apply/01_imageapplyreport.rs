@@ -67,7 +67,8 @@ pub fn apply_images(
             continue;
         }
         let embedded = crate::kirikiri::split_xp3_path(&record.key).is_some()
-            || crate::renpy::split_archive_path(&record.key).is_some();
+            || crate::renpy::split_archive_path(&record.key).is_some()
+            || crate::tyrano::split_tyrano_path(&record.key).is_some();
         let live_path = root.join(&record.key);
         if !embedded && !live_path.is_file() {
             continue;
@@ -238,8 +239,10 @@ pub fn apply_images(
             }
             if crate::kirikiri::split_xp3_path(&record.key).is_some() {
                 crate::kirikiri::replace_archive_entry_bytes(root, &record.key, &output_bytes)?;
-            } else {
+            } else if crate::renpy::split_archive_path(&record.key).is_some() {
                 crate::renpy::replace_archive_entry_bytes(root, &record.key, &output_bytes)?;
+            } else {
+                crate::tyrano::replace_archive_entry_bytes(root, &record.key, &output_bytes)?;
             }
         } else {
             crate::apply::backup_root_file(root, &live_path, backup_dir)?;

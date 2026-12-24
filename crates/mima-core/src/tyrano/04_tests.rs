@@ -1,0 +1,231 @@
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mima-tyrano-{name}-{}-{}",
+            std::process::id(),
+            crate::analytics::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn insert_asar_file(node: &mut Value, parts: &[&str], size: usize, offset: u64) {
+        if parts.len() == 1 {
+            if node.get("files").is_none() {
+                node["files"] = serde_json::json!({});
+            }
+            node["files"][parts[0]] =
+                serde_json::json!({"size": size, "offset": offset.to_string()});
+            return;
+        }
+        if node.get("files").is_none() {
+            node["files"] = serde_json::json!({});
+        }
+        let files = node["files"].as_object_mut().unwrap();
+        if !files.contains_key(parts[0]) {
+            files.insert(parts[0].to_string(), serde_json::json!({"files": {}}));
+        }
+        let child = files.get_mut(parts[0]).unwrap();
+        insert_asar_file(child, &parts[1..], size, offset);
+    }
+
+    fn build_asar(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut header = serde_json::json!({"files": {}});
+        let mut data = Vec::new();
+        for (path, bytes) in files {
+            let parts: Vec<&str> = path.split('/').collect();
+            insert_asar_file(&mut header, &parts, bytes.len(), data.len() as u64);
+            data.extend_from_slice(bytes);
+        }
+        let json = serde_json::to_vec(&header).unwrap();
+        let padded = (8 + json.len() + 3) & !3;
+        let header_size = padded as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&header_size.to_le_bytes());
+        out.extend_from_slice(&(header_size - 4).to_le_bytes());
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(&json);
+        out.resize(8 + padded, 0);
+        out.extend_from_slice(&data);
+        out
+    }
+
+    fn write_game_asar(root: &Path, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let archive = root.join("resources").join("app.asar");
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let bytes = build_asar(files);
+        std::fs::write(&archive, &bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn detects_and_extracts_asar_tyrano_script() {
+        let root = temp_root("asar-extract");
+        let ks = concat!(
+            "; comment\n",
+            "[chara_new name=\"hero\" jname=\"主人公\" storage=\"a.png\"]\n",
+            "[glink text=\"プレイする\" target=\"*プレイ\"]\n",
+            "[eval exp=\"f.label = '選択肢'\"]\n",
+            "[tb_eval exp=\"f.item='栄養ドリンク'\" name=\"item\" cmd=\"=\" op=\"t\" val=\"栄養ドリンク\" val_2=\"undefined\"]\n",
+            "[iscript]\n",
+            "f.hello = \"テスト\";\n",
+            "console.error(\"エラーは必須\");\n",
+            "[endscript]\n",
+            "こんにちは、[emb exp=\"f.name\"]さん。[r][p]\n",
+        );
+        write_game_asar(
+            &root,
+            &[
+                ("package.json", br#"{"name":"tyranogame"}"#),
+                ("tyrano/tyrano.js", b"// tyrano"),
+                ("data/scenario/test.ks", ks.as_bytes()),
+                ("data/bgimage/bg.png", b"not really an image"),
+            ],
+        );
+
+        assert_eq!(crate::detect_engine(&root), crate::EngineId::TyranoScript);
+        let table = extract_tyrano(&root).unwrap();
+        assert_eq!(table.engine, "TyranoScript");
+        let sources: Vec<&str> = table.strings.iter().map(|s| s.source.as_str()).collect();
+        for expected in [
+            "主人公",
+            "プレイする",
+            "選択肢",
+            "栄養ドリンク",
+            "テスト",
+            "こんにちは、[emb exp=\"f.name\"]さん。[r][p]",
+        ] {
+            assert!(sources.contains(&expected), "missing {expected:?} in {sources:?}");
+        }
+        assert!(!sources.iter().any(|s| s.contains("エラーは必須")));
+        let dialogue = table
+            .strings
+            .iter()
+            .find(|s| s.source.starts_with("こんにちは"))
+            .unwrap();
+        assert!(dialogue.keep.iter().any(|k| k == "[emb exp=\"f.name\"]"));
+        assert!(dialogue.keep.iter().any(|k| k == "[r]"));
+        let assets = crate::images::scan_image_assets(&root);
+        assert!(assets.iter().any(|a| a.rel_path == "resources/app.asar/data/bgimage/bg.png"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_and_extracts_loose_tyrano_script() {
+        let root = temp_root("loose-extract");
+        let scenario = root.join("data").join("scenario");
+        std::fs::create_dir_all(&scenario).unwrap();
+        std::fs::write(scenario.join("a.ks"), "テストです。\n[r]\n").unwrap();
+        std::fs::create_dir_all(root.join("tyrano")).unwrap();
+        assert_eq!(crate::detect_engine(&root), crate::EngineId::TyranoScript);
+        let table = extract_tyrano(&root).unwrap();
+        assert!(table.strings.iter().any(|s| s.source == "テストです。"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_asar_preserves_other_entries_and_undo_restores_exact_bytes() {
+        let root = temp_root("asar-apply");
+        let ks = "[glink text=\"プレイする\" target=\"*プレイ\"]\nこんにちは。[r]\n";
+        let original = write_game_asar(
+            &root,
+            &[
+                ("package.json", br#"{"name":"tyranogame"}"#),
+                ("tyrano/tyrano.js", b"// tyrano"),
+                ("data/scenario/test.ks", ks.as_bytes()),
+                ("data/image/keep.bin", b"\x00\x01binary-keep\xff"),
+            ],
+        );
+        let backup = temp_root("asar-backup");
+        let table = extract_tyrano(&root).unwrap();
+        let key_text = table
+            .strings
+            .iter()
+            .find(|s| s.source == "プレイする")
+            .unwrap()
+            .key
+            .clone();
+        let key_line = table
+            .strings
+            .iter()
+            .find(|s| s.source.starts_with("こんにちは"))
+            .unwrap()
+            .key
+            .clone();
+        let translations = vec![
+            (key_text, "Play".to_string()),
+            (key_line, "Hello.[r]".to_string()),
+        ];
+        let report = apply_tyrano(&root, &translations, &backup).unwrap();
+        assert_eq!(report.applied, 2);
+        assert_eq!(report.files, 1);
+        assert!(crate::apply::applied_files(&backup).iter().any(|f| f == "root:resources/app.asar"));
+        let archive = root.join("resources").join("app.asar");
+        let changed = read_archive_entry_bytes(&root, "resources/app.asar/data/scenario/test.ks").unwrap();
+        let changed_text = String::from_utf8(changed).unwrap();
+        assert!(changed_text.contains("text=\"Play\""));
+        assert!(changed_text.contains("Hello.[r]"));
+        assert!(changed_text.contains("target=\"*プレイ\""));
+        let keep = read_archive_entry_bytes(&root, "resources/app.asar/data/image/keep.bin").unwrap();
+        assert_eq!(keep, b"\x00\x01binary-keep\xff");
+        assert_ne!(std::fs::read(&archive).unwrap(), original);
+
+        crate::apply::undo_rpgm(&root, &backup).unwrap();
+        assert_eq!(std::fs::read(&archive).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+
+    #[test]
+    fn asar_image_read_and_replace_preserve_scripts() {
+        let root = temp_root("asar-image");
+        write_game_asar(
+            &root,
+            &[
+                ("data/scenario/a.ks", "[glink text=\"プレイする\"]\n".as_bytes()),
+                ("data/bgimage/bg.png", b"\x89PNG\r\n\x1a\nold-image"),
+            ],
+        );
+        let virtual_path = "resources/app.asar/data/bgimage/bg.png";
+        let assets = crate::images::scan_image_assets(&root);
+        assert!(assets.iter().any(|a| a.rel_path == virtual_path));
+        let (raw, _, size) = crate::images::read_image_source(&root, virtual_path).unwrap();
+        assert_eq!(raw, b"\x89PNG\r\n\x1a\nold-image");
+        assert_eq!(size, raw.len() as u64);
+        replace_archive_entry_bytes(&root, virtual_path, b"\x89PNG\r\n\x1a\nnew").unwrap();
+        assert_eq!(
+            read_archive_entry_bytes(&root, virtual_path).unwrap(),
+            b"\x89PNG\r\n\x1a\nnew"
+        );
+        let ks = read_archive_entry_bytes(&root, "resources/app.asar/data/scenario/a.ks").unwrap();
+        assert!(String::from_utf8(ks).unwrap().contains("プレイする"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_loose_tyrano_roundtrip() {
+        let root = temp_root("loose-apply");
+        let scenario = root.join("data").join("scenario");
+        std::fs::create_dir_all(&scenario).unwrap();
+        let file = scenario.join("a.ks");
+        let original = "テストです。\n";
+        std::fs::write(&file, original).unwrap();
+        std::fs::create_dir_all(root.join("tyrano")).unwrap();
+        let backup = temp_root("loose-backup");
+        let table = extract_tyrano(&root).unwrap();
+        let key = table.strings[0].key.clone();
+        let report = apply_tyrano(&root, &[(key, "It is a test.".into())], &backup).unwrap();
+        assert_eq!(report.applied, 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "It is a test.\n");
+        crate::apply::undo_rpgm(&root, &backup).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+}

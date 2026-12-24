@@ -35,7 +35,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
             eprintln!("[mima] load: engine {:?}", engine);
             if engine == EngineId::Unsupported {
                 return Err(anyhow::anyhow!(
-                    "no supported game found in {} (RPG Maker MV/MZ data/System.json, KiriKiri *.xp3, or Ren'Py game/ scripts)",
+                    "no supported game found in {} (RPG Maker MV/MZ data/System.json, KiriKiri *.xp3, Ren'Py game/ scripts, or TyranoScript resources/app.asar / data/scenario/*.ks)",
                     path.display()
                 ));
             }
@@ -63,6 +63,8 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                     cache_fresh_kirikiri(cache_path, &root, translate_plugins)
                 } else if engine == EngineId::RenPy {
                     cache_fresh_renpy(cache_path, &root, translate_plugins)
+                } else if engine == EngineId::TyranoScript {
+                    cache_fresh_tyrano(cache_path, &root, translate_plugins)
                 } else {
                     cache_fresh(cache_path, &data_dir, translate_plugins)
                 }
@@ -113,6 +115,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
             let extracted = match engine {
                 EngineId::Kirikiri => extract_kirikiri(&root),
                 EngineId::RenPy => extract_renpy(&root),
+                EngineId::TyranoScript => extract_tyrano(&root),
                 _ => extract_rpgm_opts(
                     &root,
                     ExtractOptions {
@@ -218,6 +221,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                     "RPG Maker MV" => EngineId::RpgMakerMv,
                     "KiriKiri" => EngineId::Kirikiri,
                     "Ren'Py" => EngineId::RenPy,
+                    "TyranoScript" => EngineId::TyranoScript,
                     _ => EngineId::Unsupported,
                 };
                 state.groups = group_by_file(&table.strings);

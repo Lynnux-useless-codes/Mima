@@ -11,6 +11,8 @@ pub fn keep_tokens_for_key(engine: &str, key: &str, source: &str) -> Vec<String>
     let lower = engine.to_ascii_lowercase();
     if lower.contains("ren'py") || lower.contains("renpy") {
         crate::renpy::keep_tokens(source)
+    } else if lower.contains("tyrano") {
+        crate::kirikiri::keep_tokens(source)
     } else if lower.contains("kirikiri") {
         crate::kirikiri::keep_tokens(source)
     } else {

@@ -29,10 +29,11 @@ fn definitions_project_tools() -> Vec<Value> {
         {
             "name": "create_project",
             "title": "Create or update a translation project",
-            "description": "Register a local RPG Maker MV/MZ, KiriKiri or Ren'Py game folder as a Mima project. \
+            "description": "Register a local RPG Maker MV/MZ, KiriKiri, Ren'Py or TyranoScript game folder as a Mima project. \
                             For RPG Maker the path may be the game root, its `www`/`Game` folder, \
                             or `www/Game`; KiriKiri games are registered from the folder containing \
-                            the `.xp3` archives; Ren'Py games from the folder containing `game/`. \
+                            the `.xp3` archives; Ren'Py games from the folder containing `game/`; \
+                            TyranoScript games from the folder containing `resources/app.asar` or loose `data/scenario/*.ks`. \
                             By default this also extracts the game's strings \
                             into the project cache so the translate tools work immediately (large \
                             games can take a while). Calling it again for the same folder keeps \

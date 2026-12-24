@@ -1,6 +1,6 @@
 /// Byte offset of the first visible message character on a KAG line, after
 /// leading tags and indentation.
-fn message_start(line: &str) -> Option<usize> {
+pub(crate) fn message_start(line: &str) -> Option<usize> {
     let mut pos = 0usize;
     while pos < line.len() {
         let ch = line[pos..].chars().next()?;
@@ -29,17 +29,17 @@ fn parse_attr_string(tag: &str, key: &str) -> Option<String> {
 }
 
 #[derive(Debug, Clone)]
-struct TagAttr {
-    name: String,
-    value: String,
-    value_start: usize,
-    value_end: usize,
-    quote: char,
-    literal: bool,
+pub(crate) struct TagAttr {
+    pub(crate) name: String,
+    pub(crate) value: String,
+    pub(crate) value_start: usize,
+    pub(crate) value_end: usize,
+    pub(crate) quote: char,
+    pub(crate) literal: bool,
 }
 
 /// Lightweight KAG tag attribute parser. `tag` includes the outer brackets.
-fn parse_tag_attrs(tag: &str) -> Vec<TagAttr> {
+pub(crate) fn parse_tag_attrs(tag: &str) -> Vec<TagAttr> {
     let mut out = Vec::new();
     if tag.len() < 2 || !tag.starts_with('[') || !tag.ends_with(']') {
         return out;
@@ -180,7 +180,7 @@ fn unescape_kag(raw: &str, quote: char) -> String {
 /// Replace `[ruby_c t="..." r="..."]` inline ruby tags with their base text.
 /// Japanese phonetic readings are meaningless in a translated script; the
 /// base text is still translated normally.
-fn expand_ruby_c(text: &str) -> String {
+pub(crate) fn expand_ruby_c(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut pos = 0usize;
     while pos < text.len() {

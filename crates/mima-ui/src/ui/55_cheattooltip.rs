@@ -146,6 +146,7 @@ fn engine_id_from_label(label: &str) -> EngineId {
         "RPG Maker MZ" => EngineId::RpgMakerMz,
         "Ren'Py" => EngineId::RenPy,
         "KiriKiri" => EngineId::Kirikiri,
+        "TyranoScript" => EngineId::TyranoScript,
         _ => EngineId::Unsupported,
     }
 }

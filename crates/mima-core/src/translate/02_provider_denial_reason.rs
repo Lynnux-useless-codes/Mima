@@ -154,7 +154,10 @@ fn apply_translations_to_chunk(
                 continue;
             }
             let mut guarded = guard::enforce(&item.text, &item.keep, tr);
-            if matches!(opts.engine, crate::adapter::EngineId::Kirikiri) {
+            if matches!(
+                opts.engine,
+                crate::adapter::EngineId::Kirikiri | crate::adapter::EngineId::TyranoScript
+            ) {
                 let (repaired, changed) =
                     crate::kirikiri::repair_kag_tags(&item.text, &guarded.text);
                 if changed {

@@ -11,3 +11,4 @@ use std::path::Path;
 
 include!("cache/01_keep_tokens_for.rs");
 include!("cache/02_plugin_file.rs");
+include!("cache/03_fresh_tyrano.rs");

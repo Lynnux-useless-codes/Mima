@@ -198,6 +198,23 @@ pub fn scan_image_assets(root: &Path) -> Vec<ImageAsset> {
             encrypted: false,
         });
     }
+    // TyranoScript stores images in Electron app.asar or loose data/* trees.
+    for (rel_path, size) in crate::tyrano::scan_asar_image_entries(root) {
+        assets.push(ImageAsset {
+            rel_path,
+            size,
+            encrypted: false,
+        });
+    }
+    for (rel_path, size) in crate::tyrano::scan_loose_image_entries(root) {
+        if !assets.iter().any(|a| a.rel_path == rel_path) {
+            assets.push(ImageAsset {
+                rel_path,
+                size,
+                encrypted: false,
+            });
+        }
+    }
     let game_root = root.join("game");
     if game_root.is_dir() {
         fn scan_renpy_loose(dir: &Path, root: &Path, out: &mut Vec<ImageAsset>) {
@@ -265,6 +282,14 @@ pub fn read_image_source(
     }
     if let Some((archive_rel, _)) = crate::renpy::split_archive_path(rel_path) {
         let bytes = crate::renpy::read_archive_entry_bytes(root, rel_path)?;
+        let mtime = std::fs::metadata(root.join(archive_rel))
+            .and_then(|m| m.modified())
+            .ok();
+        let size = bytes.len() as u64;
+        return Ok((bytes, mtime, size));
+    }
+    if let Some((archive_rel, _)) = crate::tyrano::split_tyrano_path(rel_path) {
+        let bytes = crate::tyrano::read_archive_entry_bytes(root, rel_path)?;
         let mtime = std::fs::metadata(root.join(archive_rel))
             .and_then(|m| m.modified())
             .ok();
