@@ -70,6 +70,7 @@ impl AppState {
     fn sim_new_project(&mut self, cx: &mut gpui::Context<Self>) {
         self.new_project_dialog = Some(NewProjectDraft {
             name: "Modal Test".into(),
+            name_edit: LineEditState::at_end("Modal Test"),
             path: Some(PathBuf::from("/tmp/opencode/fakegame3")),
             source_lang: self.settings.source_lang.clone(),
             target_lang: self.settings.target_lang.clone(),
@@ -89,7 +90,8 @@ impl AppState {
         };
         self.project_settings = Some(ProjectSettingsDraft {
             id: entry.id,
-            name: entry.name,
+            name: entry.name.clone(),
+            name_edit: LineEditState::at_end(&entry.name),
             source_override: entry.source_lang,
             target_override: entry.target_lang,
             style_override: entry.style,
@@ -103,6 +105,7 @@ impl AppState {
     fn sim_create_project(&mut self, path: PathBuf, cx: &mut gpui::Context<Self>) {
         self.new_project_dialog = Some(NewProjectDraft {
             name: "Sim Project".into(),
+            name_edit: LineEditState::at_end("Sim Project"),
             path: Some(path),
             source_lang: "Japanese".into(),
             target_lang: "English".into(),
