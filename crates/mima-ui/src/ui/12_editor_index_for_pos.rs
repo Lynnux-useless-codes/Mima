@@ -77,30 +77,6 @@ enum ProjectTab {
 }
 
 #[derive(Clone)]
-struct ImageFileNode {
-    name: String,
-    size: u64,
-}
-
-#[derive(Clone, Default)]
-struct ImageDirNode {
-    dirs: BTreeMap<String, ImageDirNode>,
-    files: Vec<ImageFileNode>,
-    count: usize,
-}
-
-/// One visible row of the flattened image tree sidebar.
-#[derive(Clone)]
-struct ImageTreeRow {
-    path: String,
-    name: String,
-    depth: usize,
-    is_dir: bool,
-    size: u64,
-    count: usize,
-}
-
-#[derive(Clone)]
 struct ImagePreviewState {
     rel_path: String,
     state: ImagePreviewStatus,
@@ -234,100 +210,6 @@ fn rotation_from_slider_x(x: f32, left: f32, width: f32) -> f32 {
     }
     let frac = ((x - left) / width).clamp(0.0, 1.0);
     (frac * 360.0 - 180.0).round()
-}
-
-fn build_image_tree(assets: &[ImageAsset]) -> ImageDirNode {
-    let mut root = ImageDirNode::default();
-    for asset in assets {
-        let parts: Vec<&str> = asset
-            .rel_path
-            .split('/')
-            .filter(|part| !part.is_empty())
-            .collect();
-        if parts.is_empty() {
-            continue;
-        }
-        let mut node = &mut root;
-        for (i, part) in parts.iter().enumerate() {
-            if i + 1 == parts.len() {
-                node.files.push(ImageFileNode {
-                    name: (*part).to_string(),
-                    size: asset.size,
-                });
-            } else {
-                node = node.dirs.entry((*part).to_string()).or_default();
-            }
-        }
-    }
-    sort_and_count_image_tree(&mut root);
-    root
-}
-
-fn sort_and_count_image_tree(node: &mut ImageDirNode) -> usize {
-    node.files.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut count = node.files.len();
-    for child in node.dirs.values_mut() {
-        count += sort_and_count_image_tree(child);
-    }
-    node.count = count;
-    count
-}
-
-fn flatten_image_tree(
-    node: &ImageDirNode,
-    prefix: &str,
-    depth: usize,
-    expanded: &HashSet<String>,
-    out: &mut Vec<ImageTreeRow>,
-) {
-    for (name, child) in &node.dirs {
-        let path = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        out.push(ImageTreeRow {
-            path: path.clone(),
-            name: name.clone(),
-            depth,
-            is_dir: true,
-            size: 0,
-            count: child.count,
-        });
-        if expanded.contains(&path) {
-            flatten_image_tree(child, &path, depth + 1, expanded, out);
-        }
-    }
-    for file in &node.files {
-        let path = if prefix.is_empty() {
-            file.name.clone()
-        } else {
-            format!("{prefix}/{}", file.name)
-        };
-        out.push(ImageTreeRow {
-            path,
-            name: file.name.clone(),
-            depth,
-            is_dir: false,
-            size: file.size,
-            count: 0,
-        });
-    }
-}
-
-/// Show `foo.png_` as `foo.png`; the trailing underscore is only the engine's
-/// encrypted-asset marker.
-fn display_image_name(name: &str) -> String {
-    if let Some(stripped) = name.strip_suffix('_') {
-        let lower = stripped.to_lowercase();
-        if [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"]
-            .iter()
-            .any(|ext| lower.ends_with(ext))
-        {
-            return stripped.to_string();
-        }
-    }
-    name.to_string()
 }
 
 fn image_info_badge(text: String) -> gpui::Div {

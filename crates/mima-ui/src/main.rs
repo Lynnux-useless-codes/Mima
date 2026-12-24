@@ -41,6 +41,8 @@ include!("ui/09_save_filter_input.rs");
 include!("ui/10_cheat_search_input.rs");
 include!("ui/11_settings_text_input.rs");
 include!("ui/12_editor_index_for_pos.rs");
+include!("ui/12_compact_paths.rs");
+include!("ui/12_image_tree.rs");
 include!("ui/13_image_text_regions_match.rs");
 include!("ui/14_appstate.rs");
 include!("ui/15_new.rs");
