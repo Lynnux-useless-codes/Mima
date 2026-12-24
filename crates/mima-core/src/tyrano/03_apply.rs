@@ -97,6 +97,7 @@ fn replace_js_literal(line: &str, ordinal: usize, replacement: &str) -> Option<S
 fn apply_tyrano_line_updates(
     bytes: &[u8],
     updates: &BTreeMap<usize, TyranoLineUpdate>,
+    fit: &TyranoFit,
 ) -> Result<Vec<u8>> {
     let (text, encoding, bom) = crate::kirikiri::decode_script(bytes);
     let pieces: Vec<&str> = text.split_inclusive('\n').collect();
@@ -114,7 +115,9 @@ fn apply_tyrano_line_updates(
                 let safe = crate::kirikiri::sanitize_line_translation(whole);
                 let raw_content = format!("{}{}", &content[..start], safe);
                 let (fixed, _) = crate::kirikiri::repair_kag_tags(content, &raw_content);
-                new_content = fixed;
+                let insert_pos =
+                    crate::kirikiri::message_start(&fixed).unwrap_or(start);
+                new_content = fit.apply_to_line(fixed, insert_pos);
                 changed = true;
             } else {
                 for ((attr_name, ordinal), value) in &update.attrs {
@@ -156,19 +159,6 @@ fn apply_tyrano_line_updates(
     Ok(crate::kirikiri::encode_script(&out_text, encoding, &bom))
 }
 
-fn tyrano_update_count(updates: &BTreeMap<usize, TyranoLineUpdate>) -> usize {
-    updates
-        .values()
-        .map(|u| {
-            if u.whole.is_some() {
-                1
-            } else {
-                u.attrs.len() + u.exprs.len() + u.js.len()
-            }
-        })
-        .sum()
-}
-
 fn write_tyrano_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_file_name(format!(
         "{}.mima-tmp",
@@ -189,7 +179,7 @@ pub fn apply_tyrano(
     translations: &[(String, String)],
     backup_dir: &Path,
 ) -> Result<crate::apply::ApplyReport> {
-    apply_tyrano_with_entries(root, translations, &[], &[], backup_dir)
+    apply_tyrano_with_entries(root, translations, &[], &[], true, backup_dir)
 }
 
 /// Apply text updates plus pre-rendered archive entries (translated images)
@@ -199,8 +189,10 @@ pub(crate) fn apply_tyrano_with_entries(
     translations: &[(String, String)],
     extra_entries: &[(String, Vec<u8>)],
     extra_touched: &[String],
+    wrap_dialogue: bool,
     backup_dir: &Path,
 ) -> Result<crate::apply::ApplyReport> {
+    let fit = TyranoFit::load(root, translations, wrap_dialogue);
     let mut by_file: BTreeMap<String, BTreeMap<usize, TyranoLineUpdate>> = BTreeMap::new();
     let mut lang_by_file: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (key, text) in translations {
@@ -306,7 +298,7 @@ pub(crate) fn apply_tyrano_with_entries(
                 let Ok(bytes) = read_asar_entry(&path, info.data_base, entry) else {
                     continue;
                 };
-                match apply_tyrano_line_updates(&bytes, updates) {
+                match apply_tyrano_line_updates(&bytes, updates, &fit) {
                     Ok(new_bytes) if new_bytes != bytes => {
                         applied += tyrano_update_count(updates);
                         replacements.insert(internal.clone(), new_bytes);
@@ -361,7 +353,7 @@ pub(crate) fn apply_tyrano_with_entries(
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        match apply_tyrano_line_updates(&bytes, &updates) {
+        match apply_tyrano_line_updates(&bytes, &updates, &fit) {
             Ok(new_bytes) if new_bytes != bytes => {
                 crate::apply::backup_root_file(root, &path, backup_dir)?;
                 write_tyrano_atomic(&path, &new_bytes)?;

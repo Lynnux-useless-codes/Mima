@@ -58,6 +58,7 @@ pub fn apply_tyrano_and_images(
     translations: &[(String, String)],
     records: &[ImageRecord],
     backup_dir: &Path,
+    wrap_dialogue: bool,
 ) -> Result<(crate::apply::ApplyReport, ImageApplyReport)> {
     let (image_report, pending_tyrano, touched) =
         render_images(root, records, backup_dir)?;
@@ -66,6 +67,7 @@ pub fn apply_tyrano_and_images(
         translations,
         &pending_tyrano,
         &touched,
+        wrap_dialogue,
         backup_dir,
     )?;
     Ok((text_report, image_report))

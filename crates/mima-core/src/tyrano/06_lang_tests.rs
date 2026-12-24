@@ -140,6 +140,58 @@ mod lang_tests {
     }
 
     #[test]
+    fn fits_overflowing_tyrano_dialogue_and_is_idempotent() {
+        let root = temp_root("fit");
+        let dir = root.join("resources");
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("app.asar");
+        let config = concat!(
+            "// test config\n;defaultFontSize=32\n;defaultLineSpacing=4\n",
+            ";marginL=8\n;marginR=8\n;userFace=MissingFont\n"
+        );
+        let window = concat!(
+            "[position width=1000 height=160 top=496 left=140 ]\n",
+            "[position page=fore margint=40 marginl=100 marginr=100 marginb=20 ]\n",
+        );
+        let ks = "これはテストです。\n";
+        std::fs::write(
+            &archive,
+            build_asar(&[
+                ("data/system/Config.tjs", config.as_bytes()),
+                (
+                    "data/scenario/system/message_window.ks",
+                    window.as_bytes(),
+                ),
+                ("data/scenario/a.ks", ks.as_bytes()),
+            ]),
+        )
+        .unwrap();
+        let backup = temp_root("fit-backup");
+        let table = extract_tyrano(&root).unwrap();
+        let key = table.strings[0].key.clone();
+        let long = "This is an extremely long translated dialogue line that will definitely overflow the small two-line TyranoScript message window width.";
+        apply_tyrano(&root, &[(key.clone(), long.to_string())], &backup).unwrap();
+        let changed = read_archive_entry_bytes(&root, "resources/app.asar/data/scenario/a.ks")
+            .unwrap();
+        let text = String::from_utf8(changed).unwrap();
+        let line = text.lines().next().unwrap();
+        assert!(line.starts_with("[font size="), "{line}");
+        assert!(line.ends_with("[font size=32]"), "{line}");
+        assert!(line.contains(long), "{line}");
+
+        // Re-applying must not stack duplicate size tags.
+        apply_tyrano(&root, &[(key, long.to_string())], &backup).unwrap();
+        let again = read_archive_entry_bytes(&root, "resources/app.asar/data/scenario/a.ks")
+            .unwrap();
+        let text2 = String::from_utf8(again).unwrap();
+        let line2 = text2.lines().next().unwrap();
+        assert_eq!(line2.matches("[font size=").count(), 2, "{line2}");
+        assert_eq!(line2, line);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+
+    #[test]
     fn text_and_extra_entries_rewrite_archive_once() {
         let root = temp_root("combined");
         let dir = root.join("resources");
@@ -160,6 +212,7 @@ mod lang_tests {
             &[(ks_key, "Hello.".to_string())],
             &[(image_key, b"new-image".to_vec())],
             &[],
+            true,
             &backup,
         )
         .unwrap();

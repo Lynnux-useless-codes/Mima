@@ -74,6 +74,11 @@
   preserved with the KAG guard and keep-tokens. Internal runs of full-width or
   repeated spaces used for UI column alignment are encoded as keep markers
   during translation and repaired on Apply/guard even for older translations.
+- Long whole-line translations are measured using `message_window.ks` margins,
+  `Config.tjs` font size, and game font metrics (including fonts inside the
+  ASAR). Lines that would wrap and overflow the window are wrapped in inline
+  `[font size=...]` tags and restored to the default size; re-applying is
+  idempotent.
 - Apply rewrites only changed `.ks`/`tyrano/lang.js` entries while preserving
   all other ASAR entries (images/audio/scripts) byte-for-byte; text and all
   translated images share one archive rewrite per Apply (no per-image

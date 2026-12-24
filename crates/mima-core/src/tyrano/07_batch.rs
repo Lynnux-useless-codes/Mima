@@ -21,3 +21,16 @@ pub fn replace_archive_entries_batch(
     }
     Ok(())
 }
+
+fn tyrano_update_count(updates: &BTreeMap<usize, TyranoLineUpdate>) -> usize {
+    updates
+        .values()
+        .map(|u| {
+            if u.whole.is_some() {
+                1
+            } else {
+                u.attrs.len() + u.exprs.len() + u.js.len()
+            }
+        })
+        .sum()
+}

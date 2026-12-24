@@ -104,9 +104,14 @@ whose bubble skin images, `textOffsetX`, and `textRightMargin` leave a narrower
 text area) using the game's `System.json` geometry and font metrics (MV and MZ,
 including WOFF fonts). Extra message commands are inserted as needed, escape
 codes such as `\C[2]` and `\FS[22]` are preserved, and a face image narrows the
-text area correctly. This is on by default; turn it off in **Settings →
-Translation → Auto-wrap translated dialogue** if a game handles wrapping itself.
-MCP and CLI applies use the default.
+text area correctly. TyranoScript already wraps by width, so Mima instead
+measures whole-line translations against the game's message-window position
+margins, `Config.tjs` default font size, and game font metrics (including fonts
+inside `app.asar`), then shrinks only overflowing lines with inline
+`[font size=...]` tags and restores the default size afterward. This is on by
+default; turn it off in **Settings → Translation → Auto-fit translated
+dialogue** if a game handles wrapping itself. MCP and CLI applies use the
+default.
 
 ### Images
 

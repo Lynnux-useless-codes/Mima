@@ -96,6 +96,7 @@ impl AppState {
                                 &translations,
                                 &image_records,
                                 &backup_dir,
+                                options.wrap_dialogue,
                             );
                         }
                         let strings = if translations.is_empty() {

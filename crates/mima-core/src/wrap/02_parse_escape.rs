@@ -57,7 +57,7 @@ fn is_wide(ch: char) -> bool {
 }
 
 /// Conservative Latin/CJK width estimate when no usable font is available.
-fn fallback_em(ch: char) -> f32 {
+pub(crate) fn fallback_em(ch: char) -> f32 {
     if is_wide(ch) {
         return 1.0;
     }
