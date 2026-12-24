@@ -29,13 +29,17 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Resolve release tag
         id: release
         shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
           set -euo pipefail
-          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          tag="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           if [[ ! "$tag" =~ ^v[0-9] ]]; then
             echo "Release tag must start with v followed by a version (got '$tag')" >&2
             exit 1
@@ -58,10 +62,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: release-linux
-
       - name: Test core library
         run: cargo test -p mima-core --locked
 
@@ -83,14 +83,19 @@ jobs:
           ls -lh dist
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
-        with:
-          tag_name: ${{ steps.release.outputs.tag }}
-          name: Mima ${{ steps.release.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          generate_release_notes: true
-          prerelease: ${{ contains(steps.release.outputs.tag, '-') }}
-          fail_on_unmatched_files: true
-          files: |
-            dist/*.tar.gz
-            dist/SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          args=(
+            release create "$RELEASE_TAG"
+            dist/*.tar.gz dist/SHA256SUMS
+            --title "Mima $RELEASE_TAG"
+            --target "$GITHUB_SHA"
+            --generate-notes
+          )
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}"
