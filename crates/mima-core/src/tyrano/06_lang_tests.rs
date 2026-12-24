@@ -1,0 +1,141 @@
+#[cfg(test)]
+mod lang_tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mima-tyrano-lang-{name}-{}-{}",
+            std::process::id(),
+            crate::analytics::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn insert_asar_file(node: &mut Value, parts: &[&str], size: usize, offset: u64) {
+        if parts.len() == 1 {
+            if node.get("files").is_none() {
+                node["files"] = serde_json::json!({});
+            }
+            node["files"][parts[0]] =
+                serde_json::json!({"size": size, "offset": offset.to_string()});
+            return;
+        }
+        if node.get("files").is_none() {
+            node["files"] = serde_json::json!({});
+        }
+        let files = node["files"].as_object_mut().unwrap();
+        if !files.contains_key(parts[0]) {
+            files.insert(parts[0].to_string(), serde_json::json!({"files": {}}));
+        }
+        let child = files.get_mut(parts[0]).unwrap();
+        insert_asar_file(child, &parts[1..], size, offset);
+    }
+
+    fn build_asar(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut header = serde_json::json!({"files": {}});
+        let mut data = Vec::new();
+        for (path, bytes) in files {
+            let parts: Vec<&str> = path.split('/').collect();
+            insert_asar_file(&mut header, &parts, bytes.len(), data.len() as u64);
+            data.extend_from_slice(bytes);
+        }
+        let json = serde_json::to_vec(&header).unwrap();
+        let padded = (8 + json.len() + 3) & !3;
+        let header_size = padded as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&header_size.to_le_bytes());
+        out.extend_from_slice(&(header_size - 4).to_le_bytes());
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(&json);
+        out.resize(8 + padded, 0);
+        out.extend_from_slice(&data);
+        out
+    }
+
+    #[test]
+    fn extracts_and_applies_tyrano_lang_messages() {
+        let root = temp_root("asar");
+        let dir = root.join("resources");
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("app.asar");
+        let lang = concat!(
+            "window.tyrano_lang={\"word\":{",
+            "\"save_file_violation_1\":\"セーブデータの移動を検知しました。\",",
+            "\"error\":\"エラーが発生しました\",",
+            "\"tag\":\"タグ\"},\"novel\":{\"error_occurred\":\"error occurred\"}};"
+        );
+        let ks = "こんにちは。\n";
+        let original = build_asar(&[
+            ("package.json", br#"{"name":"tyranogame"}"#),
+            ("tyrano/tyrano.js", b"// tyrano"),
+            ("tyrano/lang.js", lang.as_bytes()),
+            ("data/scenario/a.ks", ks.as_bytes()),
+            ("data/image/keep.bin", b"\x00binary\xff"),
+        ]);
+        std::fs::write(&archive, &original).unwrap();
+        let backup = temp_root("backup");
+
+        let table = extract_tyrano(&root).unwrap();
+        let item = table
+            .strings
+            .iter()
+            .find(|s| s.key.ends_with("#lang:word:save_file_violation_1"))
+            .unwrap();
+        assert_eq!(item.source, "セーブデータの移動を検知しました。");
+        assert!(table
+            .strings
+            .iter()
+            .any(|s| s.key.ends_with("#lang:word:tag")));
+        assert!(!table.strings.iter().any(|s| s.source == "error occurred"));
+
+        let report = apply_tyrano(
+            &root,
+            &[(
+                item.key.clone(),
+                "Save data transfer detected \"quoted\".".to_string(),
+            )],
+            &backup,
+        )
+        .unwrap();
+        assert_eq!(report.applied, 1);
+        assert_eq!(report.files, 1);
+        let changed = read_archive_entry_bytes(
+            &root,
+            "resources/app.asar/tyrano/lang.js",
+        )
+        .unwrap();
+        let text = String::from_utf8(changed).unwrap();
+        assert!(text.starts_with("window.tyrano_lang={"));
+        assert!(text.ends_with("};"));
+        let start = text.find('{').unwrap();
+        let end = text.rfind('}').unwrap() + 1;
+        let parsed: Value = serde_json::from_str(&text[start..end]).unwrap();
+        assert_eq!(
+            parsed["word"]["save_file_violation_1"],
+            "Save data transfer detected \"quoted\"."
+        );
+        assert_eq!(parsed["word"]["error"], "エラーが発生しました");
+        assert_eq!(parsed["novel"]["error_occurred"], "error occurred");
+        let ks_after = read_archive_entry_bytes(
+            &root,
+            "resources/app.asar/data/scenario/a.ks",
+        )
+        .unwrap();
+        assert_eq!(ks_after, ks.as_bytes());
+        let keep = read_archive_entry_bytes(
+            &root,
+            "resources/app.asar/data/image/keep.bin",
+        )
+        .unwrap();
+        assert_eq!(keep, b"\x00binary\xff");
+
+        crate::apply::undo_rpgm(&root, &backup).unwrap();
+        assert_eq!(std::fs::read(&archive).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+}

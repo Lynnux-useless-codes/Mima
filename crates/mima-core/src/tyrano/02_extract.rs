@@ -29,6 +29,19 @@ pub fn extract_tyrano(root: &Path) -> Result<StringTable> {
                 let label = format!("{archive_rel}/{}", entry.path);
                 extract_tyrano_ks(&label, &text, &mut strings, &mut seen);
             }
+            if let Some(entry) = list_asar_files(&info.header)
+                .into_iter()
+                .find(|f| f.path.eq_ignore_ascii_case("tyrano/lang.js"))
+            {
+                if !entry.unpacked && entry.size <= 4 * 1024 * 1024 {
+                    if let Ok(bytes) = read_asar_entry(&archive, info.data_base, &entry)
+                    {
+                        let (text, _, _) = crate::kirikiri::decode_script(&bytes);
+                        let label = format!("{archive_rel}/{}", entry.path);
+                        extract_tyrano_lang(&label, &text, &mut strings, &mut seen);
+                    }
+                }
+            }
         }
     }
 
@@ -50,6 +63,12 @@ pub fn extract_tyrano(root: &Path) -> Result<StringTable> {
                 .replace('\\', "/");
             let label = format!("{prefix}{rel}");
             extract_tyrano_ks(&label, &text, &mut strings, &mut seen);
+        }
+        let lang_path = base.join("tyrano").join("lang.js");
+        if let Ok(bytes) = std::fs::read(&lang_path) {
+            let (text, _, _) = crate::kirikiri::decode_script(&bytes);
+            let label = format!("{prefix}tyrano/lang.js");
+            extract_tyrano_lang(&label, &text, &mut strings, &mut seen);
         }
     }
 

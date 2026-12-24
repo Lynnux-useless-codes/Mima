@@ -22,8 +22,8 @@ pub fn keep_tokens_for_key(engine: &str, key: &str, source: &str) -> Vec<String>
 
 /// Bumped whenever extraction gains coverage, so older caches that only
 /// contain the previous string set are treated as stale.
-// v14: Protected XP3 entries are decrypted on read.
-const CACHE_VERSION: u32 = 14;
+// v15: TyranoScript `tyrano/lang.js` engine/UI messages are extracted.
+const CACHE_VERSION: u32 = 15;
 
 /// Header line of a cache file.
 #[derive(serde::Serialize, serde::Deserialize)]

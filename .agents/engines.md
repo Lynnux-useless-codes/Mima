@@ -67,6 +67,9 @@
   `jname=` character display names, `tb_eval val=` text, `[eval]`/`[tb_eval]`
   string literals, and CJK string literals in `[iscript]` blocks. Internal
   `name=`, `target=` labels, storage paths, regexes and JS logic are skipped.
+  Engine/UI messages in `tyrano/lang.js` (`window.tyrano_lang`, including
+  save-transfer and error alerts) are extracted as `#lang:` slots and replaced
+  in place without rewriting the surrounding JS.
 - TyranoScript/KAG tags (`[r]`, `[p]`, `[emb exp="..."]`, `[font ...]`) are
   preserved with the KAG guard and keep-tokens. Internal runs of full-width or
   repeated spaces used for UI column alignment are encoded as keep markers

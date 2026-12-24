@@ -10,8 +10,10 @@ use std::collections::{BTreeMap, HashSet};
 
 include!("tyrano/01_asar.rs");
 include!("tyrano/02_extract.rs");
+include!("tyrano/02_lang.rs");
 include!("tyrano/03_apply.rs");
 include!("tyrano/04_images.rs");
 include!("tyrano/05_layout_tags.rs");
 include!("tyrano/05_layout.rs");
 include!("tyrano/04_tests.rs");
+include!("tyrano/06_lang_tests.rs");

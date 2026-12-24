@@ -46,7 +46,7 @@ extractor and applier for strings and images:
 | RPGMaker MV/MZ | `data/System.json` plus `js/rpg_core.js` or `js/rmmz_core.js` (or under `www/`) | `data/*.json`, `js/plugins.js`, `js/plugins/**/*.js` (opt-in), `bookshelf/*.txt`; images under `img/` |
 | Ren'Py | `game/` scripts/archives plus the Ren'Py runtime or `game/script_version.txt` | compiled `.rpyc` scripts (loose or in `.rpa`), CSV/TSV/JSON/YAML data, loose/RPA images |
 | KiriKiri | one or more `.xp3` archives at the game root | `.ks` KAG scripts and image entries inside `.xp3` archives (plus loose `.ks` files) |
-| TyranoScript | `resources/app.asar` (or `app.asar`) containing `data/scenario/*.ks`, or loose `data/scenario/*.ks` | `.ks` scenarios (ASAR or loose), UI `text=`/`jname=` attributes, `[eval]`/`[iscript]` strings; images under `data/bgimage`, `data/fgimage`, `data/image` |
+| TyranoScript | `resources/app.asar` (or `app.asar`) containing `data/scenario/*.ks`, or loose `data/scenario/*.ks` | `.ks` scenarios (ASAR or loose), UI `text=`/`jname=` attributes, `[eval]`/`[iscript]` strings, `tyrano/lang.js` engine/UI messages; images under `data/bgimage`, `data/fgimage`, `data/image` |
 
 Translations are always applied explicitly: each touched file or archive entry
 is backed up first so **Undo** can restore it. The sections below describe how
@@ -295,15 +295,17 @@ Electron releases pack the project into `resources/app.asar`; Mima detects
 that archive (or a loose `data/scenario/*.ks` folder) and extracts dialogue
 lines, UI `text=` attributes (`glink`, `ptext`, `button`, ...), `jname=`
 character display names, `tb_eval val=` strings, `[eval]`/`[tb_eval]` string
-literals, and CJK string literals in `[iscript]` blocks. Internal `name=`
-identifiers, labels (`target="*..."`), storage paths and JS logic stay
-untouched. TyranoScript/KAG tags such as `[r]`, `[p]`, `[emb exp="..."]` are
-preserved by the guard. Runs of full-width or repeated alignment spaces used
-for menu columns are preserved too: new translations use keep markers for
-them, and older translations get their source spacing repaired on Apply.
+literals, CJK string literals in `[iscript]` blocks, and `tyrano/lang.js`
+engine/UI messages (`window.tyrano_lang`, including save-transfer and error
+alerts). Internal `name=` identifiers, labels (`target="*..."`), storage paths
+and JS logic stay untouched. TyranoScript/KAG tags such as `[r]`, `[p]`,
+`[emb exp="..."]` are preserved by the guard. Runs of full-width or repeated
+alignment spaces used for menu columns are preserved too: new translations use
+keep markers for them, and older translations get their source spacing repaired
+on Apply.
 
-Applying translations rewrites only the changed `.ks` entries inside
-`app.asar`, streaming every untouched image/audio/script entry through
+Applying translations rewrites only the changed `.ks`/`tyrano/lang.js` entries
+inside `app.asar`, streaming every untouched image/audio/script entry through
 byte-for-byte before atomically replacing the archive; the original archive is
 backed up so Undo restores it exactly. Images under `data/bgimage`,
 `data/fgimage`, and `data/image` are exposed as virtual ASAR paths for

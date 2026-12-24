@@ -189,6 +189,7 @@ pub fn apply_tyrano(
     backup_dir: &Path,
 ) -> Result<crate::apply::ApplyReport> {
     let mut by_file: BTreeMap<String, BTreeMap<usize, TyranoLineUpdate>> = BTreeMap::new();
+    let mut lang_by_file: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (key, text) in translations {
         if text.trim().is_empty() {
             continue;
@@ -196,6 +197,13 @@ pub fn apply_tyrano(
         let Some((file, rest)) = key.split_once('#') else {
             continue;
         };
+        if let Some(path) = rest.strip_prefix("lang:") {
+            lang_by_file
+                .entry(file.to_string())
+                .or_default()
+                .insert(path.to_string(), text.clone());
+            continue;
+        }
         let Some((line, slot)) = parse_tyrano_slot(rest) else {
             continue;
         };
@@ -233,8 +241,24 @@ pub fn apply_tyrano(
             loose.insert(label, updates);
         }
     }
-
-    for (archive_rel, files) in archives {
+    let mut lang_archives: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>> =
+        BTreeMap::new();
+    let mut lang_loose: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (label, updates) in lang_by_file {
+        if let Some((archive, internal)) = split_tyrano_path(&label) {
+            lang_archives
+                .entry(archive.to_string())
+                .or_default()
+                .insert(internal.to_string(), updates);
+        } else {
+            lang_loose.insert(label, updates);
+        }
+    }
+    let mut archive_rels: Vec<String> =
+        archives.keys().chain(lang_archives.keys()).cloned().collect();
+    archive_rels.sort();
+    archive_rels.dedup();
+    for archive_rel in archive_rels {
         let path = root.join(&archive_rel);
         let Ok(info) = read_asar_info(&path) else {
             continue;
@@ -244,23 +268,46 @@ pub fn apply_tyrano(
             .map(|f| (f.path.clone(), f))
             .collect();
         let mut replacements: HashMap<String, Vec<u8>> = HashMap::new();
-        for (internal, updates) in &files {
-            let Some(entry) = old_files.get(internal) else {
-                continue;
-            };
-            if entry.unpacked {
-                continue;
-            }
-            let Ok(bytes) = read_asar_entry(&path, info.data_base, entry) else {
-                continue;
-            };
-            match apply_tyrano_line_updates(&bytes, updates) {
-                Ok(new_bytes) if new_bytes != bytes => {
-                    applied += tyrano_update_count(updates);
-                    replacements.insert(internal.clone(), new_bytes);
+        if let Some(files) = archives.get(&archive_rel) {
+            for (internal, updates) in files {
+                let Some(entry) = old_files.get(internal) else {
+                    continue;
+                };
+                if entry.unpacked {
+                    continue;
                 }
-                Ok(_) => {}
-                Err(e) => eprintln!("[mima] apply: skip {archive_rel}/{internal}: {e}"),
+                let Ok(bytes) = read_asar_entry(&path, info.data_base, entry) else {
+                    continue;
+                };
+                match apply_tyrano_line_updates(&bytes, updates) {
+                    Ok(new_bytes) if new_bytes != bytes => {
+                        applied += tyrano_update_count(updates);
+                        replacements.insert(internal.clone(), new_bytes);
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("[mima] apply: skip {archive_rel}/{internal}: {e}"),
+                }
+            }
+        }
+        if let Some(files) = lang_archives.get(&archive_rel) {
+            for (internal, updates) in files {
+                let Some(entry) = old_files.get(internal) else {
+                    continue;
+                };
+                if entry.unpacked {
+                    continue;
+                }
+                let Ok(bytes) = read_asar_entry(&path, info.data_base, entry) else {
+                    continue;
+                };
+                match apply_tyrano_lang(&bytes, updates) {
+                    Ok((new_bytes, count)) if new_bytes != bytes => {
+                        applied += count;
+                        replacements.insert(internal.clone(), new_bytes);
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("[mima] apply: skip {archive_rel}/{internal}: {e}"),
+                }
             }
         }
         if replacements.is_empty() {
@@ -286,6 +333,22 @@ pub fn apply_tyrano(
                 crate::apply::backup_root_file(root, &path, backup_dir)?;
                 write_tyrano_atomic(&path, &new_bytes)?;
                 applied += tyrano_update_count(&updates);
+                touched.push(format!("root:{file_rel}"));
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("[mima] apply: skip {file_rel}: {e}"),
+        }
+    }
+    for (file_rel, updates) in lang_loose {
+        let path = root.join(&file_rel);
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        match apply_tyrano_lang(&bytes, &updates) {
+            Ok((new_bytes, count)) if new_bytes != bytes => {
+                crate::apply::backup_root_file(root, &path, backup_dir)?;
+                write_tyrano_atomic(&path, &new_bytes)?;
+                applied += count;
                 touched.push(format!("root:{file_rel}"));
             }
             Ok(_) => {}
