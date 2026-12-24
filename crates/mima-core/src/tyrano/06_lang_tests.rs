@@ -138,4 +138,97 @@ mod lang_tests {
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&backup);
     }
+
+    #[test]
+    fn text_and_extra_entries_rewrite_archive_once() {
+        let root = temp_root("combined");
+        let dir = root.join("resources");
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("app.asar");
+        let original = build_asar(&[
+            ("data/scenario/a.ks", "こんにちは。\n".as_bytes()),
+            ("data/image/pic.bin", b"old-image"),
+            ("data/image/keep.bin", b"keep"),
+        ]);
+        std::fs::write(&archive, &original).unwrap();
+        let backup = temp_root("combined-backup");
+        let table = extract_tyrano(&root).unwrap();
+        let ks_key = table.strings[0].key.clone();
+        let image_key = "resources/app.asar/data/image/pic.bin".to_string();
+        let report = apply_tyrano_with_entries(
+            &root,
+            &[(ks_key, "Hello.".to_string())],
+            &[(image_key, b"new-image".to_vec())],
+            &[],
+            &backup,
+        )
+        .unwrap();
+        assert_eq!(report.applied, 1);
+        assert_eq!(
+            read_archive_entry_bytes(&root, "resources/app.asar/data/scenario/a.ks")
+                .unwrap(),
+            b"Hello.\n"
+        );
+        assert_eq!(
+            read_archive_entry_bytes(&root, "resources/app.asar/data/image/pic.bin")
+                .unwrap(),
+            b"new-image"
+        );
+        assert_eq!(
+            read_archive_entry_bytes(&root, "resources/app.asar/data/image/keep.bin")
+                .unwrap(),
+            b"keep"
+        );
+        crate::apply::undo_rpgm(&root, &backup).unwrap();
+        assert_eq!(std::fs::read(&archive).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+
+    #[test]
+    fn batch_replaces_multiple_asar_entries_in_one_pass() {
+        let root = temp_root("batch");
+        let dir = root.join("resources");
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("app.asar");
+        std::fs::write(
+            &archive,
+            build_asar(&[
+                ("data/image/a.bin", b"old-a"),
+                ("data/image/b.bin", b"old-b"),
+                ("data/image/keep.bin", b"keep"),
+            ]),
+        )
+        .unwrap();
+        replace_archive_entries_batch(
+            &root,
+            &[
+                (
+                    "resources/app.asar/data/image/a.bin".to_string(),
+                    b"new-a-longer".to_vec(),
+                ),
+                (
+                    "resources/app.asar/data/image/b.bin".to_string(),
+                    b"new-b".to_vec(),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            read_archive_entry_bytes(&root, "resources/app.asar/data/image/a.bin")
+                .unwrap(),
+            b"new-a-longer"
+        );
+        assert_eq!(
+            read_archive_entry_bytes(&root, "resources/app.asar/data/image/b.bin")
+                .unwrap(),
+            b"new-b"
+        );
+        assert_eq!(
+            read_archive_entry_bytes(&root, "resources/app.asar/data/image/keep.bin")
+                .unwrap(),
+            b"keep"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

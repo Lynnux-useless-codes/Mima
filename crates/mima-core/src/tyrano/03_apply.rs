@@ -181,11 +181,24 @@ fn write_tyrano_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Write TyranoScript translations into `.ks` scripts (loose or inside
-/// `resources/app.asar`), backing up each touched file/archive first.
+/// Write TyranoScript translations into `.ks` scripts and `tyrano/lang.js`
+/// (loose or inside `resources/app.asar`), backing up each touched
+/// file/archive first.
 pub fn apply_tyrano(
     root: &Path,
     translations: &[(String, String)],
+    backup_dir: &Path,
+) -> Result<crate::apply::ApplyReport> {
+    apply_tyrano_with_entries(root, translations, &[], &[], backup_dir)
+}
+
+/// Apply text updates plus pre-rendered archive entries (translated images)
+/// in one rewrite per archive.
+pub(crate) fn apply_tyrano_with_entries(
+    root: &Path,
+    translations: &[(String, String)],
+    extra_entries: &[(String, Vec<u8>)],
+    extra_touched: &[String],
     backup_dir: &Path,
 ) -> Result<crate::apply::ApplyReport> {
     let mut by_file: BTreeMap<String, BTreeMap<usize, TyranoLineUpdate>> = BTreeMap::new();
@@ -254,8 +267,22 @@ pub fn apply_tyrano(
             lang_loose.insert(label, updates);
         }
     }
-    let mut archive_rels: Vec<String> =
-        archives.keys().chain(lang_archives.keys()).cloned().collect();
+    let mut extra_archives: BTreeMap<String, HashMap<String, Vec<u8>>> =
+        BTreeMap::new();
+    for (rel_path, data) in extra_entries {
+        if let Some((archive_rel, internal)) = split_tyrano_path(rel_path) {
+            extra_archives
+                .entry(archive_rel.to_string())
+                .or_default()
+                .insert(internal.to_string(), data.clone());
+        }
+    }
+    let mut archive_rels: Vec<String> = archives
+        .keys()
+        .chain(lang_archives.keys())
+        .chain(extra_archives.keys())
+        .cloned()
+        .collect();
     archive_rels.sort();
     archive_rels.dedup();
     for archive_rel in archive_rels {
@@ -310,17 +337,23 @@ pub fn apply_tyrano(
                 }
             }
         }
+        if let Some(extra) = extra_archives.get(&archive_rel) {
+            for (internal, data) in extra {
+                replacements.insert(internal.clone(), data.clone());
+            }
+        }
         if replacements.is_empty() {
             continue;
         }
-        if let Err(e) = crate::apply::backup_root_file_link_or_copy(root, &path, backup_dir) {
-            eprintln!("[mima] apply: failed to back up {archive_rel}: {e}");
-            continue;
+        if let Err(e) =
+            crate::apply::backup_root_file_link_or_copy(root, &path, backup_dir)
+        {
+            anyhow::bail!("failed to back up {archive_rel}: {e}");
         }
-        match replace_asar_entries(&path, &replacements) {
-            Ok(()) => touched.push(format!("root:{archive_rel}")),
-            Err(e) => eprintln!("[mima] apply: failed to rewrite {archive_rel}: {e}"),
+        if let Err(e) = replace_asar_entries(&path, &replacements) {
+            anyhow::bail!("failed to rewrite {archive_rel}: {e}");
         }
+        touched.push(format!("root:{archive_rel}"));
     }
 
     for (file_rel, updates) in loose {
@@ -356,9 +389,11 @@ pub fn apply_tyrano(
         }
     }
 
-    if !touched.is_empty() {
-        crate::apply::save_manifest(backup_dir, &touched)?;
-    }
     let files = touched.len();
+    let mut manifest_touched = touched;
+    manifest_touched.extend(extra_touched.iter().cloned());
+    if !manifest_touched.is_empty() {
+        crate::apply::save_manifest(backup_dir, &manifest_touched)?;
+    }
     Ok(crate::apply::ApplyReport { applied, files })
 }

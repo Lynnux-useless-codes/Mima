@@ -74,9 +74,12 @@
   preserved with the KAG guard and keep-tokens. Internal runs of full-width or
   repeated spaces used for UI column alignment are encoded as keep markers
   during translation and repaired on Apply/guard even for older translations.
-- Apply rewrites only changed `.ks` entries while preserving all other ASAR
-  entries (images/audio/scripts) byte-for-byte; backups + generic Undo restore
-  the original archive. Loose `.ks` files are edited atomically.
+- Apply rewrites only changed `.ks`/`tyrano/lang.js` entries while preserving
+  all other ASAR entries (images/audio/scripts) byte-for-byte; text and all
+  translated images share one archive rewrite per Apply (no per-image
+  multi-gigabyte copies). Backups + generic Undo restore the original archive
+  (batching embedded image restores on full Undo). Loose files are edited
+  atomically.
 - Images under `data/bgimage`, `data/fgimage`, `data/image` inside the ASAR
   are exposed as virtual paths for preview/OCR/apply.
 

@@ -246,8 +246,36 @@ pub fn undo_rpgm(root: &Path, backup_dir: &Path) -> anyhow::Result<UndoReport> {
         None
     };
 
+    let mut tyrano_restores: Vec<(String, Vec<u8>, PathBuf)> = Vec::new();
     for rel in &manifest.files {
+        if let Some(extra) = rel.strip_prefix("root:") {
+            if crate::tyrano::split_tyrano_path(extra).is_some() {
+                let extra_path = Path::new(extra);
+                if extra_path
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_)))
+                {
+                    anyhow::bail!("backup manifest contains an unsafe path: {rel}");
+                }
+                let src = backup_dir.join("embedded").join(extra);
+                if !src.is_file() {
+                    anyhow::bail!("backup file is missing: {}", src.display());
+                }
+                tyrano_restores.push((extra.to_string(), std::fs::read(&src)?, src));
+                continue;
+            }
+        }
         restore_manifest_file(root, data.as_deref(), backup_dir, rel)?;
+    }
+    if !tyrano_restores.is_empty() {
+        let batch: Vec<(String, Vec<u8>)> = tyrano_restores
+            .iter()
+            .map(|(key, bytes, _)| (key.clone(), bytes.clone()))
+            .collect();
+        crate::tyrano::replace_archive_entries_batch(root, &batch)?;
+        for (_, _, src) in &tyrano_restores {
+            let _ = std::fs::remove_file(src);
+        }
     }
     let mut restored = manifest.files.len();
     for rel in &manifest.created {

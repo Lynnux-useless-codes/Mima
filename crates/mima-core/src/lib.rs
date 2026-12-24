@@ -55,7 +55,9 @@ pub use cache::{
 };
 pub use extract::{extract_rpgm, extract_rpgm_opts, group_by_file, ExtractOptions};
 pub use renpy::{apply_renpy, extract_renpy};
-pub use tyrano::{apply_tyrano, extract_tyrano, split_tyrano_path};
+pub use tyrano::{
+    apply_tyrano, extract_tyrano, replace_archive_entries_batch, split_tyrano_path,
+};
 pub use ksd::{KiriKiriStyle, KSD_HEADER};
 pub use savefile::{
     apply_save_edits, flatten_save, flatten_save_for_format, insert_save_value, load_save_bytes,
@@ -75,7 +77,7 @@ pub use kirikiri::{
     Xp3ArchiveRoundtrip, Xp3EncryptionInfo, Xp3RoundtripReport,
 };
 pub use glossary::{Glossary, GlossaryEntry};
-pub use image_apply::{apply_images, ImageApplyReport};
+pub use image_apply::{apply_images, apply_tyrano_and_images, ImageApplyReport};
 pub use lock::{translation_lock_active, translation_lock_path, TranslationLock};
 pub use model::{GameString, StringTable};
 pub use paths::config_dir;

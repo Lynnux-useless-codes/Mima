@@ -90,6 +90,14 @@ impl AppState {
                 let options = mima_core::ApplyOptions { wrap_dialogue };
                 let result = cx
                     .background_spawn(async move {
+                        if engine == EngineId::TyranoScript {
+                            return mima_core::apply_tyrano_and_images(
+                                &root,
+                                &translations,
+                                &image_records,
+                                &backup_dir,
+                            );
+                        }
                         let strings = if translations.is_empty() {
                             Ok(mima_core::ApplyReport {
                                 applied: 0,
@@ -103,12 +111,6 @@ impl AppState {
                             )
                         } else if engine == EngineId::RenPy {
                             mima_core::apply_renpy(
-                                &root,
-                                &translations,
-                                &backup_dir,
-                            )
-                        } else if engine == EngineId::TyranoScript {
-                            mima_core::apply_tyrano(
                                 &root,
                                 &translations,
                                 &backup_dir,

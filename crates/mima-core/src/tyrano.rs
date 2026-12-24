@@ -15,5 +15,6 @@ include!("tyrano/03_apply.rs");
 include!("tyrano/04_images.rs");
 include!("tyrano/05_layout_tags.rs");
 include!("tyrano/05_layout.rs");
+include!("tyrano/07_batch.rs");
 include!("tyrano/04_tests.rs");
 include!("tyrano/06_lang_tests.rs");
