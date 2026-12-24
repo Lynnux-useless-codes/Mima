@@ -6,7 +6,9 @@
 
 pub(crate) struct TyranoFit {
     enabled: bool,
-    usable: f32,
+    /// Usable width for scrolling message lines; 0 when no message-window
+    /// geometry was found (ptext fitting still works from each tag's slot).
+    message_usable: f32,
     default_px: i32,
     em: Option<HashMap<char, f32>>,
 }
@@ -15,7 +17,7 @@ impl TyranoFit {
     fn disabled() -> Self {
         Self {
             enabled: false,
-            usable: 0.0,
+            message_usable: 0.0,
             default_px: 32,
             em: None,
         }
@@ -51,14 +53,12 @@ impl TyranoFit {
             }
         }
         let usable = width - margin_l - margin_r;
-        if usable <= 80.0 {
-            return Self::disabled();
-        }
+        let message_usable = if usable > 80.0 { usable } else { 0.0 };
         let font_name = config_value(&config, "userFace");
         let em = load_font_em(root, font_name.as_deref(), &chars);
         Self {
             enabled: true,
-            usable,
+            message_usable,
             default_px,
             em,
         }
@@ -71,7 +71,7 @@ impl TyranoFit {
             .unwrap_or_else(|| crate::wrap::fallback_em(ch))
     }
 
-    fn display_width(&self, line: &str) -> f32 {
+    fn text_width(&self, line: &str, font_px: f32) -> f32 {
         let mut width = 0.0f32;
         let mut pos = 0usize;
         while pos < line.len() {
@@ -82,10 +82,44 @@ impl TyranoFit {
                     continue;
                 }
             }
-            width += self.char_em(ch) * self.default_px as f32;
+            width += self.char_em(ch) * font_px;
             pos += ch.len_utf8();
         }
         width
+    }
+
+    /// Shrink a fixed-coordinate `ptext`/`mtext` label so its translation
+    /// stays inside its original footprint (or its explicit `width=` box).
+    pub(crate) fn fit_ptext_size(
+        &self,
+        tag: &str,
+        source: &str,
+        translation: &str,
+    ) -> Option<i32> {
+        if !self.enabled {
+            return None;
+        }
+        let attrs = crate::kirikiri::parse_tag_attrs(tag);
+        let attr = |name: &str| attrs.iter().find(|a| a.name == name);
+        let orig_size = attr("size")
+            .and_then(|a| a.value.parse::<f32>().ok())
+            .filter(|s| *s > 0.0)
+            .unwrap_or(self.default_px as f32);
+        let explicit_width = attr("width")
+            .and_then(|a| a.value.parse::<f32>().ok())
+            .filter(|w| *w > 0.0);
+        let target = explicit_width.unwrap_or_else(|| self.text_width(source, orig_size));
+        if target <= 1.0 || orig_size <= 1.0 {
+            return None;
+        }
+        let trans_width = self.text_width(translation, orig_size);
+        if trans_width <= target * 1.02 {
+            return None;
+        }
+        let scaled = (orig_size * target * 0.97 / trans_width).floor() as i32;
+        let orig_px = orig_size.floor() as i32;
+        let new_px = scaled.clamp(8, orig_px.saturating_sub(1));
+        (new_px < orig_px).then_some(new_px)
     }
 
     /// Wrap an overflowing whole-line translation in inline font-size tags.
@@ -96,7 +130,11 @@ impl TyranoFit {
         mut line: String,
         mut insert_pos: usize,
     ) -> String {
-        if !self.enabled || insert_pos > line.len() || !line.is_char_boundary(insert_pos) {
+        if !self.enabled
+            || self.message_usable <= 0.0
+            || insert_pos > line.len()
+            || !line.is_char_boundary(insert_pos)
+        {
             return line;
         }
         let restore = format!("[font size={}]", self.default_px);
@@ -110,8 +148,8 @@ impl TyranoFit {
                 }
             }
         }
-        let width = self.display_width(&line);
-        let limit = self.usable * 0.97;
+        let width = self.text_width(&line, self.default_px as f32);
+        let limit = self.message_usable * 0.97;
         if width <= limit || width <= 0.0 {
             return line;
         }

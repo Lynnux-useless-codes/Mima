@@ -78,7 +78,9 @@
   `Config.tjs` font size, and game font metrics (including fonts inside the
   ASAR). Lines that would wrap and overflow the window are wrapped in inline
   `[font size=...]` tags and restored to the default size; re-applying is
-  idempotent.
+  idempotent. Fixed-coordinate `ptext`/`mtext` labels are shrunk to their
+  original footprint or explicit `width=` box so translated status bars and
+  date fragments do not overlap neighboring UI.
 - Apply rewrites only changed `.ks`/`tyrano/lang.js` entries while preserving
   all other ASAR entries (images/audio/scripts) byte-for-byte; text and all
   translated images share one archive rewrite per Apply (no per-image

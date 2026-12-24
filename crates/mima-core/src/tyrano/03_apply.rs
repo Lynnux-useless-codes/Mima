@@ -39,61 +39,6 @@ fn parse_tyrano_slot(rest: &str) -> Option<(usize, TyranoSlot)> {
     }
 }
 
-fn replace_attr_named(
-    line: &str,
-    attr_name: &str,
-    ordinal: usize,
-    replacement: &str,
-) -> Option<String> {
-    let mut count = 0usize;
-    let mut pos = 0usize;
-    while pos < line.len() {
-        let ch = line[pos..].chars().next().unwrap();
-        if ch == '[' {
-            if let Some(end) = crate::kirikiri::tag_end(line, pos) {
-                let tag = &line[pos..end];
-                for attr in crate::kirikiri::parse_tag_attrs(tag) {
-                    if attr.name == attr_name && attr.literal {
-                        if count == ordinal {
-                            let safe = crate::kirikiri::sanitize_attr_translation(
-                                replacement,
-                                attr.quote,
-                            )
-                            // Tyrano's scenario parser finds `]` without
-                            // quote awareness; brackets in a value would end
-                            // the tag early and corrupt the line.
-                            .replace('[', "［")
-                            .replace(']', "］");
-                            let mut out = String::with_capacity(line.len() + safe.len());
-                            out.push_str(&line[..pos + attr.value_start]);
-                            out.push_str(&safe);
-                            out.push_str(&line[pos + attr.value_end..]);
-                            return Some(out);
-                        }
-                        count += 1;
-                    }
-                }
-                pos = end;
-                continue;
-            }
-        }
-        pos += ch.len_utf8();
-    }
-    None
-}
-
-fn replace_js_literal(line: &str, ordinal: usize, replacement: &str) -> Option<String> {
-    let code = strip_js_line_comment(line);
-    let literals = crate::kirikiri::scan_tjs_literals(code);
-    let lit = literals.get(ordinal)?;
-    let safe = crate::kirikiri::sanitize_expr_translation(replacement, lit.quote);
-    let mut out = String::with_capacity(line.len() + safe.len());
-    out.push_str(&line[..lit.content_start]);
-    out.push_str(&safe);
-    out.push_str(&line[lit.content_end..]);
-    Some(out)
-}
-
 fn apply_tyrano_line_updates(
     bytes: &[u8],
     updates: &BTreeMap<usize, TyranoLineUpdate>,
@@ -121,9 +66,13 @@ fn apply_tyrano_line_updates(
                 changed = true;
             } else {
                 for ((attr_name, ordinal), value) in &update.attrs {
-                    if let Some(next) =
-                        replace_attr_named(&new_content, attr_name, *ordinal, value)
-                    {
+                    if let Some(next) = replace_attr_named(
+                        &new_content,
+                        attr_name,
+                        *ordinal,
+                        value,
+                        fit,
+                    ) {
                         new_content = next;
                         changed = true;
                     }

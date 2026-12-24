@@ -192,6 +192,59 @@ mod lang_tests {
     }
 
     #[test]
+    fn shrinks_fixed_position_ptext_to_its_original_footprint() {
+        let root = temp_root("ptext");
+        let dir = root.join("resources");
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("app.asar");
+        let config = concat!(
+            ";defaultFontSize=32\n;defaultLineSpacing=4\n",
+            ";marginL=8\n;marginR=8\n;userFace=MissingFont\n"
+        );
+        let window = "[position width=1000 height=160 top=496 left=140 ]\n";
+        let ks = concat!(
+            "[ptext layer=\"9\" x=\"228\" y=\"672\" size=\"36\" ",
+            "text=\"体力\u{3000}\u{3000}\u{3000}／\" face=\"UビューDB\" ]\n",
+        );
+        std::fs::write(
+            &archive,
+            build_asar(&[
+                ("data/system/Config.tjs", config.as_bytes()),
+                (
+                    "data/scenario/system/message_window.ks",
+                    window.as_bytes(),
+                ),
+                ("data/scenario/a.ks", ks.as_bytes()),
+            ]),
+        )
+        .unwrap();
+        let backup = temp_root("ptext-backup");
+        let table = extract_tyrano(&root).unwrap();
+        let key = table
+            .strings
+            .iter()
+            .find(|s| s.source.starts_with("体力"))
+            .unwrap()
+            .key
+            .clone();
+        apply_tyrano(
+            &root,
+            &[(key, "Vitality \u{3000}\u{3000}\u{3000}/".to_string())],
+            &backup,
+        )
+        .unwrap();
+        let changed = read_archive_entry_bytes(&root, "resources/app.asar/data/scenario/a.ks")
+            .unwrap();
+        let text = String::from_utf8(changed).unwrap();
+        let line = text.lines().next().unwrap();
+        assert!(line.contains("text=\"Vitality"), "{line}");
+        assert!(!line.contains("size=\"36\""), "{line}");
+        assert!(line.contains("size=\""), "{line}");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+
+    #[test]
     fn text_and_extra_entries_rewrite_archive_once() {
         let root = temp_root("combined");
         let dir = root.join("resources");
