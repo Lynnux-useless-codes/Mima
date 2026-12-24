@@ -256,7 +256,7 @@ pub fn undo_rpgm(root: &Path, backup_dir: &Path) -> anyhow::Result<UndoReport> {
         }
     }
 
-    std::fs::remove_dir_all(backup_dir)?;
+    clear_backup_dir(backup_dir)?;
     Ok(UndoReport { files: restored })
 }
 
@@ -319,7 +319,7 @@ pub fn undo_file_rpgm(
         remove_created_path(root, file)?;
         manifest.created.retain(|f| f != file);
         if manifest.files.is_empty() && manifest.created.is_empty() {
-            std::fs::remove_dir_all(backup_dir)?;
+            clear_backup_dir(backup_dir)?;
         } else {
             write_manifest(backup_dir, &manifest)?;
         }
@@ -340,7 +340,7 @@ pub fn undo_file_rpgm(
     manifest.files.retain(|f| f != file);
 
     if manifest.files.is_empty() && manifest.created.is_empty() {
-        std::fs::remove_dir_all(backup_dir)?;
+        clear_backup_dir(backup_dir)?;
     } else {
         write_manifest(backup_dir, &manifest)?;
     }

@@ -13,7 +13,6 @@ pub fn applied_files(backup_dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Copy one manifest entry's backup over the live file.
 fn restore_manifest_file(
     root: &Path,
     data: Option<&Path>,
@@ -94,6 +93,27 @@ fn restore_manifest_file(
     ));
     std::fs::copy(&src, &tmp)?;
     std::fs::rename(&tmp, &dst)?;
+    Ok(())
+}
+
+/// Finish an Undo after the live files are restored. Remove the manifest
+/// first so the project is definitely no longer marked as applied; deleting
+/// the backup folder itself is best-effort because on FUSE filesystems an
+/// open hard-linked backup (e.g. a large `app.asar`) can briefly turn into a
+/// `.fuse_hidden` entry and make `remove_dir_all` return ENOTEMPTY.
+fn clear_backup_dir(backup_dir: &Path) -> anyhow::Result<()> {
+    let manifest = manifest_path(backup_dir);
+    if manifest.is_file() {
+        std::fs::remove_file(&manifest)?;
+    }
+    if backup_dir.exists() {
+        if let Err(e) = std::fs::remove_dir_all(backup_dir) {
+            eprintln!(
+                "[mima] note: restored files, but could not fully remove backup folder {}: {e}",
+                backup_dir.display()
+            );
+        }
+    }
     Ok(())
 }
 
