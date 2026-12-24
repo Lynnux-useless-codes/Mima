@@ -176,7 +176,7 @@ fn restore_hidden(
     }
 }
 
-fn measure_text(face: &ttf_parser::Face, text: &str, scale: f32) -> f32 {
+fn measure_text(face: &FontFace, text: &str, scale: f32) -> f32 {
     let mut width = 0.0;
     for ch in text.chars() {
         let glyph = face
@@ -184,7 +184,7 @@ fn measure_text(face: &ttf_parser::Face, text: &str, scale: f32) -> f32 {
             .or_else(|| face.glyph_index('?'));
         if let Some(glyph) = glyph {
             if let Some(adv) = face.glyph_hor_advance(glyph) {
-                width += adv as f32 * scale;
+                width += adv * scale;
             }
         }
     }
@@ -207,7 +207,7 @@ impl GlyphBuilder<'_> {
     }
 }
 
-impl OutlineBuilder for GlyphBuilder<'_> {
+impl OutlinePen for GlyphBuilder<'_> {
     fn move_to(&mut self, x: f32, y: f32) {
         let _ = self.builder.move_to(self.tx(x), self.ty(y));
     }
@@ -246,7 +246,7 @@ pub fn effective_rotation(region: &ImageTextRegion) -> f32 {
 }
 
 fn build_centered_text_path(
-    face: &ttf_parser::Face,
+    face: &FontFace,
     line: &str,
     scale: f32,
     asc: f32,
@@ -265,7 +265,7 @@ fn build_centered_text_path(
         let Some(glyph) = glyph else {
             continue;
         };
-        let advance = face.glyph_hor_advance(glyph).unwrap_or(0) as f32 * scale;
+        let advance = face.glyph_hor_advance(glyph).unwrap_or(0.0) * scale;
         if ch != ' ' {
             let mut builder = GlyphBuilder {
                 builder: &mut path_builder,

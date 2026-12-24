@@ -1,0 +1,8 @@
+# RUSTSEC-2026-0192 flags ttf-parser as unmaintained (no CVE, no fixed
+# release). Mima's font code was migrated to the maintained skrifa crate
+# (crates/mima-core/src/font.rs), so Mima no longer uses ttf-parser directly.
+# Remaining copies are pulled transitively only by GPUI's font stack
+# (cosmic-text/fontdb/rustybuzz/usvg); remove this exception once GPUI drops it.
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0192"
+reason = "Mima font code migrated to skrifa; remaining ttf-parser copies are transitive via GPUI only (unmaintained advisory, no fixed release)."

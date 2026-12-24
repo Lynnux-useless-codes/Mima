@@ -8,6 +8,7 @@ pub mod cheats;
 pub mod demo;
 pub mod es3_save;
 pub mod extract;
+mod font;
 pub mod glossary;
 pub mod guard;
 pub mod image_apply;

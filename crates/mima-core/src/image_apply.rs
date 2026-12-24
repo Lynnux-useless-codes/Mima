@@ -9,7 +9,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::{Component, Path};
 use std::process::Command;
-use ttf_parser::OutlineBuilder;
+use crate::font::FontFace;
+use skrifa::outline::OutlinePen;
 
 include!("image_apply/01_imageapplyreport.rs");
 include!("image_apply/02_load_font_file.rs");

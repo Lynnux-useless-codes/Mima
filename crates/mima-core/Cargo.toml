@@ -8,7 +8,7 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 reqwest = { version = "0.12", features = ["blocking", "json"] }
-ttf-parser = "0.25"
+skrifa = "0.44"
 encoding_rs = "0.8"
 flate2 = "1"
 base64 = "0.22"

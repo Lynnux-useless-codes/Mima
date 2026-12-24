@@ -3183,9 +3183,9 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "skrifa",
  "tiny-skia",
  "tlg-rs",
- "ttf-parser 0.25.1",
 ]
 
 [[package]]

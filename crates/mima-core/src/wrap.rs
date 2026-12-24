@@ -13,6 +13,7 @@
 //! `inazuma/SkitMessageWindow` bubbles use their 776px skin image, offset text
 //! by `textOffsetX`, and subtract `textRightMargin`, leaving ~628px usable.
 
+use crate::font::FontFace;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
