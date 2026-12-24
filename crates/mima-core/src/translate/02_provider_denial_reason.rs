@@ -92,7 +92,19 @@ fn request_chunk(
     tokens: &mut crate::provider::UsageTokens,
     estimated: &mut bool,
 ) -> anyhow::Result<std::collections::HashMap<String, String>> {
-    let items_json = serde_json::to_string(chunk)?;
+    let mut request_items: Vec<TranslateItem> = chunk.to_vec();
+    if matches!(opts.engine, crate::adapter::EngineId::TyranoScript) {
+        for item in &mut request_items {
+            let (encoded, runs) = crate::tyrano::encode_layout_spaces(&item.text);
+            if !runs.is_empty() {
+                item.text = encoded;
+                for (token, _) in runs {
+                    item.keep.push(token);
+                }
+            }
+        }
+    }
+    let items_json = serde_json::to_string(&request_items)?;
     let reply = match opts
         .ai
         .chat_text_reply(system, &items_json, 0.3, 4000, opts.think)
@@ -121,7 +133,23 @@ fn request_chunk(
     }
     let content = reply.text;
     match parse_answer(&content) {
-        Ok(t) => Ok(t),
+        Ok(mut translations) => {
+            if matches!(opts.engine, crate::adapter::EngineId::TyranoScript) {
+                for item in chunk {
+                    if let Some(tr) = translations.get_mut(&item.id) {
+                        let (_, runs) = crate::tyrano::encode_layout_spaces(&item.text);
+                        if !runs.is_empty() {
+                            let mut decoded = tr.clone();
+                            for (token, spaces) in &runs {
+                                decoded = decoded.replace(token, spaces);
+                            }
+                            *tr = crate::tyrano::preserve_layout_spacing(&item.text, &decoded);
+                        }
+                    }
+                }
+            }
+            Ok(translations)
+        }
         Err(e) => {
             if looks_like_refusal(&content) {
                 return Err(anyhow::Error::new(ProviderContentDenial {
@@ -164,6 +192,10 @@ fn apply_translations_to_chunk(
                     guarded.text = repaired;
                     guarded.problems.push("KAG tag repair".into());
                 }
+            }
+            if matches!(opts.engine, crate::adapter::EngineId::TyranoScript) {
+                guarded.text =
+                    crate::tyrano::preserve_layout_spacing(&item.text, &guarded.text);
             }
             results.push(TranslationResult {
                 id: item.id.clone(),

@@ -28,11 +28,12 @@ impl AppState {
                 if raw.trim().is_empty() {
                     continue;
                 }
-                let text = if matches!(
-                    engine,
-                    EngineId::Kirikiri | EngineId::TyranoScript
-                ) {
+                let text = if engine == EngineId::Kirikiri {
                     mima_core::guard::enforce(&s.source, &s.keep, &raw).text
+                } else if engine == EngineId::TyranoScript {
+                    let guarded =
+                        mima_core::guard::enforce(&s.source, &s.keep, &raw).text;
+                    mima_core::tyrano::preserve_layout_spacing(&s.source, &guarded)
                 } else {
                     raw.clone()
                 };

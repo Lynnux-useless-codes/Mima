@@ -68,7 +68,9 @@
   string literals, and CJK string literals in `[iscript]` blocks. Internal
   `name=`, `target=` labels, storage paths, regexes and JS logic are skipped.
 - TyranoScript/KAG tags (`[r]`, `[p]`, `[emb exp="..."]`, `[font ...]`) are
-  preserved with the KAG guard and keep-tokens.
+  preserved with the KAG guard and keep-tokens. Internal runs of full-width or
+  repeated spaces used for UI column alignment are encoded as keep markers
+  during translation and repaired on Apply/guard even for older translations.
 - Apply rewrites only changed `.ks` entries while preserving all other ASAR
   entries (images/audio/scripts) byte-for-byte; backups + generic Undo restore
   the original archive. Loose `.ks` files are edited atomically.

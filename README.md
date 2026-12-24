@@ -298,7 +298,9 @@ character display names, `tb_eval val=` strings, `[eval]`/`[tb_eval]` string
 literals, and CJK string literals in `[iscript]` blocks. Internal `name=`
 identifiers, labels (`target="*..."`), storage paths and JS logic stay
 untouched. TyranoScript/KAG tags such as `[r]`, `[p]`, `[emb exp="..."]` are
-preserved by the guard.
+preserved by the guard. Runs of full-width or repeated alignment spaces used
+for menu columns are preserved too: new translations use keep markers for
+them, and older translations get their source spacing repaired on Apply.
 
 Applying translations rewrites only the changed `.ks` entries inside
 `app.asar`, streaming every untouched image/audio/script entry through

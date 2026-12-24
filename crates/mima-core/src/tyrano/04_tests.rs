@@ -209,6 +209,53 @@ mod tests {
     }
 
     #[test]
+    fn preserves_tyrano_layout_spaces() {
+        let bgm = "BGM音量：\u{3000}\u{3000}\u{3000}\u{3000}\u{3000}\u{3000}\u{3000}□□□\u{3000}\u{3000}OFF";
+        let out = preserve_layout_spacing(bgm, "BGM Volume: □□□ OFF");
+        assert_eq!(
+            out,
+            "BGM Volume:\u{3000}\u{3000}\u{3000}\u{3000}\u{3000}\u{3000}\u{3000}□□□\u{3000}\u{3000}OFF"
+        );
+        let speed = "文字表示速度：\u{3000}\u{3000}\u{3000}\u{3000}\u{3000}■□□\u{3000}\u{3000}速い";
+        assert_eq!(
+            preserve_layout_spacing(speed, "Text Speed: ■□□ Fast"),
+            "Text Speed:\u{3000}\u{3000}\u{3000}\u{3000}\u{3000}■□□\u{3000}\u{3000}Fast"
+        );
+        let sell = "1個売る\u{3000}\u{3000}\u{3000}\u{3000}300円";
+        assert_eq!(
+            preserve_layout_spacing(sell, "Sell one 300 yen"),
+            "Sell one\u{3000}\u{3000}\u{3000}\u{3000}300 yen"
+        );
+        let item = "栄養ドリンク\u{3000}\u{3000}\u{3000}×";
+        assert_eq!(
+            preserve_layout_spacing(item, "Energy Drink ×"),
+            "Energy Drink\u{3000}\u{3000}\u{3000}×"
+        );
+        let friendship = "『田中さん』\u{3000}\u{3000}☆☆☆☆\u{3000}\u{3000}関係性「フレ」\u{3000}\u{3000}\u{3000}\u{3000}友好度";
+        let translated = preserve_layout_spacing(
+            friendship,
+            "Tanaka ☆☆☆☆ Relationship \"Friend\" Friendship",
+        );
+        assert!(translated.contains("Tanaka\u{3000}\u{3000}☆☆☆☆\u{3000}\u{3000}Relationship"));
+        assert!(translated.contains("\u{3000}\u{3000}\u{3000}\u{3000}Friendship"));
+
+        let (encoded, _runs) = encode_layout_spaces(bgm);
+        assert!(encoded.contains("⟦MIMA_WS_0⟧"));
+        assert!(encoded.contains("⟦MIMA_WS_1⟧"));
+        // Model answered with plain spaces instead of markers: repair kicks in.
+        assert_eq!(
+            preserve_layout_spacing(bgm, "BGM Volume: □□□ OFF"),
+            "BGM Volume:\u{3000}\u{3000}\u{3000}\u{3000}\u{3000}\u{3000}\u{3000}□□□\u{3000}\u{3000}OFF"
+        );
+
+        // Spaces inside a KAG tag are syntax, not layout.
+        let (tag_encoded, tag_runs) =
+            encode_layout_spaces("[emb  exp=\"f.name\"]テストです。");
+        assert!(tag_runs.is_empty());
+        assert_eq!(tag_encoded, "[emb  exp=\"f.name\"]テストです。");
+    }
+
+    #[test]
     fn apply_loose_tyrano_roundtrip() {
         let root = temp_root("loose-apply");
         let scenario = root.join("data").join("scenario");
