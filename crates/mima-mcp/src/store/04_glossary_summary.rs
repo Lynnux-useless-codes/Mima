@@ -26,11 +26,21 @@ pub fn load_glossary(project: &ProjectEntry) -> Result<mima_core::Glossary, Stri
             project.name
         )
     })?;
-    if !path.is_file() {
-        return Ok(mima_core::Glossary::default());
+    let mut glossary = if path.is_file() {
+        mima_core::glossary::load_glossary(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?
+    } else {
+        mima_core::Glossary::default()
+    };
+    // Reflect human-edited exact-source translations even before the UI has
+    // written a refreshed glossary.json (read-only in-memory sync).
+    if let Ok(loaded) = load_table(project) {
+        mima_core::glossary::sync_from_translations(
+            &mut glossary,
+            &loaded.table.strings,
+        );
     }
-    mima_core::glossary::load_glossary(&path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))
+    Ok(glossary)
 }
 
 #[cfg(test)]

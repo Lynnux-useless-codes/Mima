@@ -101,6 +101,17 @@ mod tests {
     }
 
     #[test]
+    fn merge_preserves_edited_origin() {
+        let mut old = gs("Map001#e1/p0/i0", "こんにちは", Some("Hello"));
+        old.origin = crate::model::Origin::Edited;
+        let previous = table(vec![old]);
+        let mut fresh = table(vec![gs("Map001#e1/p0/i0", "こんにちは", None)]);
+        merge_previous(&mut fresh, &previous);
+        assert_eq!(fresh.strings[0].translation.as_deref(), Some("Hello"));
+        assert_eq!(fresh.strings[0].origin, crate::model::Origin::Edited);
+    }
+
+    #[test]
     fn merge_keeps_previous_strings_missing_from_fresh_extraction() {
         let previous = table(vec![
             gs("k_scenario.xp3/a.ks#L1", "こんにちは", Some("Hello")),

@@ -328,6 +328,9 @@ pub fn merge_previous(table: &mut StringTable, previous: &StringTable) {
         }
         if old.translation.is_some() {
             s.translation = old.translation.clone();
+            if old.origin != crate::model::Origin::None {
+                s.origin = old.origin;
+            }
         }
     }
     // Preserve strings that were in the previous cache but did not reappear

@@ -287,6 +287,7 @@ impl AppState {
         }
         s.problems.clear();
         self.save_project_cache();
+        self.sync_glossary_from_table(true);
         self.record_project();
         if !self.search_query.is_empty() {
             self.run_search();
@@ -339,6 +340,7 @@ impl AppState {
             s.origin = mima_core::model::Origin::Edited;
         }
         self.save_project_cache();
+        self.sync_glossary_from_table(false);
         self.record_project();
     }
 

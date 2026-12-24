@@ -67,6 +67,31 @@ impl AppState {
         save_projects(&self.projects);
     }
 
+    /// Keep glossary targets in sync with human-edited translations whose
+    /// source matches a glossary term (exact or bracketed like `【田中さん】`).
+    fn sync_glossary_from_table(&mut self, log: bool) -> usize {
+        let changed = if let Some(table) = self.table.as_ref() {
+            mima_core::glossary::sync_from_translations(&mut self.glossary, &table.strings)
+        } else {
+            0
+        };
+        if changed > 0 {
+            if let Some(id) = self.current_project_id() {
+                if let Some(path) = self.glossary_path(&id) {
+                    if let Err(e) = save_glossary(&path, &self.glossary) {
+                        eprintln!("[mima] glossary save failed: {e}");
+                    }
+                }
+            }
+            if log {
+                self.log(format!(
+                    "Glossary: updated {changed} term(s) from edited translations"
+                ));
+            }
+        }
+        changed
+    }
+
     /// Add/update a glossary entry from a string's source + translation.
     fn add_to_glossary(&mut self, idx: usize) {
         let Some(table) = self.table.as_ref() else { return };

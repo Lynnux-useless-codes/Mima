@@ -208,9 +208,22 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                 }
                 save_projects(&state.projects);
 
-                state.glossary = state.glossary_path(&project_id)
+                let mut glossary = state
+                    .glossary_path(&project_id)
                     .and_then(|p| load_glossary(&p).ok())
                     .unwrap_or_default();
+                if mima_core::glossary::sync_from_translations(
+                    &mut glossary,
+                    &table.strings,
+                ) > 0
+                {
+                    if let Some(path) = state.glossary_path(&project_id) {
+                        if let Err(e) = save_glossary(&path, &glossary) {
+                            eprintln!("[mima] glossary sync save failed: {e}");
+                        }
+                    }
+                }
+                state.glossary = glossary;
 
                 state.game_path = Some(path_str);
                 state.engine_label = label;
