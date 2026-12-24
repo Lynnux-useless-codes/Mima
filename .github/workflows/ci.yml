@@ -19,6 +19,8 @@ concurrency:
 jobs:
   rust:
     name: Test and check
+    # Holds the QLTY_COVERAGE_TOKEN environment secret for the Qlty upload.
+    environment: QLTY
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
