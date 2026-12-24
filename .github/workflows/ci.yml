@@ -30,8 +30,17 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
-      - name: Test core library
-        run: nix develop --command cargo test -p mima-core
+      - name: Test core library with coverage
+        run: |
+          mkdir -p coverage
+          nix develop --command cargo llvm-cov -p mima-core --lcov --output-path coverage/lcov.info --remap-path-prefix
+
+      - name: Upload coverage to Qlty
+        uses: qltysh/qlty-action/coverage@v2
+        with:
+          token: ${{ secrets.QLTY_COVERAGE_TOKEN }}
+          files: coverage/lcov.info
+          format: lcov
 
       - name: Check workspace
         run: nix develop --command cargo check --workspace --all-targets
