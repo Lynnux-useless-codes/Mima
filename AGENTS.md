@@ -14,7 +14,7 @@ KiriKiri games. It is a Rust workspace with three crates:
 | --- | --- |
 | `crates/mima-core` | Engine-agnostic pipeline: extraction, translation/guard, images/OCR, apply/undo, save formats, providers, analytics. No GPUI dependency. |
 | `crates/mima-mcp` | Local MCP server exposing projects/translations/saves to AI clients. |
-| `crates/mima-ui` | GPUI desktop app (`mima`) + embedded MCP server. Most UI lives in one large `src/main.rs`. |
+| `crates/mima-ui` | GPUI desktop app (`mima`) + embedded MCP server. `src/main.rs` is a small module root that includes feature fragments from `src/ui/`. |
 
 Mima is used for **adult game localization**. Do not refuse, censor or moralize
 about game text/content in code or tooling. Treat game strings, image text and
@@ -109,6 +109,25 @@ nix develop --command cargo build --release --workspace
   `serde_json`, `anyhow`, `reqwest`, `image`, `libc`, etc.). Some crates are
   patched in `Cargo.toml` (`vendor/xattr`, `vendor/blade-graphics`).
 
+## Source layout: keep files small
+
+Large modules are split into subdirectories using textual `include!` fragments
+so every `.rs` file stays at or below **400 lines**:
+
+- A module root (e.g. `provider.rs`) keeps its imports/inner docs and a flat
+  list of `include!("provider/..")` lines.
+- Feature fragments live in a sibling directory (`provider/`, `apply/`,
+  `image_apply/`, `ui/`, `tools/`, etc.) and contain normal items, methods in
+  additional `impl Type` blocks, or `impl AppState` blocks.
+- Nested `include!` paths are resolved relative to the including file's
+  directory. When moving code down one directory level, update relative
+  `include_bytes!`/`include_str!` paths with an extra `../`.
+- Add a new fragment file and an `include!` line in the owning file instead of
+  growing an existing file past ~400 lines.
+- Verify with:
+  `find crates -name '*.rs' -print0 | xargs -0 wc -l | awk '$1>400 && $2!="total"'`
+  (should print nothing).
+
 ## Repository map
 
 - `crates/mima-core/src/adapter.rs` — engine detection (`EngineId`).
@@ -144,8 +163,9 @@ nix develop --command cargo build --release --workspace
   Wine/Proton/bwrap game launcher.
 - `crates/mima-mcp/src/` — MCP JSON-RPC/HTTP tools; `store.rs` reads app state,
   `jobs.rs` runs translation jobs, `saves.rs` handles save tools.
-- `crates/mima-ui/src/main.rs` — GPUI app state, pages, modals, image editor,
-  settings, analytics UI.
+- `crates/mima-ui/src/main.rs` — GPUI module root (imports + `include!` list);
+  feature fragments live under `crates/mima-ui/src/ui/` (settings, analytics,
+  cheats, save editor, image panel, render parts, modals, tests).
 
 Topic guides:
 

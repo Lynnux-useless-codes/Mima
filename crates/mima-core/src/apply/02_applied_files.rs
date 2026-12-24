@@ -1,0 +1,243 @@
+/// Files that currently have an original backed up, sorted.
+pub fn applied_files(backup_dir: &Path) -> Vec<String> {
+    read_manifest(backup_dir)
+        .map(|m| {
+            let mut all = m.files;
+            for f in m.created {
+                if !all.contains(&f) {
+                    all.push(f);
+                }
+            }
+            all
+        })
+        .unwrap_or_default()
+}
+
+/// Copy one manifest entry's backup over the live file.
+fn restore_manifest_file(
+    root: &Path,
+    data: Option<&Path>,
+    backup_dir: &Path,
+    rel: &str,
+) -> anyhow::Result<()> {
+    let rel_path = Path::new(rel);
+    // Only plain relative paths written by us are allowed.
+    if rel_path
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        anyhow::bail!("backup manifest contains an unsafe path: {rel}");
+    }
+    let (src, dst) = if let Some(extra) = rel.strip_prefix("root:") {
+        let extra_path = Path::new(extra);
+        if extra_path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            anyhow::bail!("backup manifest contains an unsafe path: {rel}");
+        }
+        // Images inside engines' archives are backed up individually;
+        // restoring one rebuilds/updates the archive with its original bytes.
+        if crate::kirikiri::split_xp3_path(extra).is_some() {
+            let src = backup_dir.join("embedded").join(extra);
+            if !src.is_file() {
+                anyhow::bail!("backup file is missing: {}", src.display());
+            }
+            let bytes = std::fs::read(&src)?;
+            crate::kirikiri::replace_archive_entry_bytes(root, extra, &bytes)?;
+            let _ = std::fs::remove_file(&src);
+            return Ok(());
+        }
+        if crate::renpy::split_archive_path(extra).is_some() {
+            let src = backup_dir.join("embedded").join(extra);
+            if !src.is_file() {
+                anyhow::bail!("backup file is missing: {}", src.display());
+            }
+            let bytes = std::fs::read(&src)?;
+            crate::renpy::replace_archive_entry_bytes(root, extra, &bytes)?;
+            let _ = std::fs::remove_file(&src);
+            return Ok(());
+        }
+        (
+            backup_dir.join("files").join(extra_path),
+            root.join(extra_path),
+        )
+    } else {
+        let data = data.ok_or_else(|| anyhow::anyhow!("no data/ folder found at {}", root.display()))?;
+        (
+            backup_dir.join("data").join(rel_path),
+            data.join(rel_path),
+        )
+    };
+
+    if !src.is_file() {
+        anyhow::bail!("backup file is missing: {}", src.display());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = dst.with_file_name(format!(
+        "{}.mima-restore",
+        dst.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "data".into())
+    ));
+    std::fs::copy(&src, &tmp)?;
+    std::fs::rename(&tmp, &dst)?;
+    Ok(())
+}
+
+fn manifest_path(backup_dir: &Path) -> PathBuf {
+    backup_dir.join("manifest.json")
+}
+
+fn read_manifest(backup_dir: &Path) -> Option<Manifest> {
+    let text = std::fs::read_to_string(manifest_path(backup_dir)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Merge newly touched files into the manifest, preserving earlier backups.
+pub(crate) fn save_manifest(backup_dir: &Path, touched: &[String]) -> anyhow::Result<()> {
+    let mut manifest = read_manifest(backup_dir).unwrap_or(Manifest {
+        version: 1,
+        files: Vec::new(),
+        created: Vec::new(),
+    });
+    manifest.version = 1;
+    for file in touched {
+        if !manifest.files.contains(file) {
+            manifest.files.push(file.clone());
+        }
+    }
+    manifest.files.sort();
+
+    write_manifest(backup_dir, &manifest)
+}
+
+/// Persist a manifest as-is.
+fn write_manifest(backup_dir: &Path, manifest: &Manifest) -> anyhow::Result<()> {
+    std::fs::create_dir_all(backup_dir)?;
+    let mut out = Manifest {
+        version: if manifest.version == 0 { 1 } else { manifest.version },
+        files: manifest.files.clone(),
+        created: manifest.created.clone(),
+    };
+    out.created.sort();
+    out.created.dedup();
+    let text = serde_json::to_string_pretty(&out)?;
+    std::fs::write(manifest_path(backup_dir), text)?;
+    Ok(())
+}
+
+/// Record files created by Apply that did not exist before; Undo deletes them.
+pub(crate) fn record_created_files(
+    backup_dir: &Path,
+    created: &[String],
+) -> anyhow::Result<()> {
+    let mut manifest = read_manifest(backup_dir).unwrap_or(Manifest {
+        version: 1,
+        files: Vec::new(),
+        created: Vec::new(),
+    });
+    manifest.version = 1;
+    for file in created {
+        if !manifest.created.contains(file) && !manifest.files.contains(file) {
+            manifest.created.push(file.clone());
+        }
+    }
+    write_manifest(backup_dir, &manifest)
+}
+
+/// Copy a data file to the backup folder unless it was saved before.
+fn backup_file(data: &Path, file: &Path, backup_dir: &Path) -> anyhow::Result<()> {
+    let rel = file.strip_prefix(data)?;
+    let dst = backup_dir.join("data").join(rel);
+    if dst.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(file, &dst)?;
+    Ok(())
+}
+
+/// Back up a file outside data/ (e.g. bookshelf text) by root-relative path.
+pub(crate) fn backup_root_file(root: &Path, file: &Path, backup_dir: &Path) -> anyhow::Result<()> {
+    let rel = file.strip_prefix(root)?;
+    let dst = backup_dir.join("files").join(rel);
+    if dst.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(file, &dst)?;
+    Ok(())
+}
+
+/// Replace line `L<n>` (0-based) in a text document, preserving the rest.
+fn apply_text_file(path: &Path, entries: &[(&str, &str)]) -> anyhow::Result<usize> {
+    let raw = std::fs::read_to_string(path)?;
+    let trailing_newline = raw.ends_with('\n');
+    let mut lines: Vec<String> = raw.split('\n').map(|s| s.to_string()).collect();
+    if trailing_newline {
+        lines.pop();
+    }
+
+    let mut changed = 0usize;
+    for (rest, text) in entries {
+        let Some(idx) = rest.strip_prefix('L').and_then(|v| v.parse::<usize>().ok()) else {
+            continue;
+        };
+        if let Some(line) = lines.get_mut(idx) {
+            let trimmed = line.trim_end_matches('\r');
+            let cr = trimmed.len() != line.len();
+            *line = if cr { format!("{text}\r") } else { text.to_string() };
+            changed += 1;
+        }
+    }
+    if changed == 0 {
+        return Ok(0);
+    }
+
+    let mut out = lines.join("\n");
+    if trailing_newline {
+        out.push('\n');
+    }
+    let tmp = path.with_file_name(format!(
+        "{}.mima-tmp",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".into())
+    ));
+    std::fs::write(&tmp, out)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(changed)
+}
+
+fn write_text(path: &Path, text: &str) -> anyhow::Result<()> {
+    let tmp = path.with_file_name(format!(
+        "{}.mima-tmp",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".into())
+    ));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn write_json(path: &Path, json: &Value) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec(json)?;
+    let tmp = path.with_file_name(format!(
+        "{}.mima-tmp",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "data".into())
+    ));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+

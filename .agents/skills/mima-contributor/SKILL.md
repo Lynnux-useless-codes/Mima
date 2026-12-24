@@ -27,9 +27,11 @@ When working in this repository:
      analytics stay in `~/.config/Mima/analytics.jsonl`.
 4. **Implement in the right crate**
    - Core logic/protocols/formats → `crates/mima-core` + unit tests.
-   - Desktop UI → `crates/mima-ui/src/main.rs`, following `cx.spawn` /
-     `cx.listener` / explicit spacing / nested-scroll patterns.
+   - Desktop UI → `crates/mima-ui/src/ui/` fragments included from `main.rs`,
+     following `cx.spawn` / `cx.listener` / explicit spacing / nested-scroll patterns.
    - MCP exposure → `crates/mima-mcp` (+ settings parsing in `store.rs`).
+   - Keep files <=400 lines: add a new feature fragment under the module's
+     subdirectory + `include!("...")` line (see `AGENTS.md` source layout).
 5. **Handle AI errors correctly**
    - Rate limit/quota/auth/connection → abort with real error (and retry time);
      never split batches or report as denied.

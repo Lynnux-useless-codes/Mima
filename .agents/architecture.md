@@ -67,11 +67,19 @@ Typical flow:
 3. Apply -> engine-specific `apply_*` backs up originals then writes
    translations/images. Undo restores from backup.
 
-## UI architecture (`mima-ui/src/main.rs`)
+## UI architecture (`mima-ui/src/main.rs` + `mima-ui/src/ui/`)
 
-- `AppState` (~line 4081) holds game path, `StringTable`, projects, glossary,
-  image state, save editor state, cheats/launcher state, settings, models,
-  provider usage, analytics events/filters, toast, locks, etc.
+- `main.rs` is a small module root with imports and `include!("ui/..")` lines.
+  UI code is split into <=400-line fragments under `src/ui/`: `AppState`/type
+  definitions, event/action methods, page renderers (`ui/render_parts/`,
+  `ui/analytics_page/`, `ui/cheats_page/`, `ui/save_editor/`,
+  `ui/images_panel/`), modal helpers (`ui/modal_parts/`,
+  `ui/save_modal_parts/`), and tests. Large modules in core/MCP follow the same
+  root-file + subdirectory `include!` pattern.
+- `AppState` (defined in `ui/14_appstate.rs`, constructed in `ui/15_new.rs`)
+  holds game path, `StringTable`, projects, glossary, image state, save editor
+  state, cheats/launcher state, settings, models, provider usage, analytics
+  events/filters, toast, locks, etc.
 - `NavPage` selects top-level pages: Projects, SaveEditor, Cheats, Analytics,
   Settings, Glossary. The main `render` method dispatches pages near the bottom.
 - Settings has internal tabs (`SettingsTab`): AI Engine, Translation,

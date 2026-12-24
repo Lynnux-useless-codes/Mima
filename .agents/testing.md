@@ -17,6 +17,15 @@ nix develop --command cargo build --release --workspace
 
 CI runs core tests and `cargo check --workspace --all-targets`.
 
+Line-count guard (must print nothing):
+
+```sh
+find crates -name '*.rs' -print0 | xargs -0 wc -l | awk '$1>400 && $2!="total"'
+```
+
+Large modules use `include!` fragments under sibling directories; keep new
+code in <=400-line fragments.
+
 ## Test locations
 
 - Core module tests live inline in `crates/mima-core/src/*.rs` (`#[cfg(test)]`).

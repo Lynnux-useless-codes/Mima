@@ -1,7 +1,26 @@
 # UI guide (`crates/mima-ui/src/main.rs`)
 
-Mima's desktop UI is a single large GPUI file (~31k lines). Read nearby code
-and reuse existing helpers/patterns rather than inventing new abstractions.
+Mima's desktop UI is a GPUI module rooted at
+`crates/mima-ui/src/main.rs`. The root holds imports and `include!("ui/..")`
+lines; feature fragments (all <=400 lines) live under
+`crates/mima-ui/src/ui/` and its feature subdirectories (`render_parts/`,
+`analytics_page/`, `cheats_page/`, `save_editor/`, `images_panel/`,
+`modal_parts/`, `save_modal_parts/`). Read the relevant fragment and reuse
+existing helpers/patterns rather than inventing new abstractions.
+
+### Fragment layout rules
+
+- `include!` is textual at the parent module scope (it cannot be used inside a
+  function or `impl` block). Put new methods in a `impl AppState { ... }` block
+  or free functions in a new fragment file, then add
+  `include!("subdir/file.rs")` at module scope at the bottom of the owning
+  fragment/file.
+- Nested include paths resolve relative to the *including* file's directory.
+- Keep every `.rs` file at or below 400 lines (ideally 200-350). Split render
+  functions with private `AppState` helper methods returning GPUI elements;
+  preserve element order, IDs, spacing, listeners and state mutations.
+- When moving code one directory deeper, add one extra `../` to relative
+  `include_bytes!`/`include_str!` paths.
 
 ## Structure
 
