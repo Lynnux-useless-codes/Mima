@@ -192,7 +192,12 @@ and shows installable cheats for it:
   unlimited rollback. Installed as `game/mima_cheats.rpy`; the bundled
   **0x52 URM Cheat Mod** archive is embedded in Mima and installed as
   `game/0x52_URM.rpa` (no external Downloads folder needed).
-- **KiriKiri / TyranoScript / LiveMaker / other engines** — no generic installable cheats
+- **TyranoScript** — an in-game **F8 cheat panel**. Edit `f` (game), `sf`
+  (system) and `tf` (temp) variables, add `+100`/`+10k` to numeric values, run
+  expressions such as `f.count_money = 999999`, or jump to scenario labels.
+  Works for ASAR and loose games; Mima injects the panel into `index.html`
+  and backs up the original for uninstall.
+- **KiriKiri / LiveMaker / other engines** — no generic installable cheats
   yet; the Save Editor hop still works when a supported save file is present.
 
 Each cheat has its own **Install / Uninstall** button; uninstalling the last

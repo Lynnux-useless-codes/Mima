@@ -197,8 +197,10 @@ inside the ASAR for preview, OCR, and Apply.
 
 ## Cheats and launcher (`cheats.rs`, `launcher.rs`)
 
-- RPG Maker/Ren'Py cheat UI install/update/uninstall writes only within the game
-  and keeps backups; `plugins.js` is edited carefully.
+- RPG Maker/Ren'Py/TyranoScript cheat UI install/update/uninstall writes only
+  within the game and keeps backups; `plugins.js` is edited carefully, and
+  TyranoScript injects the F8 panel into `index.html` (ASAR or loose) while
+  backing up the original index for uninstall.
 - Launcher builds Wine/Proton/umu + bwrap command lines, default/per-game
   prefixes, locale/offline toggles, snapshots/signals process trees, captures
   logs, and detects window appearance where available.

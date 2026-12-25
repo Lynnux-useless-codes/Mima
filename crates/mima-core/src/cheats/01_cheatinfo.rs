@@ -247,6 +247,7 @@ fn catalog(engine: EngineId) -> &'static [CheatDef] {
     match engine {
         EngineId::RpgMakerMv | EngineId::RpgMakerMz => RPGM_CHEATS,
         EngineId::RenPy => RENPY_CHEATS,
+        EngineId::TyranoScript => TYRANO_CHEATS,
         _ => &[],
     }
 }
