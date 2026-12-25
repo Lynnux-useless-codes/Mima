@@ -115,6 +115,8 @@ pub fn engine_for(project: &ProjectEntry) -> EngineId {
         EngineId::RenPy
     } else if engine.contains("tyrano") {
         EngineId::TyranoScript
+    } else if engine.contains("livemaker") || engine.contains("live maker") {
+        EngineId::LiveMaker
     } else if engine.contains("mz") {
         EngineId::RpgMakerMz
     } else if engine.contains("mv") {
@@ -156,6 +158,7 @@ pub fn load_prompt_template(engine: EngineId) -> Option<String> {
         EngineId::Kirikiri => "kirikiri.txt",
         EngineId::RenPy => "renpy.txt",
         EngineId::TyranoScript => "tyrano.txt",
+        EngineId::LiveMaker => "livemaker.txt",
         EngineId::Unsupported => "generic.txt",
     };
     config_dir()

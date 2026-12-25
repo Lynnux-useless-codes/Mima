@@ -17,6 +17,7 @@ pub mod jsstr;
 pub mod kirikiri;
 pub mod ksd;
 pub mod launcher;
+pub mod livemaker;
 pub mod lock;
 pub mod lzstring;
 pub mod model;
@@ -50,8 +51,9 @@ pub use apply::{
     undo_rpgm, ApplyReport, UndoFileReport, UndoReport,
 };
 pub use cache::{
-    cache_fresh, cache_fresh_kirikiri, cache_fresh_renpy, cache_fresh_tyrano, cache_key,
-    keep_tokens_for, keep_tokens_for_key, load_cache, merge_previous, save_cache,
+    cache_fresh, cache_fresh_kirikiri, cache_fresh_livemaker, cache_fresh_renpy,
+    cache_fresh_tyrano, cache_key, keep_tokens_for, keep_tokens_for_key, load_cache,
+    merge_previous, save_cache,
 };
 pub use extract::{extract_rpgm, extract_rpgm_opts, group_by_file, ExtractOptions};
 pub use renpy::{apply_renpy, extract_renpy};
@@ -78,6 +80,7 @@ pub use kirikiri::{
 };
 pub use glossary::{Glossary, GlossaryEntry};
 pub use image_apply::{apply_images, apply_tyrano_and_images, ImageApplyReport};
+pub use livemaker::{apply_livemaker, extract_livemaker};
 pub use lock::{translation_lock_active, translation_lock_path, TranslationLock};
 pub use model::{GameString, StringTable};
 pub use paths::config_dir;

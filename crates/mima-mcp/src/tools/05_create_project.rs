@@ -9,7 +9,8 @@ fn create_project(args: &Value) -> Result<Value, String> {
     if engine == mima_core::EngineId::Unsupported {
         return Err(format!(
             "no supported game found under {} (looked for RPG Maker data/System.json, \
-             KiriKiri *.xp3 archives, Ren'Py game/ scripts, or TyranoScript app.asar / data/scenario/*.ks)",
+             KiriKiri *.xp3 archives, Ren'Py game/ scripts, TyranoScript app.asar / data/scenario/*.ks, \
+             or LiveMaker game.dat VFF archives)",
             root.display()
         ));
     }

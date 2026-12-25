@@ -116,6 +116,12 @@ impl AppState {
                                 &translations,
                                 &backup_dir,
                             )
+                        } else if engine == EngineId::LiveMaker {
+                            mima_core::apply_livemaker(
+                                &root,
+                                &translations,
+                                &backup_dir,
+                            )
                         } else {
                             mima_core::apply_rpgm_opts(
                                 &root,

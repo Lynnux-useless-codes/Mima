@@ -82,6 +82,9 @@ fn restore_manifest_file(
     if !src.is_file() {
         anyhow::bail!("backup file is missing: {}", src.display());
     }
+    if let Some(extra) = rel.strip_prefix("root:") {
+        restore_split_archive_siblings(root, backup_dir, extra)?;
+    }
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -93,6 +96,53 @@ fn restore_manifest_file(
     ));
     std::fs::copy(&src, &tmp)?;
     std::fs::rename(&tmp, &dst)?;
+    Ok(())
+}
+
+/// LiveMaker split archives (`game.dat` + `game.001`, ...) are applied as one
+/// unit; restore all backed-up numeric continuation parts with the index.
+fn restore_split_archive_siblings(
+    root: &Path,
+    backup_dir: &Path,
+    extra: &str,
+) -> anyhow::Result<()> {
+    let path = Path::new(extra);
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "dat" && ext != "exe" {
+        return Ok(());
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    let Some((stem, _)) = file_name.rsplit_once('.') else {
+        return Ok(());
+    };
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let backup_parent = backup_dir.join("files").join(parent);
+    let Ok(entries) = std::fs::read_dir(&backup_parent) else {
+        return Ok(());
+    };
+    let mut siblings = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(suffix) = name.strip_prefix(&format!("{stem}.")) else {
+            continue;
+        };
+        if suffix.len() == 3 && suffix.chars().all(|c| c.is_ascii_digit()) {
+            siblings.push((entry.path(), root.join(parent).join(&name), name));
+        }
+    }
+    for (src, dst, name) in siblings {
+        if let Some(p) = dst.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let tmp = dst.with_file_name(format!("{name}.mima-restore"));
+        std::fs::copy(&src, &tmp)?;
+        std::fs::rename(&tmp, &dst)?;
+    }
     Ok(())
 }
 

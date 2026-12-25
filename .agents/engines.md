@@ -107,6 +107,28 @@ logic are left untouched. TyranoScript/KAG tags such as `[r]`, `[p]` and
 `data/bgimage`, `data/fgimage`, and `data/image` are exposed as virtual paths
 inside the ASAR for preview, OCR, and Apply.
 
+## LiveMaker 3 (`livemaker/`)
+
+- Detection: a root VFF archive (`game.dat`, or an `.exe` with an `lv` trailer)
+  whose directory contains `.lsb` scripts. Split `.dat` + `.001` parts are read
+  as one logical stream.
+- VFF directory filenames and 64-bit offsets use LiveMaker's XOR key stream;
+  payload compression codes are 0=zlib, 1=stored, 2/3=encrypted (encrypted
+  payloads are preserved untouched and skipped, never modified).
+- LSB parsing understands LiveMaker 3 command layouts (`version 103..117`) and
+  `TpWord` glyph bodies (`version >= 102`). Extraction covers `TextIns` text
+  runs (preserving line breaks and skipping inline events/variables), `AddArray`
+  choice literals, caption/button `PR_TEXT` literals, and visible `SetProp`
+  property-50 caption literals. Inline `NAMELABEL` speaker labels reference
+  `.gal` image files and are not text.
+- Apply rebuilds only changed TpWord bodies (copying the first glyph's style,
+  updating decorator counts) and replaces literal byte spans; untouched archive
+  entries are copied byte-for-byte. Entire archive parts are backed up (hard
+  link when possible) before the single atomic temp-file rewrite, so generic
+  Undo restores all parts exactly.
+- Deliberately out of scope initially: `.lpm` preview-menu XML `<Name>` labels
+  (script identifiers tied to system-menu code) and `.gal` images.
+
 ## Images (`images.rs`, `image_apply.rs`, `ocr.rs`)
 
 - `images.rs` scans engine image roots, handles RPG Maker encrypted suffixes

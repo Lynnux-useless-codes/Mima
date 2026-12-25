@@ -132,6 +132,13 @@ fn ensure_prompt_files() {
         if !tyrano.exists() {
             let _ = std::fs::write(&tyrano, mima_core::translate::DEFAULT_TYRANO_PROMPT);
         }
+        let livemaker = dir.join("livemaker.txt");
+        if !livemaker.exists() {
+            let _ = std::fs::write(
+                &livemaker,
+                mima_core::translate::DEFAULT_LIVEMAKER_PROMPT,
+            );
+        }
         let image = dir.join("image_text.txt");
         if !image.exists() {
             let _ = std::fs::write(
@@ -156,6 +163,7 @@ fn load_prompt_template(engine: EngineId) -> Option<String> {
         EngineId::Kirikiri => "kirikiri.txt",
         EngineId::RenPy => "renpy.txt",
         EngineId::TyranoScript => "tyrano.txt",
+        EngineId::LiveMaker => "livemaker.txt",
         EngineId::Unsupported => "generic.txt",
     };
     prompts_dir()
@@ -177,6 +185,7 @@ fn prune_unsupported(table: &mut mima_core::StringTable) {
             || file.starts_with("js/plugins/")
             || file.contains(".xp3/")
             || file.ends_with(".ks")
+            || (file.ends_with(".lsb") && (file.contains(".dat/") || file.contains(".exe/")))
             || (file.starts_with("renpy/") && file.ends_with(".rpy"))
     });
 }

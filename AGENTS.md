@@ -8,7 +8,7 @@ working on Mima. Read it before editing. Deeper topic notes live in
 ## What Mima is
 
 Mima is a **local game-translation suite** for RPG Maker MV/MZ, Ren'Py,
-KiriKiri and TyranoScript games. It is a Rust workspace with three crates:
+KiriKiri, TyranoScript and LiveMaker 3 games. It is a Rust workspace with three crates:
 
 | Crate | Purpose |
 | --- | --- |
@@ -142,6 +142,8 @@ so every `.rs` file stays at or below **400 lines**:
   crypto, KAG/TJS extraction/patches, KSD metadata.
 - `crates/mima-core/src/tyrano.rs` — TyranoScript `.ks` extraction/apply and
   Electron `app.asar` read/rewrite.
+- `crates/mima-core/src/livemaker.rs` — LiveMaker 3 VFF archive read/rewrite,
+  `.lsb` `TpWord` dialogue and caption/choice literal extraction/apply.
 - `crates/mima-core/src/demo.rs` — ephemeral `mima --demo` RPG Maker MV game
   (dialogue, choices, items, plugin params, bookshelf, OCR menu image);
   generated in `~/.config/Mima/demo-sessions`, cleaned on close/startup
