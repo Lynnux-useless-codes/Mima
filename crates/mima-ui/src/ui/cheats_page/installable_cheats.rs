@@ -74,6 +74,15 @@ impl AppState {
         for cheat in cheats {
             let installed = cheat.installed;
             let action_id = cheat.id.to_string();
+            let (busy, busy_install) = match &self.cheat_installing {
+                Some((path, id, install))
+                    if std::path::Path::new(path) == selected_root
+                        && id == &cheat.id =>
+                {
+                    (true, *install)
+                }
+                _ => (false, false),
+            };
             let card = gpui::div()
                 .flex()
                 .items_start()
@@ -122,7 +131,9 @@ impl AppState {
                                         } else {
                                             rgb(text_faint())
                                         })
-                                        .child(if installed {
+                                        .child(if busy {
+                                            "Working…"
+                                        } else if installed {
                                             "Installed"
                                         } else {
                                             "Not installed"
@@ -156,6 +167,8 @@ impl AppState {
                         .rounded_md()
                         .bg(if installed {
                             rgb(surface_alt())
+                        } else if busy {
+                            rgb(border())
                         } else {
                             rgb(accent())
                         })
@@ -167,14 +180,16 @@ impl AppState {
                         })
                         .text_xs()
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(if installed {
+                        .text_color(if installed || busy {
                             rgb(text_secondary())
                         } else {
                             rgb(0xFFFFFF)
                         })
                         .cursor_pointer()
                         .hover(move |s| {
-                            if installed {
+                            if busy {
+                                s
+                            } else if installed {
                                 s.bg(rgb(border()))
                             } else {
                                 s.opacity(0.9)
@@ -192,7 +207,17 @@ impl AppState {
                                 );
                             },
                         ))
-                        .child(if installed { "Uninstall" } else { "Install" }),
+                        .child(if busy {
+                            if busy_install {
+                                "Installing…"
+                            } else {
+                                "Uninstalling…"
+                            }
+                        } else if installed {
+                            "Uninstall"
+                        } else {
+                            "Install"
+                        }),
                 );
             children.push(card);
         }

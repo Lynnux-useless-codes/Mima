@@ -177,6 +177,7 @@ impl AppState {
             cheat_selected_save: None,
             cheat_selected_save_from_prefix: false,
             cheat_selected_exists: false,
+            cheat_installing: None,
             cheat_hovered: None,
             cheat_engine_filter: CheatEngineFilter::All,
             cheat_last_launch: None,

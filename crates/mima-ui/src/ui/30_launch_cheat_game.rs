@@ -283,6 +283,14 @@ impl AppState {
             self.toast(ToastKind::Error, "Add a game folder first", cx);
             return;
         };
+        if self.cheat_installing.is_some() {
+            self.toast(
+                ToastKind::Info,
+                "A cheat install/uninstall is still running…",
+                cx,
+            );
+            return;
+        }
         let root = PathBuf::from(&path);
         if !root.is_dir() {
             self.toast(
@@ -298,26 +306,41 @@ impl AppState {
             .find(|c| c.id == cheat_id)
             .map(|c| c.title.to_string())
             .unwrap_or_else(|| cheat_id.clone());
-        let result = if install {
-            mima_core::cheats::install_cheat(&root, engine, &cheat_id)
-        } else {
-            mima_core::cheats::uninstall_cheat(&root, engine, &cheat_id)
-        };
-        match result {
-            Ok(()) => {
-                let msg = if install {
-                    format!("Installed cheat: {title}")
-                } else {
-                    format!("Uninstalled cheat: {title}")
-                };
-                self.log(msg.clone());
-                self.toast(ToastKind::Info, msg, cx);
-            }
-            Err(e) => {
-                self.toast(ToastKind::Error, format!("Cheat failed: {e}"), cx);
-            }
-        }
+        let verb = if install { "Installing" } else { "Uninstalling" };
+        let done_verb = if install { "Installed" } else { "Uninstalled" };
+        self.cheat_installing = Some((path, cheat_id.clone(), install));
+        self.log(format!("{verb} cheat: {title}"));
         cx.notify();
+
+        let _ = cx.spawn(move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                let result = cx
+                    .background_spawn(async move {
+                        if install {
+                            mima_core::cheats::install_cheat(&root, engine, &cheat_id)
+                        } else {
+                            mima_core::cheats::uninstall_cheat(&root, engine, &cheat_id)
+                        }
+                    })
+                    .await;
+                let _ = this.update(&mut cx, |state: &mut Self, cx| {
+                    state.cheat_installing = None;
+                    match result {
+                        Ok(()) => {
+                            let msg = format!("{done_verb} cheat: {title}");
+                            state.log(msg.clone());
+                            state.toast(ToastKind::Info, msg, cx);
+                        }
+                        Err(e) => {
+                            state.log(format!("Cheat failed: {e}"));
+                            state.toast(ToastKind::Error, format!("Cheat failed: {e}"), cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        });
     }
 
     /// Hop from the currently selected Cheats game to the Save Editor if a
