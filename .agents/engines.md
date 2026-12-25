@@ -74,6 +74,12 @@
   preserved with the KAG guard and keep-tokens. Internal runs of full-width or
   repeated spaces used for UI column alignment are encoded as keep markers
   during translation and repaired on Apply/guard even for older translations.
+- Speaker directives (`#【田中さん】`) are resolved through Tyrano's
+  `jcharas` alias table built from `chara_new` jnames. Direct Apply rewrites
+  those aliases to the stable character `name` id before/while translating so
+  translating `jname` does not make the engine fall back to the raw Japanese
+  speaker name; language-pack mode includes both the original jname and chara
+  id in its `charas` map.
 - Long whole-line translations are measured using `message_window.ks` margins,
   `Config.tjs` font size, and game font metrics (including fonts inside the
   ASAR). Lines that would wrap and overflow the window are wrapped in inline

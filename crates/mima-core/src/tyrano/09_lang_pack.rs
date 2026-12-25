@@ -202,6 +202,7 @@ pub(crate) fn build_tyrano_lang_pack(
                     text,
                 );
                 if ctx.tag_name == "chara_new" && attr_name == "jname" {
+                    charas.insert(ctx.value.clone(), Value::String(text.clone()));
                     if let Some(chara) = ctx.chara_name {
                         charas.insert(chara, Value::String(text.clone()));
                     }

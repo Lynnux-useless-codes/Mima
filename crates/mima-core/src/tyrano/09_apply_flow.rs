@@ -129,6 +129,25 @@ pub(crate) fn apply_tyrano_with_entries(
             loose.entry(label.clone()).or_default();
         }
     }
+    let has_jname_translation = effective.iter().any(|(key, _)| key.contains(":jname:"));
+    let (speaker_aliases, alias_labels) = if !lang_mode && has_jname_translation {
+        collect_tyrano_chara_aliases(root, backup_dir)
+    } else {
+        (HashMap::new(), Vec::new())
+    };
+    if !speaker_aliases.is_empty() {
+        for label in &alias_labels {
+            if let Some((archive, internal)) = split_tyrano_path(label) {
+                archives
+                    .entry(archive.to_string())
+                    .or_default()
+                    .entry(internal.to_string())
+                    .or_default();
+            } else {
+                loose.entry(label.clone()).or_default();
+            }
+        }
+    }
 
     let mut archive_rels: Vec<String> = archives
         .keys()
@@ -172,13 +191,21 @@ pub(crate) fn apply_tyrano_with_entries(
                 } else {
                     strip_tyrano_lang_set(&raw)?.unwrap_or(raw)
                 };
-                match apply_tyrano_line_updates(&bytes, updates, &fit) {
-                    Ok(new_bytes) if new_bytes != bytes => {
-                        direct_applied += tyrano_update_count(updates);
-                        replacements.insert(internal.clone(), new_bytes);
+                let updated = match apply_tyrano_line_updates(&bytes, updates, &fit) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        eprintln!("[mima] apply: skip {archive_rel}/{internal}: {e}");
+                        continue;
                     }
-                    Ok(_) => {}
-                    Err(e) => eprintln!("[mima] apply: skip {archive_rel}/{internal}: {e}"),
+                };
+                let new_bytes = if speaker_aliases.is_empty() {
+                    updated
+                } else {
+                    rewrite_tyrano_speaker_aliases(&updated, &speaker_aliases)?
+                };
+                if new_bytes != bytes {
+                    direct_applied += tyrano_update_count(updates);
+                    replacements.insert(internal.clone(), new_bytes);
                 }
             }
         }
@@ -266,6 +293,9 @@ pub(crate) fn apply_tyrano_with_entries(
                 continue;
             }
         };
+        if !speaker_aliases.is_empty() {
+            new_bytes = rewrite_tyrano_speaker_aliases(&new_bytes, &speaker_aliases)?;
+        }
         if lang_mode && bootstrap.as_deref() == Some(file_rel.as_str()) {
             new_bytes = inject_tyrano_lang_set(&new_bytes)?;
         }
