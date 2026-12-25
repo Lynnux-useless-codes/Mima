@@ -183,6 +183,8 @@ const TYRANO_CHEAT_JS: &str = r##"/* Mima TyranoScript Cheat Panel */
     addRow.appendChild(valIn);
     addRow.appendChild(addBtn);
     box.appendChild(addRow);
+    box.appendChild(el("div", "color:#a6adc8;font-size:11px;line-height:1.35;margin-bottom:8px",
+      "Edits change live variables immediately. On-screen labels refresh when the game next runs its own scripts; derived values (e.g. count_money % 10000) are recalculated from their source variable."));
     var evalRow = el("div", "display:flex;gap:4px;margin-bottom:6px");
     var evalIn = el("input", "flex:1;min-width:0;background:#313244;color:#fff;border:1px solid #585b70;border-radius:4px;padding:3px 5px");
     evalIn.placeholder = "expression, e.g. f.count_money = 999999";
