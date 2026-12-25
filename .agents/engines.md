@@ -122,7 +122,8 @@
   are exposed as virtual paths for preview/OCR/apply.
 - Manual **Replace image…** writes an edited image file into the selected
   asset (loose or embedded in XP3/RPA/ASAR) with original backup/Undo support;
-  existing RPG Maker encryption and TLG flavour are preserved.
+  replacements are resized to the original pixel dimensions and existing RPG
+  Maker encryption/format and TLG flavour are preserved.
 
 ## TyranoScript
 

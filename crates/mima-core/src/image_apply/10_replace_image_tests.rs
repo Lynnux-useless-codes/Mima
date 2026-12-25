@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod replace_image_tests {
     use super::*;
+    use image::GenericImageView;
     use serde_json::Value;
     use std::path::PathBuf;
 
@@ -15,8 +16,8 @@ mod replace_image_tests {
         dir
     }
 
-    fn png_bytes(color: [u8; 4]) -> Vec<u8> {
-        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(color));
+    fn png_bytes(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba(color));
         let mut out = Vec::new();
         image::DynamicImage::ImageRgba8(img)
             .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
@@ -71,8 +72,9 @@ mod replace_image_tests {
         let root = temp_dir("asar");
         let backup = temp_dir("backup");
         std::fs::create_dir_all(root.join("resources")).unwrap();
-        let old = png_bytes([255, 0, 0, 255]);
-        let new = png_bytes([0, 255, 0, 255]);
+        let old = png_bytes(4, 4, [255, 0, 0, 255]);
+        // Deliberately larger replacement: Mima must resize it back to 4x4.
+        let new = png_bytes(8, 6, [0, 255, 0, 255]);
         let archive_path = "resources/app.asar/data/fgimage/default/logo.png";
         std::fs::write(
             root.join("resources/app.asar"),
@@ -85,10 +87,10 @@ mod replace_image_tests {
         let report =
             replace_image_asset(&root, archive_path, &new, &backup).unwrap();
         assert_eq!(report.applied, 1);
-        assert_eq!(
-            crate::tyrano::read_archive_entry_bytes(&root, archive_path).unwrap(),
-            new
-        );
+        let replaced =
+            crate::tyrano::read_archive_entry_bytes(&root, archive_path).unwrap();
+        let replaced_img = image::load_from_memory(&replaced).unwrap();
+        assert_eq!(replaced_img.dimensions(), (4, 4));
         assert!(crate::apply::applied_files(&backup).contains(&format!("root:{archive_path}")));
         crate::apply::undo_file_rpgm(&root, &backup, &format!("root:{archive_path}"))
             .unwrap();
@@ -101,7 +103,8 @@ mod replace_image_tests {
         std::fs::create_dir_all(loose.parent().unwrap()).unwrap();
         std::fs::write(&loose, &old).unwrap();
         replace_image_asset(&root, "img/pictures/banner.png", &new, &backup).unwrap();
-        assert_eq!(std::fs::read(&loose).unwrap(), new);
+        let loose_img = image::load_from_memory(&std::fs::read(&loose).unwrap()).unwrap();
+        assert_eq!(loose_img.dimensions(), (4, 4));
         crate::apply::undo_file_rpgm(&root, &backup, "root:img/pictures/banner.png")
             .unwrap();
         assert_eq!(std::fs::read(&loose).unwrap(), old);

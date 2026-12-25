@@ -487,7 +487,8 @@ the executable), preserving its relative path (for example
 `img/pictures/foo.png_` → `<game>/extract/img/pictures/foo.png`). **↻ Replace image…**
 lets you choose an edited/translated PNG/JPEG/WebP/BMP/GIF from disk and write it
 into the selected asset (loose file or inside an XP3/RPA/ASAR archive), preserving
-RPG Maker encryption/TLG format where applicable; the original is backed up so
+RPG Maker encryption/TLG format where applicable; the replacement is scaled to the
+original asset's pixel dimensions when it differs, and the original is backed up so
 **Undo** restores it byte-for-byte. The file picker starts in the matching
 `extract/` folder when it exists. **Extract text** uses the active AI provider's configured vision model to detect text baked into the selected image;
 results appear in the right-hand **Text in image** panel and as bounding boxes
