@@ -312,7 +312,7 @@ impl AppState {
         self.log(format!("{verb} cheat: {title}"));
         cx.notify();
 
-        let _ = cx.spawn(move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+        cx.spawn(move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
             let mut cx = cx.clone();
             async move {
                 let result = cx
@@ -340,7 +340,8 @@ impl AppState {
                     cx.notify();
                 });
             }
-        });
+        })
+        .detach();
     }
 
     /// Hop from the currently selected Cheats game to the Save Editor if a
