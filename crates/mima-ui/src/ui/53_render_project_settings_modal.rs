@@ -7,6 +7,7 @@ impl AppState {
         let (
             id,
             name,
+            name_edit,
             source_override,
             target_override,
             style_override,
@@ -18,6 +19,7 @@ impl AppState {
             (
                 draft.id.clone(),
                 draft.name.clone(),
+                draft.name_edit.clone(),
                 draft.source_override.clone(),
                 draft.target_override.clone(),
                 draft.style_override.clone(),
@@ -86,7 +88,8 @@ impl AppState {
 
         let name_input = self.render_project_settings_name_input(
             cx,
-            name,
+            &name,
+            &name_edit,
             name_focus,
             name_focused,
         );

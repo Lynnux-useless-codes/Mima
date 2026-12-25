@@ -1,6 +1,6 @@
 # Mima
 
-**Mima** is a local game-translation suite for **RPGMaker MV/MZ**, **Ren'Py**, and **KiriKiri** games. It pairs a desktop app (`mima`) with an MCP server (`mima-mcp`) so AI clients can inspect projects and run translations too.
+**Mima** is a local game-translation suite for **RPGMaker MV/MZ**, **Ren'Py**, **KiriKiri**, and **TyranoScript** games. It pairs a desktop app (`mima`) with an MCP server (`mima-mcp`) so AI clients can inspect projects and run translations too.
 
 - **Strings** — extract dialogue and UI text, translate it with the active AI provider (local Ollama, OpenCode including cloud models, or Claude via the Anthropic API) using project style/glossary prompts, preserve engine control codes and tags, then apply or undo changes.
 - **Images** — browse game assets, detect baked-in text with a vision model, translate and overlay it, and write changes back to loose files or archives.
@@ -46,6 +46,7 @@ extractor and applier for strings and images:
 | RPGMaker MV/MZ | `data/System.json` plus `js/rpg_core.js` or `js/rmmz_core.js` (or under `www/`) | `data/*.json`, `js/plugins.js`, `js/plugins/**/*.js` (opt-in), `bookshelf/*.txt`; images under `img/` |
 | Ren'Py | `game/` scripts/archives plus the Ren'Py runtime or `game/script_version.txt` | compiled `.rpyc` scripts (loose or in `.rpa`), CSV/TSV/JSON/YAML data, loose/RPA images |
 | KiriKiri | one or more `.xp3` archives at the game root | `.ks` KAG scripts and image entries inside `.xp3` archives (plus loose `.ks` files) |
+| TyranoScript | `resources/app.asar` (or `app.asar`) containing `data/scenario/*.ks`, or loose `data/scenario/*.ks` | `.ks` scenarios (ASAR or loose), UI `text=`/`jname=` attributes, `[eval]`/`[iscript]` strings, `tyrano/lang.js` engine/UI messages; images under `data/bgimage`, `data/fgimage`, `data/image` |
 
 Translations are always applied explicitly: each touched file or archive entry
 is backed up first so **Undo** can restore it. The sections below describe how
@@ -103,9 +104,16 @@ whose bubble skin images, `textOffsetX`, and `textRightMargin` leave a narrower
 text area) using the game's `System.json` geometry and font metrics (MV and MZ,
 including WOFF fonts). Extra message commands are inserted as needed, escape
 codes such as `\C[2]` and `\FS[22]` are preserved, and a face image narrows the
-text area correctly. This is on by default; turn it off in **Settings →
-Translation → Auto-wrap translated dialogue** if a game handles wrapping itself.
-MCP and CLI applies use the default.
+text area correctly. TyranoScript already wraps by width, so Mima instead
+measures whole-line translations against the game's message-window position
+margins, `Config.tjs` default font size, and game font metrics (including fonts
+inside `app.asar`), then shrinks only overflowing lines with inline
+`[font size=...]` tags and restores the default size afterward. Fixed-coordinate
+`ptext`/`mtext` labels (status bars, date/day fragments) are independently
+shrunk to their original footprint or explicit `width=` box so translations do
+not overlap adjacent UI. This is on by default; turn it off in **Settings →
+Translation → Auto-fit translated dialogue** if a game handles wrapping itself. MCP and CLI applies use the
+default.
 
 ### Images
 
@@ -183,8 +191,8 @@ and shows installable cheats for it:
   unlimited rollback. Installed as `game/mima_cheats.rpy`; the bundled
   **0x52 URM Cheat Mod** archive is embedded in Mima and installed as
   `game/0x52_URM.rpa` (no external Downloads folder needed).
-- **KiriKiri / other engines** — no generic installable cheats yet; the Save
-  Editor hop still works when a supported save file is present.
+- **KiriKiri / TyranoScript / other engines** — no generic installable cheats
+  yet; the Save Editor hop still works when a supported save file is present.
 
 Each cheat has its own **Install / Uninstall** button; uninstalling the last
 cheat removes Mima's generated plugin/script and restores backed-up originals
@@ -286,6 +294,29 @@ fonts (this game uses MS Gothic / MS Mincho). Image text uses bundled game
 fonts when present; otherwise Mima resolves installed CJK font families
 through fontconfig (for example Noto Sans CJK JP / Noto Serif CJK JP) and uses
 the `wght=700` axis for variable fonts so translations render bold.
+
+## TyranoScript
+
+TyranoScript projects keep KAG3-style `.ks` scenarios in `data/scenario/`.
+Electron releases pack the project into `resources/app.asar`; Mima detects
+that archive (or a loose `data/scenario/*.ks` folder) and extracts dialogue
+lines, UI `text=` attributes (`glink`, `ptext`, `button`, ...), `jname=`
+character display names, `tb_eval val=` strings, `[eval]`/`[tb_eval]` string
+literals, CJK string literals in `[iscript]` blocks, and `tyrano/lang.js`
+engine/UI messages (`window.tyrano_lang`, including save-transfer and error
+alerts). Internal `name=` identifiers, labels (`target="*..."`), storage paths
+and JS logic stay untouched. TyranoScript/KAG tags such as `[r]`, `[p]`,
+`[emb exp="..."]` are preserved by the guard. Runs of full-width or repeated
+alignment spaces used for menu columns are preserved too: new translations use
+keep markers for them, and older translations get their source spacing repaired
+on Apply.
+
+Applying translations rewrites only the changed `.ks`/`tyrano/lang.js` entries
+inside `app.asar`, streaming every untouched image/audio/script entry through
+byte-for-byte before atomically replacing the archive; the original archive is
+backed up so Undo restores it exactly. Images under `data/bgimage`,
+`data/fgimage`, and `data/image` are exposed as virtual ASAR paths for
+preview, OCR, and image-text Apply.
 
 ## Projects and per-project settings
 
@@ -404,8 +435,10 @@ adjusting the text.
 The project editor sidebar has a **Strings / Images** switcher above the search
 field. **Strings** is the translation table. **Images** shows the engine's
 discovered image assets as a collapsible file tree: RPG Maker's `img/` (or
-`www/img/`), Ren'Py's loose `game/` images and `.rpa` entries, and KiriKiri
-entries inside `.xp3` archives (including `.tlg`). Selecting a file previews
+`www/img/`), Ren'Py's loose `game/` images and `.rpa` entries, KiriKiri
+entries inside `.xp3` archives (including `.tlg`), and TyranoScript image
+entries inside `app.asar` (or loose `data/bgimage`, `data/fgimage`,
+`data/image`). Selecting a file previews
 it in the main panel with its size, format, dimensions, and encryption state.
 RPG Maker encrypted images are decrypted and KiriKiri TLG images decoded into
 a temporary preview cache (the game files are not modified), and the refresh

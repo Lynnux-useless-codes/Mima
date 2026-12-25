@@ -265,9 +265,11 @@ impl AppState {
         };
         let name_focus = cx.focus_handle();
         name_focus.focus(w);
+        let name_edit = LineEditState::at_end(&entry.name);
         self.project_settings = Some(ProjectSettingsDraft {
             id: entry.id,
             name: entry.name,
+            name_edit,
             source_override: entry.source_lang,
             target_override: entry.target_lang,
             style_override: entry.style,

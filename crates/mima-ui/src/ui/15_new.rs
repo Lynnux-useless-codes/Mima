@@ -221,6 +221,7 @@ impl AppState {
         name_focus.focus(w);
         self.new_project_dialog = Some(NewProjectDraft {
             name: String::new(),
+            name_edit: LineEditState::default(),
             path: None,
             source_lang: self.settings.source_lang.clone(),
             target_lang: self.settings.target_lang.clone(),
@@ -254,6 +255,7 @@ impl AppState {
                     if let Some(draft) = state.new_project_dialog.as_mut() {
                         if draft.name.trim().is_empty() {
                             draft.name = auto_name;
+                            draft.name_edit.reset(&draft.name);
                         }
                         draft.path = Some(path);
                     }

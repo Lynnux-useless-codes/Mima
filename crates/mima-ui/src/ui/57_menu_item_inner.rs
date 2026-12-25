@@ -128,6 +128,10 @@ fn ensure_prompt_files() {
         if !renpy.exists() {
             let _ = std::fs::write(&renpy, mima_core::translate::DEFAULT_RENPY_PROMPT);
         }
+        let tyrano = dir.join("tyrano.txt");
+        if !tyrano.exists() {
+            let _ = std::fs::write(&tyrano, mima_core::translate::DEFAULT_TYRANO_PROMPT);
+        }
         let image = dir.join("image_text.txt");
         if !image.exists() {
             let _ = std::fs::write(
@@ -151,6 +155,7 @@ fn load_prompt_template(engine: EngineId) -> Option<String> {
         EngineId::RpgMakerMv | EngineId::RpgMakerMz => "rpgmaker.txt",
         EngineId::Kirikiri => "kirikiri.txt",
         EngineId::RenPy => "renpy.txt",
+        EngineId::TyranoScript => "tyrano.txt",
         EngineId::Unsupported => "generic.txt",
     };
     prompts_dir()

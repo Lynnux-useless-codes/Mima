@@ -42,9 +42,46 @@ pub fn apply_images(
     records: &[ImageRecord],
     backup_dir: &Path,
 ) -> Result<ImageApplyReport> {
+    let (report, pending_tyrano, touched) = render_images(root, records, backup_dir)?;
+    if !pending_tyrano.is_empty() {
+        crate::tyrano::replace_archive_entries_batch(root, &pending_tyrano)?;
+    }
+    if !touched.is_empty() {
+        crate::apply::save_manifest(backup_dir, &touched)?;
+    }
+    Ok(report)
+}
+
+/// Apply TyranoScript text and images with a single `app.asar` rewrite.
+pub fn apply_tyrano_and_images(
+    root: &Path,
+    translations: &[(String, String)],
+    records: &[ImageRecord],
+    backup_dir: &Path,
+    wrap_dialogue: bool,
+) -> Result<(crate::apply::ApplyReport, ImageApplyReport)> {
+    let (image_report, pending_tyrano, touched) =
+        render_images(root, records, backup_dir)?;
+    let text_report = crate::tyrano::apply_tyrano_with_entries(
+        root,
+        translations,
+        &pending_tyrano,
+        &touched,
+        wrap_dialogue,
+        backup_dir,
+    )?;
+    Ok((text_report, image_report))
+}
+
+pub(crate) fn render_images(
+    root: &Path,
+    records: &[ImageRecord],
+    backup_dir: &Path,
+) -> Result<(ImageApplyReport, Vec<(String, Vec<u8>)>, Vec<String>)> {
     let mut touched: Vec<String> = Vec::new();
     let mut applied = 0usize;
     let mut font_cache: HashMap<Option<String>, LoadedFont> = HashMap::new();
+    let mut pending_tyrano: Vec<(String, Vec<u8>)> = Vec::new();
 
     for record in records {
         let translated: Vec<&ImageTextRegion> = record
@@ -67,7 +104,8 @@ pub fn apply_images(
             continue;
         }
         let embedded = crate::kirikiri::split_xp3_path(&record.key).is_some()
-            || crate::renpy::split_archive_path(&record.key).is_some();
+            || crate::renpy::split_archive_path(&record.key).is_some()
+            || crate::tyrano::split_tyrano_path(&record.key).is_some();
         let live_path = root.join(&record.key);
         if !embedded && !live_path.is_file() {
             continue;
@@ -238,8 +276,10 @@ pub fn apply_images(
             }
             if crate::kirikiri::split_xp3_path(&record.key).is_some() {
                 crate::kirikiri::replace_archive_entry_bytes(root, &record.key, &output_bytes)?;
-            } else {
+            } else if crate::renpy::split_archive_path(&record.key).is_some() {
                 crate::renpy::replace_archive_entry_bytes(root, &record.key, &output_bytes)?;
+            } else {
+                pending_tyrano.push((record.key.clone(), output_bytes));
             }
         } else {
             crate::apply::backup_root_file(root, &live_path, backup_dir)?;
@@ -252,13 +292,14 @@ pub fn apply_images(
         applied += drawn;
     }
 
-    if !touched.is_empty() {
-        crate::apply::save_manifest(backup_dir, &touched)?;
-    }
-    Ok(ImageApplyReport {
-        applied,
-        files: touched.len(),
-    })
+    Ok((
+        ImageApplyReport {
+            applied,
+            files: touched.len(),
+        },
+        pending_tyrano,
+        touched,
+    ))
 }
 
 /// List usable font filenames shipped in the game's `fonts/` folder.

@@ -6,7 +6,7 @@ fn load_font_file(
     let raw = std::fs::read(path).ok()?;
     let data = crate::wrap::decode_font(raw)?;
     let face_index = face_index.unwrap_or(0);
-    if ttf_parser::Face::parse(&data, face_index).is_err() {
+    if FontFace::new(&data, face_index, None).is_none() {
         return None;
     }
     Some(LoadedFont {
@@ -17,7 +17,7 @@ fn load_font_file(
 }
 
 fn font_supports_cjk(font: &LoadedFont) -> bool {
-    let Ok(face) = ttf_parser::Face::parse(&font.data, font.face_index) else {
+    let Some(face) = FontFace::new(&font.data, font.face_index, None) else {
         return false;
     };
     ['日', '本', '語', 'あ', 'ア', '漢']
@@ -47,7 +47,7 @@ fn load_named_game_font(root: &Path, name: &str) -> Option<LoadedFont> {
     };
     let raw = raw?;
     let data = crate::wrap::decode_font(raw)?;
-    if ttf_parser::Face::parse(&data, 0).is_err() {
+    if FontFace::new(&data, 0, None).is_none() {
         return None;
     }
     Some(LoadedFont {

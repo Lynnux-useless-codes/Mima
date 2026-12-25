@@ -8,12 +8,9 @@ fn draw_text(out: &mut image::RgbaImage, item: &Prepared, font: &LoadedFont) -> 
     if translation.is_empty() {
         return false;
     }
-    let Ok(mut face) = ttf_parser::Face::parse(&font.data, font.face_index) else {
+    let Some(face) = FontFace::new(&font.data, font.face_index, font.weight) else {
         return false;
     };
-    if let Some(weight) = font.weight {
-        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight);
-    }
     let units = face.units_per_em() as f32;
     if units <= 0.0 {
         return false;
@@ -22,8 +19,8 @@ fn draw_text(out: &mut image::RgbaImage, item: &Prepared, font: &LoadedFont) -> 
     let box_w = (x1.saturating_sub(x0)).max(1) as f32;
     let box_h = (y1.saturating_sub(y0)).max(1) as f32;
     let line = translation.replace('\n', " ");
-    let asc = face.ascender() as f32;
-    let desc = face.descender() as f32;
+    let asc = face.ascender();
+    let desc = face.descender();
     let rotation = effective_rotation(item.region);
     if item.region.wrap {
         return draw_wrapped_text(

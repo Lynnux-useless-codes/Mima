@@ -288,7 +288,6 @@ impl AppState {
         let mut rows = Vec::new();
         flatten_image_tree(
             &self.image_tree,
-            "",
             0,
             &self.image_expanded,
             &mut rows,

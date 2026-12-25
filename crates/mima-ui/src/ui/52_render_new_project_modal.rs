@@ -4,10 +4,11 @@ impl AppState {
         w: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> Option<(gpui::Stateful<gpui::Div>, gpui::Stateful<gpui::Div>)> {
-        let (name, path, source, target, style, name_focus) = {
+        let (name, name_edit, path, source, target, style, name_focus) = {
             let draft = self.new_project_dialog.as_ref()?;
             (
                 draft.name.clone(),
+                draft.name_edit.clone(),
                 draft.path.clone(),
                 draft.source_lang.clone(),
                 draft.target_lang.clone(),
@@ -40,88 +41,13 @@ impl AppState {
                 }),
             );
 
-        let name_input = gpui::div()
-            .id("new-project-name")
-            .flex()
-            .items_center()
-            .w_full()
-            .px_3()
-            .py_2()
-            .bg(rgb(surface_alt()))
-            .border_1()
-            .border_color(if name_focused {
-                rgb(accent())
-            } else {
-                rgb(border())
-            })
-            .rounded_md()
-            .text_sm()
-            .text_color(rgb(if name.is_empty() {
-                text_faint()
-            } else {
-                text_primary()
-            }))
-            .on_key_down(cx.listener(
-                |state: &mut Self, ev: &gpui::KeyDownEvent, _w, cx| {
-                    let key = ev.keystroke.key.clone();
-                    let ch = ev.keystroke.key_char.clone();
-                    let ctrl = ev.keystroke.modifiers.control
-                        || ev.keystroke.modifiers.platform;
-                    if key == "escape" {
-                        state.new_project_dialog = None;
-                        cx.notify();
-                        return;
-                    }
-                    if key == "enter" {
-                        state.create_new_project(cx);
-                        return;
-                    }
-                    if ctrl && key == "v" {
-                        let text = cx
-                            .read_from_clipboard()
-                            .and_then(|item| item.text())
-                            .unwrap_or_default();
-                        if let Some(draft) = state.new_project_dialog.as_mut() {
-                            for c in text.chars() {
-                                if !c.is_control() {
-                                    draft.name.push(c);
-                                }
-                            }
-                        }
-                        cx.notify();
-                        return;
-                    }
-                    if let Some(draft) = state.new_project_dialog.as_mut() {
-                        if key == "backspace" {
-                            draft.name.pop();
-                        } else if !ctrl && !ev.keystroke.modifiers.alt {
-                            if let Some(text) = ch {
-                                for c in text.chars() {
-                                    if !c.is_control() {
-                                        draft.name.push(c);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    cx.notify();
-                },
-            ))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|state: &mut Self, _ev, w, cx| {
-                    if let Some(draft) = state.new_project_dialog.as_mut() {
-                        draft.name_focus.focus(w);
-                    }
-                    cx.notify();
-                }),
-            )
-            .track_focus(&name_focus)
-            .child(if name.is_empty() {
-                "Project name".to_string()
-            } else {
-                name.clone()
-            });
+        let name_input = self.render_new_project_name_input(
+            cx,
+            &name,
+            &name_edit,
+            &name_focus,
+            name_focused,
+        );
 
         let folder_text = path
             .as_ref()
@@ -340,3 +266,4 @@ impl AppState {
 }
 
 include!("save_modal_parts/new_project_choice_rows.rs");
+include!("modal_parts/new_project_name_input.rs");

@@ -8,6 +8,7 @@ pub mod cheats;
 pub mod demo;
 pub mod es3_save;
 pub mod extract;
+mod font;
 pub mod glossary;
 pub mod guard;
 pub mod image_apply;
@@ -30,6 +31,7 @@ pub mod save_knowledge;
 pub mod system_check;
 pub mod ocr;
 pub mod translate;
+pub mod tyrano;
 pub mod wrap;
 
 pub use adapter::{detect_engine, EngineId};
@@ -48,11 +50,14 @@ pub use apply::{
     undo_rpgm, ApplyReport, UndoFileReport, UndoReport,
 };
 pub use cache::{
-    cache_fresh, cache_fresh_kirikiri, cache_fresh_renpy, cache_key, keep_tokens_for, keep_tokens_for_key, load_cache, merge_previous,
-    save_cache,
+    cache_fresh, cache_fresh_kirikiri, cache_fresh_renpy, cache_fresh_tyrano, cache_key,
+    keep_tokens_for, keep_tokens_for_key, load_cache, merge_previous, save_cache,
 };
 pub use extract::{extract_rpgm, extract_rpgm_opts, group_by_file, ExtractOptions};
 pub use renpy::{apply_renpy, extract_renpy};
+pub use tyrano::{
+    apply_tyrano, extract_tyrano, replace_archive_entries_batch, split_tyrano_path,
+};
 pub use ksd::{KiriKiriStyle, KSD_HEADER};
 pub use savefile::{
     apply_save_edits, flatten_save, flatten_save_for_format, insert_save_value, load_save_bytes,
@@ -72,7 +77,7 @@ pub use kirikiri::{
     Xp3ArchiveRoundtrip, Xp3EncryptionInfo, Xp3RoundtripReport,
 };
 pub use glossary::{Glossary, GlossaryEntry};
-pub use image_apply::{apply_images, ImageApplyReport};
+pub use image_apply::{apply_images, apply_tyrano_and_images, ImageApplyReport};
 pub use lock::{translation_lock_active, translation_lock_path, TranslationLock};
 pub use model::{GameString, StringTable};
 pub use paths::config_dir;

@@ -278,7 +278,7 @@ impl AppState {
                         .flex_1()
                         .text_sm()
                         .text_color(rgb(text_secondary()))
-                        .child("Auto-wrap translated dialogue to the message window width"),
+                        .child("Auto-fit translated dialogue to the message window"),
                 )
                 .child(
                     gpui::div()

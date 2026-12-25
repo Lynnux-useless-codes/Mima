@@ -11,8 +11,8 @@ use mima_core::glossary::{load_glossary, relevant_entries, save_glossary, Glossa
 use mima_core::images::{ImageAsset, ImageMaskRegion, ImagePreviewInfo, ImageRecord};
 use mima_core::ocr::{region_covered_by_mask, ImageTextRegion};
 use mima_core::{
-    cache_fresh, cache_fresh_kirikiri, cache_fresh_renpy, cache_key, detect_engine,
-    extract_kirikiri, extract_renpy,
+    cache_fresh, cache_fresh_kirikiri, cache_fresh_renpy, cache_fresh_tyrano, cache_key,
+    detect_engine, extract_kirikiri, extract_renpy, extract_tyrano,
     extract_rpgm_opts, group_by_file, load_cache, merge_previous, save_cache,
     translate_batch, ExtractOptions, TranslateItem, EngineId,
 };
@@ -41,6 +41,8 @@ include!("ui/09_save_filter_input.rs");
 include!("ui/10_cheat_search_input.rs");
 include!("ui/11_settings_text_input.rs");
 include!("ui/12_editor_index_for_pos.rs");
+include!("ui/12_compact_paths.rs");
+include!("ui/12_image_tree.rs");
 include!("ui/13_image_text_regions_match.rs");
 include!("ui/14_appstate.rs");
 include!("ui/15_new.rs");

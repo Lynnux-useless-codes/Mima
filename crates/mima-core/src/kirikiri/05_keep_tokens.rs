@@ -84,15 +84,15 @@ fn extract_ks_text(label: &str, text: &str, out: &mut Vec<GameString>) {
 
 /// One quoted string literal inside a TJS expression.
 #[derive(Debug, Clone)]
-struct TjsLiteral {
-    start: usize,
-    content_start: usize,
-    content_end: usize,
-    quote: char,
-    value: String,
+pub(crate) struct TjsLiteral {
+    pub(crate) start: usize,
+    pub(crate) content_start: usize,
+    pub(crate) content_end: usize,
+    pub(crate) quote: char,
+    pub(crate) value: String,
 }
 
-fn scan_tjs_literals(s: &str) -> Vec<TjsLiteral> {
+pub(crate) fn scan_tjs_literals(s: &str) -> Vec<TjsLiteral> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < s.len() {

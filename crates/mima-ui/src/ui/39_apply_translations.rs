@@ -30,6 +30,10 @@ impl AppState {
                 }
                 let text = if engine == EngineId::Kirikiri {
                     mima_core::guard::enforce(&s.source, &s.keep, &raw).text
+                } else if engine == EngineId::TyranoScript {
+                    let guarded =
+                        mima_core::guard::enforce(&s.source, &s.keep, &raw).text;
+                    mima_core::tyrano::preserve_layout_spacing(&s.source, &guarded)
                 } else {
                     raw.clone()
                 };
@@ -86,6 +90,15 @@ impl AppState {
                 let options = mima_core::ApplyOptions { wrap_dialogue };
                 let result = cx
                     .background_spawn(async move {
+                        if engine == EngineId::TyranoScript {
+                            return mima_core::apply_tyrano_and_images(
+                                &root,
+                                &translations,
+                                &image_records,
+                                &backup_dir,
+                                options.wrap_dialogue,
+                            );
+                        }
                         let strings = if translations.is_empty() {
                             Ok(mima_core::ApplyReport {
                                 applied: 0,

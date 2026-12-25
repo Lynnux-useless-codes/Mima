@@ -57,6 +57,56 @@
 - KAG/TJS extraction and tag repairs live here; keep `[emb ...]`, `[pcms]`,
   etc. intact. `ksd.rs` handles KSD metadata/style editing.
 
+## TyranoScript (`tyrano.rs`)
+
+- Detection: Electron releases with `resources/app.asar` (or `app.asar`)
+  containing `data/scenario/*.ks` and `tyrano/`, or loose `data/scenario/*.ks`
+  (including `resources/app/data/scenario`).
+- Scenario `.ks` scripts are extracted from the ASAR (or loose files):
+  dialogue lines, `text=` UI attributes (`glink`, `ptext`, `button`, ...),
+  `jname=` character display names, `tb_eval val=` text, `[eval]`/`[tb_eval]`
+  string literals, and CJK string literals in `[iscript]` blocks. Internal
+  `name=`, `target=` labels, storage paths, regexes and JS logic are skipped.
+  Engine/UI messages in `tyrano/lang.js` (`window.tyrano_lang`, including
+  save-transfer and error alerts) are extracted as `#lang:` slots and replaced
+  in place without rewriting the surrounding JS.
+- TyranoScript/KAG tags (`[r]`, `[p]`, `[emb exp="..."]`, `[font ...]`) are
+  preserved with the KAG guard and keep-tokens. Internal runs of full-width or
+  repeated spaces used for UI column alignment are encoded as keep markers
+  during translation and repaired on Apply/guard even for older translations.
+- Long whole-line translations are measured using `message_window.ks` margins,
+  `Config.tjs` font size, and game font metrics (including fonts inside the
+  ASAR). Lines that would wrap and overflow the window are wrapped in inline
+  `[font size=...]` tags and restored to the default size; re-applying is
+  idempotent. Fixed-coordinate `ptext`/`mtext` labels are shrunk to their
+  original footprint or explicit `width=` box so translated status bars and
+  date fragments do not overlap neighboring UI.
+- Apply rewrites only changed `.ks`/`tyrano/lang.js` entries while preserving
+  all other ASAR entries (images/audio/scripts) byte-for-byte; text and all
+  translated images share one archive rewrite per Apply (no per-image
+  multi-gigabyte copies). Backups + generic Undo restore the original archive
+  (batching embedded image restores on full Undo). Loose files are edited
+  atomically.
+- Images under `data/bgimage`, `data/fgimage`, `data/image` inside the ASAR
+  are exposed as virtual paths for preview/OCR/apply.
+
+## TyranoScript
+
+TyranoScript games keep their KAG3-style `.ks` scenarios in
+`data/scenario/`. Desktop/Electron releases bundle the whole project in
+`resources/app.asar`; Mima reads and rewrites that ASAR while preserving every
+untouched entry byte-for-byte, and also supports loose/web TyranoScript
+folders.
+
+Mima extracts dialogue lines, `text=` UI attributes (`glink`, `ptext`,
+`button`, ...), `jname=` character display names, `tb_eval val=` strings,
+`[eval]`/`[tb_eval]` string literals, and CJK string literals in `[iscript]`
+blocks. Internal `name=` identifiers, `target=` labels, storage paths and JS
+logic are left untouched. TyranoScript/KAG tags such as `[r]`, `[p]` and
+`[emb exp="..."]` stay intact through the KAG guard. Images under
+`data/bgimage`, `data/fgimage`, and `data/image` are exposed as virtual paths
+inside the ASAR for preview, OCR, and Apply.
+
 ## Images (`images.rs`, `image_apply.rs`, `ocr.rs`)
 
 - `images.rs` scans engine image roots, handles RPG Maker encrypted suffixes

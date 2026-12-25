@@ -77,8 +77,8 @@ Key points:
 
 ## Prompts and guard
 
-- Default prompts in `translate.rs`: RPG Maker, KiriKiri, Ren'Py, generic and
-  image-text. Prompt overrides live in `~/.config/Mima/prompts/`; user edits
+- Default prompts in `translate.rs`: RPG Maker, KiriKiri, Ren'Py, TyranoScript,
+  generic and image-text. Prompt overrides live in `~/.config/Mima/prompts/`; user edits
   win. Preserve placeholders `{{SOURCE_LANG}}`, `{{TARGET_LANG}}`,
   `{{INSTRUCTION}}`, `{{GLOSSARY}}`.
 - `guard.rs` enforces keep tokens/control codes/placeholders/tags/whitespace

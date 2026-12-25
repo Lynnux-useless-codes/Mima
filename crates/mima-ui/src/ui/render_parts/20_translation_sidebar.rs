@@ -45,6 +45,10 @@ impl AppState {
         rows.sort_by(|a, b| a.0.cmp(&b.0));
 
         let files = std::sync::Arc::new(rows);
+        let labels = {
+            let paths: Vec<String> = files.iter().map(|row| row.0.clone()).collect();
+            std::sync::Arc::new(compact_source_labels(&paths))
+        };
         let files_weak = cx.entity().downgrade();
         let mut sidebar = gpui::div()
             .flex()
@@ -174,6 +178,7 @@ impl AppState {
                 files.len(),
                 move |range, _w, cx: &mut App| {
                     let files = files.clone();
+                    let labels = labels.clone();
                     let weak = files_weak.clone();
                     let Some(entity) = weak.upgrade() else {
                         return Vec::new();
@@ -183,6 +188,8 @@ impl AppState {
                     range
                         .map(|fi| {
                             let file = &files[fi].0;
+                            let label = labels[fi].clone();
+                            let tip = file.clone();
                             let count = files[fi].1;
                             let done = files[fi].2;
                             let selected =
@@ -235,6 +242,10 @@ impl AppState {
                                         );
                                     },
                                 )
+                                .tooltip(move |_w, cx| {
+                                    let text = tip.clone();
+                                    cx.new(move |_| CheatTooltip { text }).into()
+                                })
                                 .child(gpui::div().w_2().h_2().rounded_full().bg(badge))
                                 .child(
                                     gpui::div()
@@ -243,11 +254,7 @@ impl AppState {
                                         .truncate()
                                         .text_sm()
                                         .text_color(tc)
-                                        .child(
-                                            file.strip_suffix(".json")
-                                                .unwrap_or(file)
-                                                .to_string(),
-                                        ),
+                                        .child(label),
                                 )
                                 .child(
                                     gpui::div()

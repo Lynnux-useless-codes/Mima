@@ -47,7 +47,7 @@ where
 }
 
 fn wrap_lines_for_face(
-    face: &ttf_parser::Face,
+    face: &FontFace,
     text: &str,
     scale: f32,
     max_width: f32,
@@ -65,7 +65,7 @@ fn is_cjk_char(ch: char) -> bool {
 /// How much the font must shrink so every space-separated non-CJK word fits
 /// on one line. CJK text is allowed to break between characters.
 fn latin_word_fit_factor(
-    face: &ttf_parser::Face,
+    face: &FontFace,
     text: &str,
     scale: f32,
     max_width: f32,
@@ -93,7 +93,7 @@ fn manual_font_px(item: &Prepared, auto_px: f32) -> f32 {
 }
 
 fn fit_wrapped_font_px(
-    face: &ttf_parser::Face,
+    face: &FontFace,
     text: &str,
     units: f32,
     asc: f32,
@@ -131,7 +131,7 @@ fn fit_wrapped_font_px(
 }
 
 fn wrapped_layout_metrics(
-    face: &ttf_parser::Face,
+    face: &FontFace,
     text: &str,
     scale: f32,
     max_width: f32,
@@ -154,7 +154,7 @@ fn wrapped_layout_metrics(
 }
 
 fn build_centered_lines_path(
-    face: &ttf_parser::Face,
+    face: &FontFace,
     lines: &[String],
     scale: f32,
     asc: f32,
@@ -181,7 +181,7 @@ fn build_centered_lines_path(
             let Some(glyph) = glyph else {
                 continue;
             };
-            let advance = face.glyph_hor_advance(glyph).unwrap_or(0) as f32 * scale;
+            let advance = face.glyph_hor_advance(glyph).unwrap_or(0.0) * scale;
             if ch != ' ' {
                 let mut builder = GlyphBuilder {
                     builder: &mut path_builder,
@@ -205,7 +205,7 @@ fn build_centered_lines_path(
 fn draw_wrapped_text(
     out: &mut image::RgbaImage,
     item: &Prepared,
-    face: &ttf_parser::Face,
+    face: &FontFace,
     translation: &str,
     rotation: f32,
     box_w: f32,

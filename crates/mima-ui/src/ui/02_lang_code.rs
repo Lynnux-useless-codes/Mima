@@ -97,6 +97,7 @@ impl CacheLocation {
 /// In-progress New Project form.
 struct NewProjectDraft {
     name: String,
+    name_edit: LineEditState,
     path: Option<PathBuf>,
     source_lang: String,
     target_lang: String,
@@ -116,6 +117,7 @@ enum ProjectSettingsTab {
 struct ProjectSettingsDraft {
     id: String,
     name: String,
+    name_edit: LineEditState,
     source_override: Option<String>,
     target_override: Option<String>,
     style_override: Option<String>,

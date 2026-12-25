@@ -9,6 +9,7 @@ pub enum EngineId {
     RpgMakerMz,
     Kirikiri,
     RenPy,
+    TyranoScript,
     Unsupported,
 }
 
@@ -19,6 +20,7 @@ impl EngineId {
             EngineId::RpgMakerMz => "RPG Maker MZ",
             EngineId::Kirikiri => "KiriKiri",
             EngineId::RenPy => "Ren'Py",
+            EngineId::TyranoScript => "TyranoScript",
             EngineId::Unsupported => "Unsupported",
         }
     }
@@ -56,6 +58,16 @@ pub fn detect_engine(root: &Path) -> EngineId {
         if has_xp3 {
             return EngineId::Kirikiri;
         }
+    }
+    // TyranoScript games ship data/scenario/*.ks, usually inside an Electron
+    // app.asar (resources/app.asar), or as a loose/web project folder.
+    if let Some(archive) = crate::tyrano::find_tyrano_asar(root) {
+        if crate::tyrano::is_tyrano_asar_path(&archive) {
+            return EngineId::TyranoScript;
+        }
+    }
+    if crate::tyrano::find_tyrano_loose(root).is_some() {
+        return EngineId::TyranoScript;
     }
     // Ren'Py games: `game/` holds loose .rpy/.rpyc scripts or .rpa archives,
     // and the Ren'Py runtime or a script_version marker sits beside it.

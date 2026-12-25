@@ -84,6 +84,103 @@ pub fn relevant_entries<'a>(
         .collect()
 }
 
+fn unwrap_pair<'a>(text: &'a str, open: char, close: char) -> Option<&'a str> {
+    let text = text.trim();
+    if !text.starts_with(open) || !text.ends_with(close) {
+        return None;
+    }
+    let rest = &text[open.len_utf8()..];
+    rest.strip_suffix(close)
+}
+
+fn wrapped_candidate(source: &str, term: &str, translation: &str) -> Option<String> {
+    for (open, close) in [
+        ('【', '】'),
+        ('「', '」'),
+        ('『', '』'),
+        ('（', '）'),
+        ('(', ')'),
+        ('＜', '＞'),
+    ] {
+        let Some(inner) = unwrap_pair(source, open, close) else {
+            continue;
+        };
+        if inner.trim() != term {
+            continue;
+        }
+        let target = unwrap_pair(translation, open, close)
+            .unwrap_or(translation)
+            .trim();
+        if !target.is_empty() {
+            return Some(target.to_string());
+        }
+    }
+    None
+}
+
+/// Update glossary targets from human-edited strings whose source matches a
+/// glossary term exactly (or wrapped in brackets like `【田中さん】`). Machine
+/// translations never overwrite curated glossary entries, so a stale target
+/// can only be refreshed by an explicit human edit. Returns changed count.
+pub fn sync_from_translations(
+    glossary: &mut Glossary,
+    strings: &[crate::model::GameString],
+) -> usize {
+    use crate::model::Origin;
+    let mut changed = 0usize;
+    for entry in &mut glossary.entries {
+        let term = entry.source.trim();
+        if term.is_empty() {
+            continue;
+        }
+        let mut exact_preferred: Option<String> = None;
+        let mut exact_legacy: Option<String> = None;
+        let mut wrapped_preferred: Option<String> = None;
+        let mut wrapped_legacy: Option<String> = None;
+        for s in strings {
+            let preferred = s.origin == Origin::Edited;
+            let legacy = matches!(s.origin, Origin::None | Origin::Adopted);
+            if !preferred && !legacy {
+                continue;
+            }
+            let Some(translation) = s.translation.as_deref() else {
+                continue;
+            };
+            let translation = translation.trim();
+            if translation.is_empty() {
+                continue;
+            }
+            let source = s.source.trim();
+            if source == term {
+                if preferred {
+                    exact_preferred = Some(translation.to_string());
+                } else {
+                    exact_legacy = Some(translation.to_string());
+                }
+            } else if preferred && wrapped_preferred.is_none() {
+                if let Some(candidate) = wrapped_candidate(source, term, translation) {
+                    wrapped_preferred = Some(candidate);
+                }
+            } else if legacy && wrapped_legacy.is_none() {
+                if let Some(candidate) = wrapped_candidate(source, term, translation) {
+                    wrapped_legacy = Some(candidate);
+                }
+            }
+        }
+        let target = exact_preferred
+            .or(exact_legacy)
+            .or(wrapped_preferred)
+            .or(wrapped_legacy);
+        if let Some(target) = target {
+            if target != entry.target {
+                entry.target = target;
+                changed += 1;
+            }
+        }
+    }
+    changed
+}
+
 /// Merge entries from `incoming` that don't exist yet (by source).
 /// Returns how many were added.
 pub fn merge(glossary: &mut Glossary, incoming: Vec<GlossaryEntry>) -> usize {
@@ -98,4 +195,85 @@ pub fn merge(glossary: &mut Glossary, incoming: Vec<GlossaryEntry>) -> usize {
         added += 1;
     }
     added
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{GameString, Origin};
+
+    fn string(source: &str, translation: &str, origin: Origin) -> GameString {
+        GameString {
+            key: source.to_string(),
+            source: source.to_string(),
+            translation: Some(translation.to_string()),
+            origin,
+            keep: Vec::new(),
+            problems: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sync_updates_only_from_edited_translations() {
+        let mut glossary = Glossary {
+            entries: vec![
+                GlossaryEntry {
+                    source: "田中さん".into(),
+                    target: "Mr. Tanaka".into(),
+                },
+                GlossaryEntry {
+                    source: "佐藤さん".into(),
+                    target: "Mr. Sato".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let strings = vec![
+            string("田中さん", "Ms. Tanaka", Origin::Edited),
+            string("田中さん", "Mr. Tanaka", Origin::Machine),
+            string("佐藤さん", "Mr. Sato", Origin::Machine),
+            string("【佐藤さん】", "【Mr. Sato】", Origin::Edited),
+        ];
+        assert_eq!(sync_from_translations(&mut glossary, &strings), 1);
+        assert_eq!(glossary.entries[0].target, "Ms. Tanaka");
+        assert_eq!(glossary.entries[1].target, "Mr. Sato");
+    }
+
+    #[test]
+    fn sync_recovers_legacy_none_origin_translations_but_not_machine() {
+        let mut glossary = Glossary {
+            entries: vec![
+                GlossaryEntry {
+                    source: "田中さん".into(),
+                    target: "Mr. Tanaka".into(),
+                },
+                GlossaryEntry {
+                    source: "佐藤さん".into(),
+                    target: "Mr. Sato".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let strings = vec![
+            string("田中さん", "Ms. Tanaka", Origin::None),
+            string("佐藤さん", "Mr. Sato", Origin::Machine),
+        ];
+        assert_eq!(sync_from_translations(&mut glossary, &strings), 1);
+        assert_eq!(glossary.entries[0].target, "Ms. Tanaka");
+        assert_eq!(glossary.entries[1].target, "Mr. Sato");
+    }
+
+    #[test]
+    fn sync_unwraps_bracketed_name_edits() {
+        let mut glossary = Glossary {
+            entries: vec![GlossaryEntry {
+                source: "田中さん".into(),
+                target: "Mr. Tanaka".into(),
+            }],
+            ..Default::default()
+        };
+        let strings = vec![string("【田中さん】", "【Ms. Tanaka】", Origin::Edited)];
+        assert_eq!(sync_from_translations(&mut glossary, &strings), 1);
+        assert_eq!(glossary.entries[0].target, "Ms. Tanaka");
+    }
 }

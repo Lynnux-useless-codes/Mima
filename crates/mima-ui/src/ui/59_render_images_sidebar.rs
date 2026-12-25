@@ -100,6 +100,7 @@ impl AppState {
                             };
                             let click_entity = weak.clone();
                             let path = row.path.clone();
+                            let tip_path = row.path.clone();
                             let is_dir = row.is_dir;
                             gpui::div()
                                 .id(("img-row", fi))
@@ -133,6 +134,10 @@ impl AppState {
                                         );
                                     },
                                 )
+                                .tooltip(move |_w, cx| {
+                                    let text = tip_path.clone();
+                                    cx.new(move |_| CheatTooltip { text }).into()
+                                })
                                 .child(
                                     gpui::div()
                                         .w(px(row.depth as f32 * 14.0))

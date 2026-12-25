@@ -57,7 +57,7 @@ fn is_wide(ch: char) -> bool {
 }
 
 /// Conservative Latin/CJK width estimate when no usable font is available.
-fn fallback_em(ch: char) -> f32 {
+pub(crate) fn fallback_em(ch: char) -> f32 {
     if is_wide(ch) {
         return 1.0;
     }
@@ -87,7 +87,7 @@ fn load_font_widths(
         .or_else(|| first_font_file(&dir))?;
     let raw = std::fs::read(&path).ok()?;
     let data = decode_font(raw)?;
-    let face = ttf_parser::Face::parse(&data, 0).ok()?;
+    let face = FontFace::new(&data, 0, None)?;
     let units = face.units_per_em() as f32;
     if units <= 0.0 {
         return None;
@@ -96,7 +96,7 @@ fn load_font_widths(
     for &ch in chars {
         if let Some(glyph) = face.glyph_index(ch) {
             if let Some(advance) = face.glyph_hor_advance(glyph) {
-                em.insert(ch, advance as f32 / units);
+                em.insert(ch, advance / units);
             }
         }
     }
@@ -270,7 +270,7 @@ fn custom_message_usable_width(root: &Path) -> Option<f32> {
     None
 }
 
-/// Turn a WOFF (zlib-compressed tables) into plain sfnt data for ttf-parser.
+/// Turn a WOFF (zlib-compressed tables) into plain sfnt data for skrifa.
 /// WOFF2 uses Brotli and returns `None`, falling back to estimated widths.
 pub(crate) fn decode_font(raw: Vec<u8>) -> Option<Vec<u8>> {
     if raw.starts_with(b"wOFF") {
