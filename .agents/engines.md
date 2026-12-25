@@ -91,9 +91,10 @@
   (`text="&f.var"`) are sized from the widest translated value assigned to
   that variable in the scenario scripts (`[eval]`/`[iscript]`).
 - Fixed-coordinate TyranoBuilder fragments (`金`, `土`, `日`, `週`, `曜`,
-  `あと`, etc.) are normalized deterministically for English projects
-  (`Fri`/`Sat`/`Sun`, `week`, `day`, `left`) so a small model cannot shift a
-  weekday sequence into static wrong labels.
+  `あと`, `万`, `円`, `所持金`, etc.) are normalized deterministically for
+  English projects (`Fri`/`Sat`/`Sun`, `week`, `day`, `left`, `10k`, `yen`,
+  `Money`) so a small model cannot shift a weekday sequence into static wrong
+  labels or turn the compact `万` slot into unreadably tiny `10,000`.
 - Long whole-line translations are measured using `message_window.ks` margins,
   `Config.tjs` font size, and game font metrics (including fonts inside the
   ASAR). Lines that would wrap and overflow the window are wrapped in inline

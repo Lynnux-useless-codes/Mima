@@ -23,6 +23,9 @@ pub fn normalize_tyrano_ui_fragment(
         "週" => "week",
         "曜" => "day",
         "あと" => "left",
+        "万" => "10k",
+        "円" => "yen",
+        "所持金" => "Money",
         _ => return None,
     };
     (translation.trim() != expected).then(|| expected.to_string())

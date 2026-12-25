@@ -17,6 +17,14 @@ mod ui_fragment_tests {
             Some("left")
         );
         assert_eq!(
+            normalize_tyrano_ui_fragment("万", "10,000", "English").as_deref(),
+            Some("10k")
+        );
+        assert_eq!(
+            normalize_tyrano_ui_fragment("円", "yen", "English"),
+            None
+        );
+        assert_eq!(
             normalize_tyrano_ui_fragment("日", "Sun", "English"),
             None
         );
