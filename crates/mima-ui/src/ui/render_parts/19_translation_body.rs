@@ -10,6 +10,8 @@ impl AppState {
 
         if self.project_tab == ProjectTab::Images {
             body = body.child(self.render_images_panel(cx));
+        } else if self.project_tab == ProjectTab::TextFiles {
+            body = body.child(self.render_text_files_panel(cx));
         } else {
             let table_div = self.render_translation_table(cx);
             let mut right = gpui::div()

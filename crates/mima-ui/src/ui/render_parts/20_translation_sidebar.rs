@@ -78,6 +78,7 @@ impl AppState {
                 "Images",
                 Some("assets/svgs/image.svg@32"),
             ),
+            (ProjectTab::TextFiles, "Text files", None),
         ]
         .into_iter()
         .enumerate()
@@ -144,6 +145,8 @@ impl AppState {
 
         if self.project_tab == ProjectTab::Images {
             sidebar = sidebar.child(self.render_images_sidebar(cx));
+        } else if self.project_tab == ProjectTab::TextFiles {
+            sidebar = sidebar.child(self.render_text_files_sidebar(cx));
         } else {
             sidebar = sidebar.child(self.render_translation_search_box(w, cx));
 

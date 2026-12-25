@@ -74,6 +74,7 @@ enum ScrollTarget {
 enum ProjectTab {
     Strings,
     Images,
+    TextFiles,
 }
 
 #[derive(Clone)]

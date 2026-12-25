@@ -92,5 +92,8 @@ include!("ui/58_load_path.rs");
 include!("ui/59_render_images_sidebar.rs");
 include!("ui/60_render_images_panel.rs");
 include!("ui/61_render.rs");
+include!("ui/64_textfiles.rs");
+include!("ui/65_render_textfiles_sidebar.rs");
+include!("ui/65_render_textfiles_panel.rs");
 include!("ui/62_mimaassets.rs");
 include!("ui/63_save_browser_tests.rs");

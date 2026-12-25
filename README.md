@@ -470,8 +470,15 @@ the pre-wrap file, so undo also removes any message commands inserted while
 applying. Translations remain saved in Mima, so the file can be re-applied after
 adjusting the text.
 
-The project editor sidebar has a **Strings / Images** switcher above the search
-field. **Strings** is the translation table. **Images** shows the engine's
+The project editor sidebar has a **Strings / Images / Text files** switcher
+above the search field. **Strings** is the translation table. **Text files**
+lists loose `.txt`/`.md` documents in the game folder (for example
+`説明書き.txt`) and translates each one as a **whole document** rather than as
+separate strings: **⚡ Translate file** sends the complete file with rules to
+preserve line breaks, indentation, decorative bullets and spacing, shows the
+translation next to the source, and **✓ Apply file** writes it back using the
+original encoding and CRLF/LF style (UTF-8/UTF-16/Shift_JIS all supported).
+The original is backed up for **↺ Undo**. **Images** shows the engine's
 discovered image assets as a collapsible file tree: RPG Maker's `img/` (or
 `www/img/`), Ren'Py's loose `game/` images and `.rpa` entries, KiriKiri
 entries inside `.xp3` archives (including `.tlg`), and TyranoScript image

@@ -189,6 +189,8 @@ impl AppState {
         self.project_tab = tab;
         if tab == ProjectTab::Images {
             self.ensure_images_loaded(cx);
+        } else if tab == ProjectTab::TextFiles {
+            self.ensure_text_files_loaded(cx);
         }
         cx.notify();
     }

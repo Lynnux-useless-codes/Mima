@@ -288,6 +288,15 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                 state.image_pan_drag = None;
                 state.image_ai_preview_path = None;
                 state.image_apply_busy = None;
+                state.text_file_scan_root = None;
+                state.text_file_loading = false;
+                state.text_file_entries.clear();
+                state.selected_text_file = None;
+                state.text_file_source.clear();
+                state.text_file_translation.clear();
+                state.text_file_translate_loading = false;
+                state.text_file_apply_busy = false;
+                state.text_file_error = None;
                 state.area_rename = None;
                 state.image_text_edit = None;
                 state.text_style_edit = None;

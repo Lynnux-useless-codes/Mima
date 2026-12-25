@@ -30,6 +30,7 @@ pub mod renpy_save;
 pub mod savefile;
 pub mod save_knowledge;
 pub mod system_check;
+pub mod textfiles;
 pub mod ocr;
 pub mod translate;
 pub mod tyrano;
