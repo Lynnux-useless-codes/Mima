@@ -24,6 +24,8 @@ include!("tyrano/09_lang_pack.rs");
 include!("tyrano/09_apply_flow.rs");
 include!("tyrano/10_speaker_aliases.rs");
 include!("tyrano/10_speaker_alias_tests.rs");
+include!("tyrano/11_legacy_spaces.rs");
+include!("tyrano/11_legacy_space_tests.rs");
 include!("tyrano/04_tests.rs");
 include!("tyrano/06_lang_tests.rs");
 include!("tyrano/09_lang_pack_tests.rs");

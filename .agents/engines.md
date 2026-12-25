@@ -80,6 +80,12 @@
   translating `jname` does not make the engine fall back to the raw Japanese
   speaker name; language-pack mode includes both the original jname and chara
   id in its `charas` map.
+- Older TyranoScript parsers removed ASCII spaces inside quoted tag parameters
+  (pre-`KeepSpaceInParameterValue`, or config value `1`). When Mima detects
+  that parser, translated `text=`/`jname=`/`val=` attributes and `[eval]`
+  string-literal display strings get NBSP (`U+00A0`) instead of ASCII spaces;
+  dialogue lines and `[iscript]` literals keep ordinary spaces. Newer parsers
+  preserving parameter spaces are left unchanged.
 - Long whole-line translations are measured using `message_window.ks` margins,
   `Config.tjs` font size, and game font metrics (including fonts inside the
   ASAR). Lines that would wrap and overflow the window are wrapped in inline

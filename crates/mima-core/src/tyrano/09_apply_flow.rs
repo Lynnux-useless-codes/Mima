@@ -11,6 +11,8 @@ pub(crate) fn apply_tyrano_with_entries(
     force_tyrano_replace: bool,
     backup_dir: &Path,
 ) -> Result<crate::apply::ApplyReport> {
+    let protected = protect_tyrano_legacy_spaces(root, translations);
+    let translations = protected.as_slice();
     let plan = if !force_tyrano_replace && tyrano_supports_lang_pack(root) {
         Some(build_tyrano_lang_pack(root, translations, backup_dir)?)
     } else {
