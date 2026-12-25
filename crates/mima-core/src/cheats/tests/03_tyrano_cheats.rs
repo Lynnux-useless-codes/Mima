@@ -80,6 +80,7 @@ fn tyrano_cheat_panel_installs_and_uninstalls_cleanly() {
     assert!(text.contains("<!-- MIMA_TYRANO_CHEATS_START -->"));
     assert!(text.contains("Mima TyranoScript Cheats"));
     assert!(text.contains("Filter key or value"));
+    assert!(text.contains("Apply all visible variable edits"));
     assert_eq!(text.matches("<!-- MIMA_TYRANO_CHEATS_START -->").count(), 1);
     assert!(text.contains("./tyrano/tyrano.js"));
     assert_eq!(

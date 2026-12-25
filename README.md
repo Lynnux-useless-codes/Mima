@@ -196,8 +196,10 @@ and shows installable cheats for it:
   (system) and `tf` (temp) variables, add `+100`/`+10k` to numeric values, run
   expressions such as `f.count_money = 999999`, or jump to scenario labels.
   Search/filter matches both variable names and current values (e.g. search
-  `4600` to find a variable worth 4600). Works for ASAR and loose games; Mima
-  injects the panel into `index.html` and backs up the original for uninstall.
+  `4600` to find a variable worth 4600); the search field stays focused while
+  typing. Use **Apply** to commit all edited rows at once. Works for ASAR and
+  loose games; Mima injects the panel into `index.html` and backs up the
+  original for uninstall.
 - **KiriKiri / LiveMaker / other engines** — no generic installable cheats
   yet; the Save Editor hop still works when a supported save file is present.
 

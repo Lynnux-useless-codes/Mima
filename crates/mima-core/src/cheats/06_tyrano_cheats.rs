@@ -4,8 +4,7 @@ const TYRANO_CHEATS: &[CheatDef] = &[CheatDef {
     id: TYRANO_CHEAT_ID,
     title: "TyranoScript Cheat Panel (F8)",
     description: "Adds an in-game F8 overlay to edit TyranoScript game/system/temp variables \
-                  (f, sf, tf), add numeric values, run expressions and jump to scenario labels. \
-                  Search/filter matches both variable names and current values.",
+                  (f, sf, tf), add numeric values, filter by variable name or value, run expressions and jump to scenario labels.",
     note: "Press F8 in-game to open/close. Installed into index.html inside app.asar with a \
            backup; uninstalling restores the original index.html. Restart the game after changing.",
 }];
@@ -99,11 +98,23 @@ const TYRANO_CHEAT_JS: &str = r##"/* Mima TyranoScript Cheat Panel */
       tabs.appendChild(b);
     });
     box.appendChild(tabs);
+    var commits = [];
     var tools = el("div", "display:flex;gap:6px;margin-bottom:8px");
     var search = el("input", "flex:1;min-width:0;background:#313244;color:#fff;border:1px solid #585b70;border-radius:4px;padding:4px 6px");
     search.placeholder = "Filter key or value…";
     search.value = filter;
     tools.appendChild(search);
+    var applyBtn = el("button", "background:#a6e3a1;color:#111;border:0;border-radius:4px;padding:4px 8px;cursor:pointer;font-weight:bold", "Apply");
+    applyBtn.title = "Apply all visible variable edits";
+    applyBtn.onclick = function () {
+      commits.forEach(function (c) { c.commit(); });
+      save("sf");
+      applyBtn.textContent = "Applied";
+      setTimeout(function () {
+        if (applyBtn.isConnected) applyBtn.textContent = "Apply";
+      }, 1200);
+    };
+    tools.appendChild(applyBtn);
     var refresh = el("button", "background:#45475a;color:#fff;border:0;border-radius:4px;padding:4px 8px;cursor:pointer", "Refresh");
     refresh.onclick = render;
     tools.appendChild(refresh);
@@ -111,13 +122,16 @@ const TYRANO_CHEAT_JS: &str = r##"/* Mima TyranoScript Cheat Panel */
     var list = el("div", "max-height:46vh;overflow:auto;border:1px solid #45475a;border-radius:4px;padding:4px;margin-bottom:8px");
     function renderList() {
       list.textContent = "";
+      commits = [];
       var data = objs();
       var keys = Object.keys(data[tab]).sort();
       var q = filter.trim().toLowerCase();
+      var tokens = q ? q.split(/\s+/).filter(Boolean) : [];
       var shown = 0;
       keys.forEach(function (key) {
         var valueText = fmt(data[tab][key]);
-        if (q && (key + " " + valueText).toLowerCase().indexOf(q) < 0) return;
+        var hay = (key + " " + valueText).toLowerCase();
+        if (tokens.some(function (t) { return hay.indexOf(t) < 0; })) return;
         if (shown++ >= 500) return;
         var row = el("div", "display:flex;align-items:center;gap:4px;padding:2px 0");
         var label = el("span", "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap", key);
@@ -130,6 +144,7 @@ const TYRANO_CHEAT_JS: &str = r##"/* Mima TyranoScript Cheat Panel */
           setVar(key, v);
           input.value = fmt(v);
         }
+        commits.push({ key: key, commit: commit });
         input.onchange = commit;
         input.onkeydown = function (e) { if (e.key === "Enter") { e.preventDefault(); commit(); } };
         row.appendChild(input);
