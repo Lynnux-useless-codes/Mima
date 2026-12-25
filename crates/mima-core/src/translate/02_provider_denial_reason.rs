@@ -194,6 +194,13 @@ fn apply_translations_to_chunk(
                 }
             }
             if matches!(opts.engine, crate::adapter::EngineId::TyranoScript) {
+                if let Some(fixed) = crate::tyrano::normalize_tyrano_ui_fragment(
+                    &item.text,
+                    &guarded.text,
+                    opts.target_lang,
+                ) {
+                    guarded.text = fixed;
+                }
                 guarded.text =
                     crate::tyrano::preserve_layout_spacing(&item.text, &guarded.text);
             }

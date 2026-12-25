@@ -90,6 +90,10 @@
   longer translations stay on one line instead of wrapping. Variable labels
   (`text="&f.var"`) are sized from the widest translated value assigned to
   that variable in the scenario scripts (`[eval]`/`[iscript]`).
+- Fixed-coordinate TyranoBuilder fragments (`金`, `土`, `日`, `週`, `曜`,
+  `あと`, etc.) are normalized deterministically for English projects
+  (`Fri`/`Sat`/`Sun`, `week`, `day`, `left`) so a small model cannot shift a
+  weekday sequence into static wrong labels.
 - Long whole-line translations are measured using `message_window.ks` margins,
   `Config.tjs` font size, and game font metrics (including fonts inside the
   ASAR). Lines that would wrap and overflow the window are wrapped in inline
