@@ -4,7 +4,8 @@ const TYRANO_CHEATS: &[CheatDef] = &[CheatDef {
     id: TYRANO_CHEAT_ID,
     title: "TyranoScript Cheat Panel (F8)",
     description: "Adds an in-game F8 overlay to edit TyranoScript game/system/temp variables \
-                  (f, sf, tf), add numeric values, run expressions and jump to scenario labels.",
+                  (f, sf, tf), add numeric values, run expressions and jump to scenario labels. \
+                  Search/filter matches both variable names and current values.",
     note: "Press F8 in-game to open/close. Installed into index.html inside app.asar with a \
            backup; uninstalling restores the original index.html. Restart the game after changing.",
 }];
@@ -100,49 +101,56 @@ const TYRANO_CHEAT_JS: &str = r##"/* Mima TyranoScript Cheat Panel */
     box.appendChild(tabs);
     var tools = el("div", "display:flex;gap:6px;margin-bottom:8px");
     var search = el("input", "flex:1;min-width:0;background:#313244;color:#fff;border:1px solid #585b70;border-radius:4px;padding:4px 6px");
-    search.placeholder = "Filter variables…";
+    search.placeholder = "Filter key or value…";
     search.value = filter;
-    search.oninput = function () { filter = search.value; render(); };
     tools.appendChild(search);
     var refresh = el("button", "background:#45475a;color:#fff;border:0;border-radius:4px;padding:4px 8px;cursor:pointer", "Refresh");
     refresh.onclick = render;
     tools.appendChild(refresh);
     box.appendChild(tools);
     var list = el("div", "max-height:46vh;overflow:auto;border:1px solid #45475a;border-radius:4px;padding:4px;margin-bottom:8px");
-    var keys = Object.keys(o[tab]).sort();
-    var shown = 0;
-    keys.forEach(function (key) {
-      if (filter && key.toLowerCase().indexOf(filter.toLowerCase()) < 0) return;
-      if (shown++ >= 500) return;
-      var row = el("div", "display:flex;align-items:center;gap:4px;padding:2px 0");
-      var label = el("span", "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap", key);
-      label.title = key;
-      row.appendChild(label);
-      var input = el("input", "width:115px;background:#313244;color:#fff;border:1px solid #585b70;border-radius:3px;padding:2px 4px");
-      input.value = fmt(o[tab][key]);
-      function commit() {
-        var v = parseVal(input.value);
-        setVar(key, v);
-        input.value = fmt(v);
-      }
-      input.onchange = commit;
-      input.onkeydown = function (e) { if (e.key === "Enter") { e.preventDefault(); commit(); } };
-      row.appendChild(input);
-      if (typeof o[tab][key] === "number") {
-        [100, 10000].forEach(function (add) {
-          var b = el("button", "background:#45475a;color:#fff;border:0;border-radius:3px;padding:2px 5px;cursor:pointer", add === 100 ? "+100" : "+10k");
-          b.onclick = function () {
-            var next = Number(o[tab][key] || 0) + add;
-            setVar(key, next);
-            input.value = fmt(next);
-          };
-          row.appendChild(b);
-        });
-      }
-      list.appendChild(row);
-    });
-    if (shown === 0) list.appendChild(el("div", "color:#a6adc8;padding:4px", "(no variables)"));
+    function renderList() {
+      list.textContent = "";
+      var data = objs();
+      var keys = Object.keys(data[tab]).sort();
+      var q = filter.trim().toLowerCase();
+      var shown = 0;
+      keys.forEach(function (key) {
+        var valueText = fmt(data[tab][key]);
+        if (q && (key + " " + valueText).toLowerCase().indexOf(q) < 0) return;
+        if (shown++ >= 500) return;
+        var row = el("div", "display:flex;align-items:center;gap:4px;padding:2px 0");
+        var label = el("span", "flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap", key);
+        label.title = key;
+        row.appendChild(label);
+        var input = el("input", "width:115px;background:#313244;color:#fff;border:1px solid #585b70;border-radius:3px;padding:2px 4px");
+        input.value = valueText;
+        function commit() {
+          var v = parseVal(input.value);
+          setVar(key, v);
+          input.value = fmt(v);
+        }
+        input.onchange = commit;
+        input.onkeydown = function (e) { if (e.key === "Enter") { e.preventDefault(); commit(); } };
+        row.appendChild(input);
+        if (typeof data[tab][key] === "number") {
+          [100, 10000].forEach(function (add) {
+            var b = el("button", "background:#45475a;color:#fff;border:0;border-radius:3px;padding:2px 5px;cursor:pointer", add === 100 ? "+100" : "+10k");
+            b.onclick = function () {
+              var next = Number(data[tab][key] || 0) + add;
+              setVar(key, next);
+              input.value = fmt(next);
+            };
+            row.appendChild(b);
+          });
+        }
+        list.appendChild(row);
+      });
+      if (shown === 0) list.appendChild(el("div", "color:#a6adc8;padding:4px", "(no matches)"));
+    }
+    search.oninput = function () { filter = search.value; renderList(); };
     box.appendChild(list);
+    renderList();
     var addRow = el("div", "display:flex;gap:4px;margin-bottom:8px");
     var keyIn = el("input", "width:120px;background:#313244;color:#fff;border:1px solid #585b70;border-radius:4px;padding:3px 5px");
     keyIn.placeholder = "new key";
