@@ -24,7 +24,7 @@ first access; see `mima-core/src/paths.rs`).
 | Path | Contents |
 | --- | --- |
 | `~/.config/Mima/settings.json` | Provider selection/model, host/URL credentials, languages, batch size, theme, MCP port, cache location, games prefix, `analytics_enabled`. |
-| `~/.config/Mima/projects.json` | Registered projects (`id`, name, path, engine, encryption label, counts, overrides, `translate_plugins`). |
+| `~/.config/Mima/projects.json` | Registered projects (`id`, name, path, engine, encryption label, counts, overrides, `translate_plugins`, `force_tyrano_replace`). |
 | `~/.config/Mima/analytics.jsonl` | Local-only analytics events. |
 | `~/.config/Mima/saves.jsonl` | Save Editor field notes + AI explanations. |
 | `~/.config/Mima/save_history.json` | Recent Save Editor files/folders. |

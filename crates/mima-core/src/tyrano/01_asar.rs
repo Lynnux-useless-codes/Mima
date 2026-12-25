@@ -6,7 +6,6 @@
 // scripts change while media entries stay identical.
 
 use serde_json::Value;
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -252,15 +251,27 @@ pub(crate) fn replace_asar_entries(
         .map(|f| (f.path.clone(), f))
         .collect();
     for (path, _) in replacements {
-        let Some(entry) = old_files.get(path) else {
-            bail!("asar entry not found: {path}");
-        };
-        if entry.unpacked {
-            bail!("cannot rewrite unpacked asar entry: {path}");
+        let parts: Vec<&str> = path.split('/').collect();
+        if path.is_empty()
+            || parts
+                .iter()
+                .any(|p| p.is_empty() || *p == "." || *p == "..")
+        {
+            bail!("unsafe asar entry path: {path}");
+        }
+        if let Some(entry) = old_files.get(path) {
+            if entry.unpacked {
+                bail!("cannot rewrite unpacked asar entry: {path}");
+            }
         }
     }
 
     let mut new_header = info.header.clone();
+    for path in replacements.keys() {
+        if !old_files.contains_key(path) {
+            ensure_asar_file(&mut new_header, path)?;
+        }
+    }
     let mut order: Vec<(String, u64)> = Vec::new();
     let mut offset = 0u64;
     assign_offsets(

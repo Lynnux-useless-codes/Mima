@@ -143,11 +143,13 @@ pub fn project_translation(project: &ProjectEntry) -> Value {
         "target_language": target,
         "style": style,
         "translate_plugins": project.translate_plugins,
+        "force_tyrano_replace": project.force_tyrano_replace,
         "overrides": {
             "source_language": project.source_lang,
             "target_language": project.target_lang,
             "style": project.style,
             "translate_plugins": project.translate_plugins,
+            "force_tyrano_replace": project.force_tyrano_replace,
         }
     })
 }

@@ -58,6 +58,13 @@ fn create_project(args: &Value) -> Result<Value, String> {
             .unwrap_or(false),
         _ => bool_arg(args, "translate_plugins", false)?,
     };
+    let force_tyrano_replace = match args.get("force_tyrano_replace") {
+        None | Some(Value::Null) => existing
+            .as_ref()
+            .map(|p| p.force_tyrano_replace)
+            .unwrap_or(false),
+        _ => bool_arg(args, "force_tyrano_replace", false)?,
+    };
     let extract = bool_arg(args, "extract", true)?;
     let wait_seconds = usize_arg(args, "wait_seconds", 20, 0, 600)?;
 
@@ -78,6 +85,7 @@ fn create_project(args: &Value) -> Result<Value, String> {
         target_lang,
         style,
         translate_plugins,
+        force_tyrano_replace,
     };
     store::save_project(&entry)?;
 
@@ -133,6 +141,7 @@ fn create_project(args: &Value) -> Result<Value, String> {
             "target_language": entry.target_lang,
             "style": entry.style,
             "translate_plugins": entry.translate_plugins,
+            "force_tyrano_replace": entry.force_tyrano_replace,
         },
         "cache": cache.map(|c| c.to_string_lossy().into_owned()),
         "string_count": entry.strings,

@@ -81,12 +81,22 @@
   idempotent. Fixed-coordinate `ptext`/`mtext` labels are shrunk to their
   original footprint or explicit `width=` box so translated status bars and
   date fragments do not overlap neighboring UI.
-- Apply rewrites only changed `.ks`/`tyrano/lang.js` entries while preserving
-  all other ASAR entries (images/audio/scripts) byte-for-byte; text and all
-  translated images share one archive rewrite per Apply (no per-image
-  multi-gigabyte copies). Backups + generic Undo restore the original archive
-  (batching embedded image restores on full Undo). Loose files are edited
-  atomically.
+- Apply defaults to TyranoScript's built-in language-pack mode when the engine
+  contains `lang_set`/`convertLang`: it writes `data/others/lang/mima.json`
+  (scenes/tag/charas/systems maps) and prepends `[lang_set name="mima"]` to the
+  startup scenario, preserving original Japanese scripts and allowing
+  `[lang_set name="default"]` switching. Unsupported expressions (`[eval]` /
+  `[iscript]`, ruby-expanded lines, tag-mismatched lines) patch only those
+  lines directly; engines without `lang_set` fall back to full direct mode.
+  The per-project `force_tyrano_replace` / **Forced translate** option always
+  uses legacy direct script replacement (and enables dialogue auto-fit).
+- Direct apply rewrites only changed `.ks`/`tyrano/lang.js` entries while
+  preserving all other ASAR entries (images/audio/scripts) byte-for-byte; text
+  and all translated images share one archive rewrite per Apply (no per-image
+  multi-gigabyte copies). Language-pack mode adds a new ASAR entry in the same
+  single rewrite. Backups + generic Undo restore the original archive (batching
+  embedded image restores on full Undo); loose language-pack files are recorded
+  as created so Undo removes them. Loose files are edited atomically.
 - Images under `data/bgimage`, `data/fgimage`, `data/image` inside the ASAR
   are exposed as virtual paths for preview/OCR/apply.
 

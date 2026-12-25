@@ -59,6 +59,7 @@ impl AppState {
                 target_lang: Some(target),
                 style,
                 translate_plugins: false,
+                force_tyrano_replace: false,
             }),
         }
         save_projects(&self.projects);
@@ -96,6 +97,7 @@ impl AppState {
             target_override: entry.target_lang,
             style_override: entry.style,
             translate_plugins: entry.translate_plugins,
+            force_tyrano_replace: entry.force_tyrano_replace,
             tab: ProjectSettingsTab::General,
             name_focus: Some(cx.focus_handle()),
         });
@@ -169,6 +171,7 @@ impl AppState {
                 target_lang: None,
                 style: None,
                 translate_plugins: false,
+                force_tyrano_replace: false,
             }),
         }
         save_projects(&self.projects);

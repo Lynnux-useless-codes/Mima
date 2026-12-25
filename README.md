@@ -46,7 +46,7 @@ extractor and applier for strings and images:
 | RPGMaker MV/MZ | `data/System.json` plus `js/rpg_core.js` or `js/rmmz_core.js` (or under `www/`) | `data/*.json`, `js/plugins.js`, `js/plugins/**/*.js` (opt-in), `bookshelf/*.txt`; images under `img/` |
 | Ren'Py | `game/` scripts/archives plus the Ren'Py runtime or `game/script_version.txt` | compiled `.rpyc` scripts (loose or in `.rpa`), CSV/TSV/JSON/YAML data, loose/RPA images |
 | KiriKiri | one or more `.xp3` archives at the game root | `.ks` KAG scripts and image entries inside `.xp3` archives (plus loose `.ks` files) |
-| TyranoScript | `resources/app.asar` (or `app.asar`) containing `data/scenario/*.ks`, or loose `data/scenario/*.ks` | `.ks` scenarios (ASAR or loose), UI `text=`/`jname=` attributes, `[eval]`/`[iscript]` strings, `tyrano/lang.js` engine/UI messages; images under `data/bgimage`, `data/fgimage`, `data/image` |
+| TyranoScript | `resources/app.asar` (or `app.asar`) containing `data/scenario/*.ks`, or loose `data/scenario/*.ks` | `.ks` scenarios (ASAR or loose), UI `text=`/`jname=` attributes, `[eval]`/`[iscript]` strings, `tyrano/lang.js` engine/UI messages; images under `data/bgimage`, `data/fgimage`, `data/image`; defaults to a `data/others/lang/mima.json` language pack when the engine supports `lang_set` |
 | LiveMaker 3 | root VFF archive (`game.dat`, optional `.001` continuation parts) containing `.lsb` scripts | compiled `.lsb` LiveNovel `TpWord` dialogue, `AddArray` choices, visible caption/button/set-property text; detached `.lpm` menu XML and `.gal` images are left untouched |
 
 Translations are always applied explicitly: each touched file or archive entry
@@ -312,12 +312,23 @@ alignment spaces used for menu columns are preserved too: new translations use
 keep markers for them, and older translations get their source spacing repaired
 on Apply.
 
-Applying translations rewrites only the changed `.ks`/`tyrano/lang.js` entries
-inside `app.asar`, streaming every untouched image/audio/script entry through
-byte-for-byte before atomically replacing the archive; the original archive is
-backed up so Undo restores it exactly. Images under `data/bgimage`,
-`data/fgimage`, and `data/image` are exposed as virtual ASAR paths for
-preview, OCR, and image-text Apply.
+By default, when the bundled TyranoScript engine has `lang_set` / `convertLang`
+support, Apply builds `data/others/lang/mima.json` and prepends
+`[lang_set name="mima"]` to the startup scenario, leaving the original Japanese
+scenario text untouched (including character names, UI tag parameters, and
+`tyrano/lang.js` `word` messages via the pack's `systems` map). Translations
+the built-in language map cannot express (`[eval]`/`[iscript]` literals or
+tag-mismatched lines) are still patched directly so nothing is dropped. Engine
+versions without `lang_set` automatically fall back to direct replacement.
+
+If a project needs the old direct-replacement behavior for every string
+(including dialogue auto-fit `[font size]` wrappers), enable **Forced translate
+(replace scripts)** in that project's Translation settings. Apply rewrites only
+changed `.ks`/`tyrano/lang.js` entries (and adds the language-pack entry in the
+same pass) while preserving all other ASAR entries byte-for-byte; the original
+archive is backed up so Undo restores it exactly. Images under `data/bgimage`,
+`data/fgimage`, and `data/image` are exposed as virtual ASAR paths for preview,
+OCR, and image-text Apply.
 
 ### LiveMaker 3
 

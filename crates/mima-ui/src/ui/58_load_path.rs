@@ -207,6 +207,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                         target_lang: None,
                         style: None,
                         translate_plugins: false,
+                        force_tyrano_replace: false,
                     }),
                 }
                 save_projects(&state.projects);

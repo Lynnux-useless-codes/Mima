@@ -80,6 +80,10 @@ impl AppState {
 
         let total = translations.len() + image_text_count;
         let wrap_dialogue = self.settings.wrap_dialogue;
+        let force_tyrano_replace = self
+            .current_project_entry()
+            .map(|p| p.force_tyrano_replace)
+            .unwrap_or(false);
         let check_dir = backup_dir.clone();
         self.log("Applying translations to the game…");
         cx.notify();
@@ -97,6 +101,7 @@ impl AppState {
                                 &image_records,
                                 &backup_dir,
                                 options.wrap_dialogue,
+                                force_tyrano_replace,
                             );
                         }
                         let strings = if translations.is_empty() {

@@ -12,6 +12,7 @@ impl AppState {
             target_override,
             style_override,
             translate_plugins,
+            force_tyrano_replace,
             tab,
             name_focus,
         ) = {
@@ -24,6 +25,7 @@ impl AppState {
                 draft.target_override.clone(),
                 draft.style_override.clone(),
                 draft.translate_plugins,
+                draft.force_tyrano_replace,
                 draft.tab,
                 draft.name_focus.clone(),
             )
@@ -187,6 +189,8 @@ impl AppState {
                 &app_style,
                 style_override.as_deref(),
                 translate_plugins,
+                engine == "TyranoScript",
+                force_tyrano_replace,
             );
         } else {
             content = self.render_project_settings_applied_tab(

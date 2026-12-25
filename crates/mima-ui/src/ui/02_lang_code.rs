@@ -58,6 +58,10 @@ struct ProjectEntry {
     /// Also translate hardcoded strings in `js/plugins/**/*.js`.
     #[serde(default)]
     translate_plugins: bool,
+    /// TyranoScript: replace scenario text directly instead of using the
+    /// built-in `data/others/lang/mima.json` language pack.
+    #[serde(default)]
+    force_tyrano_replace: bool,
 }
 
 /// Where per-project cache files (strings, glossary, backups) live.
@@ -122,6 +126,7 @@ struct ProjectSettingsDraft {
     target_override: Option<String>,
     style_override: Option<String>,
     translate_plugins: bool,
+    force_tyrano_replace: bool,
     tab: ProjectSettingsTab,
     name_focus: Option<gpui::FocusHandle>,
 }

@@ -68,6 +68,11 @@ fn definitions_project_tools() -> Vec<Value> {
                         "default": false,
                         "description": "Also extract hardcoded strings from js/plugins/*.js."
                     },
+                    "force_tyrano_replace": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "TyranoScript only: directly replace scenario strings instead of using the built-in data/others/lang/mima.json language pack."
+                    },
                     "extract": {
                         "type": "boolean",
                         "default": true,

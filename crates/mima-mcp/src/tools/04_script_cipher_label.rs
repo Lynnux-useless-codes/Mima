@@ -266,6 +266,7 @@ fn list_projects(args: &Value) -> Result<Value, String> {
                     "target_language": project.target_lang,
                     "style": project.style,
                     "translate_plugins": project.translate_plugins,
+                    "force_tyrano_replace": project.force_tyrano_replace,
                 })
             }
             None => json!({
@@ -286,6 +287,7 @@ fn list_projects(args: &Value) -> Result<Value, String> {
                 "target_language": project.target_lang,
                 "style": project.style,
                 "translate_plugins": project.translate_plugins,
+                "force_tyrano_replace": project.force_tyrano_replace,
             }),
         };
         rows.push(row);

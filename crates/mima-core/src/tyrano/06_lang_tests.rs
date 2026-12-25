@@ -266,6 +266,7 @@ mod lang_tests {
             &[(image_key, b"new-image".to_vec())],
             &[],
             true,
+            false,
             &backup,
         )
         .unwrap();
