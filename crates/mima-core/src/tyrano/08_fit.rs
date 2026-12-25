@@ -11,6 +11,9 @@ pub(crate) struct TyranoFit {
     message_usable: f32,
     default_px: i32,
     em: Option<HashMap<char, f32>>,
+    /// Translated display texts assigned to `f.<var>` variables (for glink
+    /// labels that reference `text="&f.var"`).
+    button_vars: HashMap<String, Vec<String>>,
 }
 
 impl TyranoFit {
@@ -20,6 +23,7 @@ impl TyranoFit {
             message_usable: 0.0,
             default_px: 32,
             em: None,
+            button_vars: HashMap::new(),
         }
     }
 
@@ -56,11 +60,13 @@ impl TyranoFit {
         let message_usable = if usable > 80.0 { usable } else { 0.0 };
         let font_name = config_value(&config, "userFace");
         let em = load_font_em(root, font_name.as_deref(), &chars);
+        let button_vars = collect_button_var_texts(root, translations);
         Self {
             enabled: true,
             message_usable,
             default_px,
             em,
+            button_vars,
         }
     }
 

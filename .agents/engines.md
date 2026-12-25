@@ -86,6 +86,10 @@
   string-literal display strings get NBSP (`U+00A0`) instead of ASCII spaces;
   dialogue lines and `[iscript]` literals keep ordinary spaces. Newer parsers
   preserving parameter spaces are left unchanged.
+- Tyrano `glink`/`button` labels with a fixed `width=` shrink their `size=` so
+  longer translations stay on one line instead of wrapping. Variable labels
+  (`text="&f.var"`) are sized from the widest translated value assigned to
+  that variable in the scenario scripts (`[eval]`/`[iscript]`).
 - Long whole-line translations are measured using `message_window.ks` margins,
   `Config.tjs` font size, and game font metrics (including fonts inside the
   ASAR). Lines that would wrap and overflow the window are wrapped in inline

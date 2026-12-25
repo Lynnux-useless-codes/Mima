@@ -98,6 +98,19 @@ mod tests {
         let line = "[eval  exp=\"sf.name_def_chara01 = '美樹'\"]";
         let out = replace_eval_string(line, 0, 0, "Miki").unwrap();
         assert_eq!(out, "[eval  exp=\"sf.name_def_chara01 = 'Miki'\"]");
+        let quoted = "[eval exp=\"f.x = 'A' + f.n\" cond=\"\"]";
+        let out = replace_eval_string(quoted, 0, 0, "say \"hi\"").unwrap();
+        assert_eq!(
+            out,
+            "[eval exp=\"f.x = 'say \u{201D}hi\u{201D}' + f.n\" cond=\"\"]"
+        );
+        // Repair an older apply whose literal already contained raw inner `"`.
+        let broken = "[eval exp=\"f.x = 'say \"hi\" now' + f.n\" cond=\"\"]";
+        let out = replace_eval_string(broken, 0, 0, "say \"hi\" now").unwrap();
+        assert_eq!(
+            out,
+            "[eval exp=\"f.x = 'say \u{201D}hi\u{201D} now' + f.n\" cond=\"\"]"
+        );
     }
 
     #[test]

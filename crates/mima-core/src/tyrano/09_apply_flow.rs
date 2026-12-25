@@ -205,6 +205,7 @@ pub(crate) fn apply_tyrano_with_entries(
                 } else {
                     rewrite_tyrano_speaker_aliases(&updated, &speaker_aliases)?
                 };
+                let new_bytes = rewrite_tyrano_button_sizes(&new_bytes, &fit)?;
                 if new_bytes != bytes {
                     direct_applied += tyrano_update_count(updates);
                     replacements.insert(internal.clone(), new_bytes);
@@ -298,6 +299,7 @@ pub(crate) fn apply_tyrano_with_entries(
         if !speaker_aliases.is_empty() {
             new_bytes = rewrite_tyrano_speaker_aliases(&new_bytes, &speaker_aliases)?;
         }
+        new_bytes = rewrite_tyrano_button_sizes(&new_bytes, &fit)?;
         if lang_mode && bootstrap.as_deref() == Some(file_rel.as_str()) {
             new_bytes = inject_tyrano_lang_set(&new_bytes)?;
         }

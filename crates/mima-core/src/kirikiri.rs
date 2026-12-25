@@ -20,6 +20,7 @@ include!("kirikiri/02_inspect_kirikiri_encryption.rs");
 include!("kirikiri/03_rebuild_xp3.rs");
 include!("kirikiri/04_message_start.rs");
 include!("kirikiri/05_keep_tokens.rs");
+include!("kirikiri/06_eval_span.rs");
 include!("kirikiri/06_extract_kirikiri.rs");
 include!("kirikiri/07_replace_archive_entry_bytes.rs");
 include!("kirikiri/08_tests.rs");
