@@ -200,6 +200,8 @@ struct AppState {
     cheat_selected_save: Option<String>,
     cheat_selected_save_from_prefix: bool,
     cheat_selected_exists: bool,
+    /// (game path, cheat id, install) while a cheat install/uninstall runs off the UI thread.
+    cheat_installing: Option<(String, String, bool)>,
     cheat_hovered: Option<String>,
     cheat_engine_filter: CheatEngineFilter,
     cheat_last_launch: Option<CheatLaunchReport>,

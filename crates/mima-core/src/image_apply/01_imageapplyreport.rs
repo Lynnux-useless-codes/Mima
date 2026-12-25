@@ -33,7 +33,6 @@ struct Prepared<'a> {
 }
 
 const PAD: i32 = 2;
-
 /// Write translated image text into the game's image files. Originals are
 /// copied into `backup_dir` first so `undo_rpgm` / `undo_file_rpgm` restore
 /// them exactly.
@@ -59,6 +58,7 @@ pub fn apply_tyrano_and_images(
     records: &[ImageRecord],
     backup_dir: &Path,
     wrap_dialogue: bool,
+    force_tyrano_replace: bool,
 ) -> Result<(crate::apply::ApplyReport, ImageApplyReport)> {
     let (image_report, pending_tyrano, touched) =
         render_images(root, records, backup_dir)?;
@@ -68,6 +68,7 @@ pub fn apply_tyrano_and_images(
         &pending_tyrano,
         &touched,
         wrap_dialogue,
+        force_tyrano_replace,
         backup_dir,
     )?;
     Ok((text_report, image_report))

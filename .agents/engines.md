@@ -74,6 +74,27 @@
   preserved with the KAG guard and keep-tokens. Internal runs of full-width or
   repeated spaces used for UI column alignment are encoded as keep markers
   during translation and repaired on Apply/guard even for older translations.
+- Speaker directives (`#【田中さん】`) are resolved through Tyrano's
+  `jcharas` alias table built from `chara_new` jnames. Direct Apply rewrites
+  those aliases to the stable character `name` id before/while translating so
+  translating `jname` does not make the engine fall back to the raw Japanese
+  speaker name; language-pack mode includes both the original jname and chara
+  id in its `charas` map.
+- Older TyranoScript parsers removed ASCII spaces inside quoted tag parameters
+  (pre-`KeepSpaceInParameterValue`, or config value `1`). When Mima detects
+  that parser, translated `text=`/`jname=`/`val=` attributes and `[eval]`
+  string-literal display strings get NBSP (`U+00A0`) instead of ASCII spaces;
+  dialogue lines and `[iscript]` literals keep ordinary spaces. Newer parsers
+  preserving parameter spaces are left unchanged.
+- Tyrano `glink`/`button` labels with a fixed `width=` shrink their `size=` so
+  longer translations stay on one line instead of wrapping. Variable labels
+  (`text="&f.var"`) are sized from the widest translated value assigned to
+  that variable in the scenario scripts (`[eval]`/`[iscript]`).
+- Fixed-coordinate TyranoBuilder fragments (`金`, `土`, `日`, `週`, `曜`,
+  `あと`, `万`, `円`, `所持金`, etc.) are normalized deterministically for
+  English projects (`Fri`/`Sat`/`Sun`, `week`, `day`, `left`, `10k`, `yen`,
+  `Money`) so a small model cannot shift a weekday sequence into static wrong
+  labels or turn the compact `万` slot into unreadably tiny `10,000`.
 - Long whole-line translations are measured using `message_window.ks` margins,
   `Config.tjs` font size, and game font metrics (including fonts inside the
   ASAR). Lines that would wrap and overflow the window are wrapped in inline
@@ -81,14 +102,28 @@
   idempotent. Fixed-coordinate `ptext`/`mtext` labels are shrunk to their
   original footprint or explicit `width=` box so translated status bars and
   date fragments do not overlap neighboring UI.
-- Apply rewrites only changed `.ks`/`tyrano/lang.js` entries while preserving
-  all other ASAR entries (images/audio/scripts) byte-for-byte; text and all
-  translated images share one archive rewrite per Apply (no per-image
-  multi-gigabyte copies). Backups + generic Undo restore the original archive
-  (batching embedded image restores on full Undo). Loose files are edited
-  atomically.
+- Apply defaults to TyranoScript's built-in language-pack mode when the engine
+  contains `lang_set`/`convertLang`: it writes `data/others/lang/mima.json`
+  (scenes/tag/charas/systems maps) and prepends `[lang_set name="mima"]` to the
+  startup scenario, preserving original Japanese scripts and allowing
+  `[lang_set name="default"]` switching. Unsupported expressions (`[eval]` /
+  `[iscript]`, ruby-expanded lines, tag-mismatched lines) patch only those
+  lines directly; engines without `lang_set` fall back to full direct mode.
+  The per-project `force_tyrano_replace` / **Forced translate** option always
+  uses legacy direct script replacement (and enables dialogue auto-fit).
+- Direct apply rewrites only changed `.ks`/`tyrano/lang.js` entries while
+  preserving all other ASAR entries (images/audio/scripts) byte-for-byte; text
+  and all translated images share one archive rewrite per Apply (no per-image
+  multi-gigabyte copies). Language-pack mode adds a new ASAR entry in the same
+  single rewrite. Backups + generic Undo restore the original archive (batching
+  embedded image restores on full Undo); loose language-pack files are recorded
+  as created so Undo removes them. Loose files are edited atomically.
 - Images under `data/bgimage`, `data/fgimage`, `data/image` inside the ASAR
   are exposed as virtual paths for preview/OCR/apply.
+- Manual **Replace image…** writes an edited image file into the selected
+  asset (loose or embedded in XP3/RPA/ASAR) with original backup/Undo support;
+  replacements are resized to the original pixel dimensions and existing RPG
+  Maker encryption/format and TLG flavour are preserved.
 
 ## TyranoScript
 
@@ -106,6 +141,28 @@ logic are left untouched. TyranoScript/KAG tags such as `[r]`, `[p]` and
 `[emb exp="..."]` stay intact through the KAG guard. Images under
 `data/bgimage`, `data/fgimage`, and `data/image` are exposed as virtual paths
 inside the ASAR for preview, OCR, and Apply.
+
+## LiveMaker 3 (`livemaker/`)
+
+- Detection: a root VFF archive (`game.dat`, or an `.exe` with an `lv` trailer)
+  whose directory contains `.lsb` scripts. Split `.dat` + `.001` parts are read
+  as one logical stream.
+- VFF directory filenames and 64-bit offsets use LiveMaker's XOR key stream;
+  payload compression codes are 0=zlib, 1=stored, 2/3=encrypted (encrypted
+  payloads are preserved untouched and skipped, never modified).
+- LSB parsing understands LiveMaker 3 command layouts (`version 103..117`) and
+  `TpWord` glyph bodies (`version >= 102`). Extraction covers `TextIns` text
+  runs (preserving line breaks and skipping inline events/variables), `AddArray`
+  choice literals, caption/button `PR_TEXT` literals, and visible `SetProp`
+  property-50 caption literals. Inline `NAMELABEL` speaker labels reference
+  `.gal` image files and are not text.
+- Apply rebuilds only changed TpWord bodies (copying the first glyph's style,
+  updating decorator counts) and replaces literal byte spans; untouched archive
+  entries are copied byte-for-byte. Entire archive parts are backed up (hard
+  link when possible) before the single atomic temp-file rewrite, so generic
+  Undo restores all parts exactly.
+- Deliberately out of scope initially: `.lpm` preview-menu XML `<Name>` labels
+  (script identifiers tied to system-menu code) and `.gal` images.
 
 ## Images (`images.rs`, `image_apply.rs`, `ocr.rs`)
 
@@ -144,8 +201,11 @@ inside the ASAR for preview, OCR, and Apply.
 
 ## Cheats and launcher (`cheats.rs`, `launcher.rs`)
 
-- RPG Maker/Ren'Py cheat UI install/update/uninstall writes only within the game
-  and keeps backups; `plugins.js` is edited carefully.
+- RPG Maker/Ren'Py/TyranoScript cheat UI install/update/uninstall writes only
+  within the game and keeps backups; `plugins.js` is edited carefully, and
+  TyranoScript loads `mima_tyrano_cheats.js` from beside `index.html`/`app.asar`
+  while patching `index.html` in place (same byte length via comment
+  stripping/padding) with the original backed up for uninstall.
 - Launcher builds Wine/Proton/umu + bwrap command lines, default/per-game
   prefixes, locale/offline toggles, snapshots/signals process trees, captures
   logs, and detects window appearance where available.

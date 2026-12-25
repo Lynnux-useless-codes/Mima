@@ -115,6 +115,8 @@ pub fn engine_for(project: &ProjectEntry) -> EngineId {
         EngineId::RenPy
     } else if engine.contains("tyrano") {
         EngineId::TyranoScript
+    } else if engine.contains("livemaker") || engine.contains("live maker") {
+        EngineId::LiveMaker
     } else if engine.contains("mz") {
         EngineId::RpgMakerMz
     } else if engine.contains("mv") {
@@ -141,11 +143,13 @@ pub fn project_translation(project: &ProjectEntry) -> Value {
         "target_language": target,
         "style": style,
         "translate_plugins": project.translate_plugins,
+        "force_tyrano_replace": project.force_tyrano_replace,
         "overrides": {
             "source_language": project.source_lang,
             "target_language": project.target_lang,
             "style": project.style,
             "translate_plugins": project.translate_plugins,
+            "force_tyrano_replace": project.force_tyrano_replace,
         }
     })
 }
@@ -156,6 +160,7 @@ pub fn load_prompt_template(engine: EngineId) -> Option<String> {
         EngineId::Kirikiri => "kirikiri.txt",
         EngineId::RenPy => "renpy.txt",
         EngineId::TyranoScript => "tyrano.txt",
+        EngineId::LiveMaker => "livemaker.txt",
         EngineId::Unsupported => "generic.txt",
     };
     config_dir()

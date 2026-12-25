@@ -155,22 +155,24 @@ pub(crate) fn replace_eval_string(
             if let Some(end) = tag_end(line, pos) {
                 let tag = &line[pos..end];
                 if ordinal == tag_ordinal {
-                    let attrs = parse_tag_attrs(tag);
-                    let exp_attr = attrs
-                        .iter()
-                        .find(|a| a.name == "exp" && a.literal)?;
-                    let raw_inner = tag.get(exp_attr.value_start..exp_attr.value_end)?;
+                    let (outer_quote, value_start, value_end) = exp_attr_span(tag)?;
+                    let raw_inner = tag.get(value_start..value_end)?;
                     let literals = scan_tjs_literals(raw_inner);
                     let lit = literals.get(lit_ordinal)?;
-                    let safe = sanitize_expr_translation(replacement, lit.quote);
+                    let mut safe = sanitize_expr_translation(replacement, lit.quote);
+                    if outer_quote == '"' {
+                        safe = safe.replace('"', "\u{201D}");
+                    } else if outer_quote == '\'' {
+                        safe = safe.replace('\'', "\u{2019}");
+                    }
                     let mut new_inner = String::with_capacity(raw_inner.len() + safe.len());
                     new_inner.push_str(&raw_inner[..lit.content_start]);
                     new_inner.push_str(&safe);
                     new_inner.push_str(&raw_inner[lit.content_end..]);
                     let mut new_tag = String::with_capacity(tag.len() + safe.len());
-                    new_tag.push_str(&tag[..exp_attr.value_start]);
+                    new_tag.push_str(&tag[..value_start]);
                     new_tag.push_str(&new_inner);
-                    new_tag.push_str(&tag[exp_attr.value_end..]);
+                    new_tag.push_str(&tag[value_end..]);
                     let mut out = String::with_capacity(line.len() + safe.len());
                     out.push_str(&line[..pos]);
                     out.push_str(&new_tag);

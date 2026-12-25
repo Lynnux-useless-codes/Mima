@@ -15,6 +15,8 @@ pub fn keep_tokens_for_key(engine: &str, key: &str, source: &str) -> Vec<String>
         crate::kirikiri::keep_tokens(source)
     } else if lower.contains("kirikiri") {
         crate::kirikiri::keep_tokens(source)
+    } else if lower.contains("livemaker") || lower.contains("live maker") {
+        Vec::new()
     } else {
         crate::guard::rpgm_keep_tokens(key, source)
     }
@@ -23,7 +25,8 @@ pub fn keep_tokens_for_key(engine: &str, key: &str, source: &str) -> Vec<String>
 /// Bumped whenever extraction gains coverage, so older caches that only
 /// contain the previous string set are treated as stale.
 // v15: TyranoScript `tyrano/lang.js` engine/UI messages are extracted.
-const CACHE_VERSION: u32 = 15;
+// v16: LiveMaker 3 VFF/LSB dialogue, choices, and UI literals are extracted.
+const CACHE_VERSION: u32 = 16;
 
 /// Header line of a cache file.
 #[derive(serde::Serialize, serde::Deserialize)]

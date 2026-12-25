@@ -51,8 +51,19 @@ fn apply_tyrano_line_updates(
     }
     let mut out_text = String::with_capacity(text.len() + 1024);
     let mut changed = false;
-    for (idx, piece) in pieces.iter().enumerate() {
+    let marker_idx = text
+        .split('\n')
+        .position(|line| is_mima_lang_set_line(line.strip_suffix('\r').unwrap_or(line)));
+    for (raw_idx, piece) in pieces.iter().enumerate() {
         let (content, ending) = crate::kirikiri::split_line_piece(piece);
+        if Some(raw_idx) == marker_idx {
+            out_text.push_str(piece);
+            continue;
+        }
+        let idx = match marker_idx {
+            Some(m) if raw_idx > m => raw_idx - 1,
+            _ => raw_idx,
+        };
         if let Some(update) = updates.get(&idx) {
             let mut new_content = content.to_string();
             if let Some(whole) = &update.whole {
@@ -120,221 +131,31 @@ fn write_tyrano_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Write TyranoScript translations into `.ks` scripts and `tyrano/lang.js`
-/// (loose or inside `resources/app.asar`), backing up each touched
-/// file/archive first.
+/// Write TyranoScript translations using the built-in language pack when the
+/// engine supports `[lang_set]`, or direct script replacement otherwise.
 pub fn apply_tyrano(
     root: &Path,
     translations: &[(String, String)],
     backup_dir: &Path,
 ) -> Result<crate::apply::ApplyReport> {
-    apply_tyrano_with_entries(root, translations, &[], &[], true, backup_dir)
+    apply_tyrano_with_mode(root, translations, backup_dir, false)
 }
 
-/// Apply text updates plus pre-rendered archive entries (translated images)
-/// in one rewrite per archive.
-pub(crate) fn apply_tyrano_with_entries(
+/// Apply with an explicit mode override (`force_tyrano_replace = true` uses
+/// the legacy direct script replacement even when `[lang_set]` is supported).
+pub fn apply_tyrano_with_mode(
     root: &Path,
     translations: &[(String, String)],
-    extra_entries: &[(String, Vec<u8>)],
-    extra_touched: &[String],
-    wrap_dialogue: bool,
     backup_dir: &Path,
+    force_tyrano_replace: bool,
 ) -> Result<crate::apply::ApplyReport> {
-    let fit = TyranoFit::load(root, translations, wrap_dialogue);
-    let mut by_file: BTreeMap<String, BTreeMap<usize, TyranoLineUpdate>> = BTreeMap::new();
-    let mut lang_by_file: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for (key, text) in translations {
-        if text.trim().is_empty() {
-            continue;
-        }
-        let Some((file, rest)) = key.split_once('#') else {
-            continue;
-        };
-        if let Some(path) = rest.strip_prefix("lang:") {
-            lang_by_file
-                .entry(file.to_string())
-                .or_default()
-                .insert(path.to_string(), text.clone());
-            continue;
-        }
-        let Some((line, slot)) = parse_tyrano_slot(rest) else {
-            continue;
-        };
-        let entry = by_file
-            .entry(file.to_string())
-            .or_default()
-            .entry(line)
-            .or_default();
-        match slot {
-            TyranoSlot::Whole => entry.whole = Some(text.clone()),
-            TyranoSlot::Attr(name, ordinal) => {
-                entry.attrs.insert((name, ordinal), text.clone());
-            }
-            TyranoSlot::Expr(tag, lit) => {
-                entry.exprs.insert((tag, lit), text.clone());
-            }
-            TyranoSlot::Js(lit) => {
-                entry.js.insert(lit, text.clone());
-            }
-        }
-    }
-
-    let mut applied = 0usize;
-    let mut touched: Vec<String> = Vec::new();
-    let mut archives: BTreeMap<String, BTreeMap<String, BTreeMap<usize, TyranoLineUpdate>>> =
-        BTreeMap::new();
-    let mut loose: BTreeMap<String, BTreeMap<usize, TyranoLineUpdate>> = BTreeMap::new();
-    for (label, updates) in by_file {
-        if let Some((archive, internal)) = split_tyrano_path(&label) {
-            archives
-                .entry(archive.to_string())
-                .or_default()
-                .insert(internal.to_string(), updates);
-        } else {
-            loose.insert(label, updates);
-        }
-    }
-    let mut lang_archives: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>> =
-        BTreeMap::new();
-    let mut lang_loose: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for (label, updates) in lang_by_file {
-        if let Some((archive, internal)) = split_tyrano_path(&label) {
-            lang_archives
-                .entry(archive.to_string())
-                .or_default()
-                .insert(internal.to_string(), updates);
-        } else {
-            lang_loose.insert(label, updates);
-        }
-    }
-    let mut extra_archives: BTreeMap<String, HashMap<String, Vec<u8>>> =
-        BTreeMap::new();
-    for (rel_path, data) in extra_entries {
-        if let Some((archive_rel, internal)) = split_tyrano_path(rel_path) {
-            extra_archives
-                .entry(archive_rel.to_string())
-                .or_default()
-                .insert(internal.to_string(), data.clone());
-        }
-    }
-    let mut archive_rels: Vec<String> = archives
-        .keys()
-        .chain(lang_archives.keys())
-        .chain(extra_archives.keys())
-        .cloned()
-        .collect();
-    archive_rels.sort();
-    archive_rels.dedup();
-    for archive_rel in archive_rels {
-        let path = root.join(&archive_rel);
-        let Ok(info) = read_asar_info(&path) else {
-            continue;
-        };
-        let old_files: HashMap<String, AsarFile> = list_asar_files(&info.header)
-            .into_iter()
-            .map(|f| (f.path.clone(), f))
-            .collect();
-        let mut replacements: HashMap<String, Vec<u8>> = HashMap::new();
-        if let Some(files) = archives.get(&archive_rel) {
-            for (internal, updates) in files {
-                let Some(entry) = old_files.get(internal) else {
-                    continue;
-                };
-                if entry.unpacked {
-                    continue;
-                }
-                let Ok(bytes) = read_asar_entry(&path, info.data_base, entry) else {
-                    continue;
-                };
-                match apply_tyrano_line_updates(&bytes, updates, &fit) {
-                    Ok(new_bytes) if new_bytes != bytes => {
-                        applied += tyrano_update_count(updates);
-                        replacements.insert(internal.clone(), new_bytes);
-                    }
-                    Ok(_) => {}
-                    Err(e) => eprintln!("[mima] apply: skip {archive_rel}/{internal}: {e}"),
-                }
-            }
-        }
-        if let Some(files) = lang_archives.get(&archive_rel) {
-            for (internal, updates) in files {
-                let Some(entry) = old_files.get(internal) else {
-                    continue;
-                };
-                if entry.unpacked {
-                    continue;
-                }
-                let Ok(bytes) = read_asar_entry(&path, info.data_base, entry) else {
-                    continue;
-                };
-                match apply_tyrano_lang(&bytes, updates) {
-                    Ok((new_bytes, count)) if new_bytes != bytes => {
-                        applied += count;
-                        replacements.insert(internal.clone(), new_bytes);
-                    }
-                    Ok(_) => {}
-                    Err(e) => eprintln!("[mima] apply: skip {archive_rel}/{internal}: {e}"),
-                }
-            }
-        }
-        if let Some(extra) = extra_archives.get(&archive_rel) {
-            for (internal, data) in extra {
-                replacements.insert(internal.clone(), data.clone());
-            }
-        }
-        if replacements.is_empty() {
-            continue;
-        }
-        if let Err(e) =
-            crate::apply::backup_root_file_link_or_copy(root, &path, backup_dir)
-        {
-            anyhow::bail!("failed to back up {archive_rel}: {e}");
-        }
-        if let Err(e) = replace_asar_entries(&path, &replacements) {
-            anyhow::bail!("failed to rewrite {archive_rel}: {e}");
-        }
-        touched.push(format!("root:{archive_rel}"));
-    }
-
-    for (file_rel, updates) in loose {
-        let path = root.join(&file_rel);
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        match apply_tyrano_line_updates(&bytes, &updates, &fit) {
-            Ok(new_bytes) if new_bytes != bytes => {
-                crate::apply::backup_root_file(root, &path, backup_dir)?;
-                write_tyrano_atomic(&path, &new_bytes)?;
-                applied += tyrano_update_count(&updates);
-                touched.push(format!("root:{file_rel}"));
-            }
-            Ok(_) => {}
-            Err(e) => eprintln!("[mima] apply: skip {file_rel}: {e}"),
-        }
-    }
-    for (file_rel, updates) in lang_loose {
-        let path = root.join(&file_rel);
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        match apply_tyrano_lang(&bytes, &updates) {
-            Ok((new_bytes, count)) if new_bytes != bytes => {
-                crate::apply::backup_root_file(root, &path, backup_dir)?;
-                write_tyrano_atomic(&path, &new_bytes)?;
-                applied += count;
-                touched.push(format!("root:{file_rel}"));
-            }
-            Ok(_) => {}
-            Err(e) => eprintln!("[mima] apply: skip {file_rel}: {e}"),
-        }
-    }
-
-    let files = touched.len();
-    let mut manifest_touched = touched;
-    manifest_touched.extend(extra_touched.iter().cloned());
-    if !manifest_touched.is_empty() {
-        crate::apply::save_manifest(backup_dir, &manifest_touched)?;
-    }
-    Ok(crate::apply::ApplyReport { applied, files })
+    apply_tyrano_with_entries(
+        root,
+        translations,
+        &[],
+        &[],
+        true,
+        force_tyrano_replace,
+        backup_dir,
+    )
 }

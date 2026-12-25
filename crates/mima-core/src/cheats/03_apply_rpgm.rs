@@ -261,6 +261,10 @@ pub fn install_cheat(root: &Path, engine: EngineId, cheat_id: &str) -> Result<()
             apply_rpgm(root, engine, &manifest.installed)?
         }
         EngineId::RenPy => apply_renpy(root, &manifest.installed)?,
+        EngineId::TyranoScript => apply_tyrano_cheats(
+            root,
+            manifest.installed.iter().any(|id| id == TYRANO_CHEAT_ID),
+        )?,
         _ => return Err("this engine has no installable cheats".into()),
     }
     save_manifest(root, &manifest)
@@ -287,6 +291,10 @@ pub fn uninstall_cheat(root: &Path, engine: EngineId, cheat_id: &str) -> Result<
     match engine {
         EngineId::RpgMakerMv | EngineId::RpgMakerMz => apply_rpgm(root, engine, &manifest.installed)?,
         EngineId::RenPy => apply_renpy(root, &manifest.installed)?,
+        EngineId::TyranoScript => apply_tyrano_cheats(
+            root,
+            manifest.installed.iter().any(|id| id == TYRANO_CHEAT_ID),
+        )?,
         _ => {}
     }
     save_manifest(root, &manifest)

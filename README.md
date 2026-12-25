@@ -1,6 +1,6 @@
 # Mima
 
-**Mima** is a local game-translation suite for **RPGMaker MV/MZ**, **Ren'Py**, **KiriKiri**, and **TyranoScript** games. It pairs a desktop app (`mima`) with an MCP server (`mima-mcp`) so AI clients can inspect projects and run translations too.
+**Mima** is a local game-translation suite for **RPGMaker MV/MZ**, **Ren'Py**, **KiriKiri**, **TyranoScript**, and **LiveMaker 3** games. It pairs a desktop app (`mima`) with an MCP server (`mima-mcp`) so AI clients can inspect projects and run translations too.
 
 - **Strings** — extract dialogue and UI text, translate it with the active AI provider (local Ollama, OpenCode including cloud models, or Claude via the Anthropic API) using project style/glossary prompts, preserve engine control codes and tags, then apply or undo changes.
 - **Images** — browse game assets, detect baked-in text with a vision model, translate and overlay it, and write changes back to loose files or archives.
@@ -46,7 +46,8 @@ extractor and applier for strings and images:
 | RPGMaker MV/MZ | `data/System.json` plus `js/rpg_core.js` or `js/rmmz_core.js` (or under `www/`) | `data/*.json`, `js/plugins.js`, `js/plugins/**/*.js` (opt-in), `bookshelf/*.txt`; images under `img/` |
 | Ren'Py | `game/` scripts/archives plus the Ren'Py runtime or `game/script_version.txt` | compiled `.rpyc` scripts (loose or in `.rpa`), CSV/TSV/JSON/YAML data, loose/RPA images |
 | KiriKiri | one or more `.xp3` archives at the game root | `.ks` KAG scripts and image entries inside `.xp3` archives (plus loose `.ks` files) |
-| TyranoScript | `resources/app.asar` (or `app.asar`) containing `data/scenario/*.ks`, or loose `data/scenario/*.ks` | `.ks` scenarios (ASAR or loose), UI `text=`/`jname=` attributes, `[eval]`/`[iscript]` strings, `tyrano/lang.js` engine/UI messages; images under `data/bgimage`, `data/fgimage`, `data/image` |
+| TyranoScript | `resources/app.asar` (or `app.asar`) containing `data/scenario/*.ks`, or loose `data/scenario/*.ks` | `.ks` scenarios (ASAR or loose), UI `text=`/`jname=` attributes, `[eval]`/`[iscript]` strings, `tyrano/lang.js` engine/UI messages; images under `data/bgimage`, `data/fgimage`, `data/image`; defaults to a `data/others/lang/mima.json` language pack when the engine supports `lang_set` |
+| LiveMaker 3 | root VFF archive (`game.dat`, optional `.001` continuation parts) containing `.lsb` scripts | compiled `.lsb` LiveNovel `TpWord` dialogue, `AddArray` choices, visible caption/button/set-property text; detached `.lpm` menu XML and `.gal` images are left untouched |
 
 Translations are always applied explicitly: each touched file or archive entry
 is backed up first so **Undo** can restore it. The sections below describe how
@@ -191,7 +192,16 @@ and shows installable cheats for it:
   unlimited rollback. Installed as `game/mima_cheats.rpy`; the bundled
   **0x52 URM Cheat Mod** archive is embedded in Mima and installed as
   `game/0x52_URM.rpa` (no external Downloads folder needed).
-- **KiriKiri / TyranoScript / other engines** — no generic installable cheats
+- **TyranoScript** — an in-game **F8 cheat panel**. Edit `f` (game), `sf`
+  (system) and `tf` (temp) variables, add `+100`/`+10k` to numeric values, run
+  expressions such as `f.count_money = 999999`, or jump to scenario labels.
+  Search/filter matches both variable names and current values (e.g. search
+  `4600` to find a variable worth 4600); the search field stays focused while
+  typing. Use **Apply** to commit all edited rows at once. Works for ASAR and
+  loose games; Mima writes `mima_tyrano_cheats.js` beside `index.html`/`app.asar`,
+  patches `index.html` in place with a backup (no full multi-GB archive rewrite),
+  and restores both on uninstall.
+- **KiriKiri / LiveMaker / other engines** — no generic installable cheats
   yet; the Save Editor hop still works when a supported save file is present.
 
 Each cheat has its own **Install / Uninstall** button; uninstalling the last
@@ -311,12 +321,40 @@ alignment spaces used for menu columns are preserved too: new translations use
 keep markers for them, and older translations get their source spacing repaired
 on Apply.
 
-Applying translations rewrites only the changed `.ks`/`tyrano/lang.js` entries
-inside `app.asar`, streaming every untouched image/audio/script entry through
-byte-for-byte before atomically replacing the archive; the original archive is
-backed up so Undo restores it exactly. Images under `data/bgimage`,
-`data/fgimage`, and `data/image` are exposed as virtual ASAR paths for
-preview, OCR, and image-text Apply.
+By default, when the bundled TyranoScript engine has `lang_set` / `convertLang`
+support, Apply builds `data/others/lang/mima.json` and prepends
+`[lang_set name="mima"]` to the startup scenario, leaving the original Japanese
+scenario text untouched (including character names, UI tag parameters, and
+`tyrano/lang.js` `word` messages via the pack's `systems` map). Translations
+the built-in language map cannot express (`[eval]`/`[iscript]` literals or
+tag-mismatched lines) are still patched directly so nothing is dropped. Engine
+versions without `lang_set` automatically fall back to direct replacement.
+
+If a project needs the old direct-replacement behavior for every string
+(including dialogue auto-fit `[font size]` wrappers), enable **Forced translate
+(replace scripts)** in that project's Translation settings. Apply rewrites only
+changed `.ks`/`tyrano/lang.js` entries (and adds the language-pack entry in the
+same pass) while preserving all other ASAR entries byte-for-byte; the original
+archive is backed up so Undo restores it exactly. Images under `data/bgimage`,
+`data/fgimage`, and `data/image` are exposed as virtual ASAR paths for preview,
+OCR, and image-text Apply.
+
+### LiveMaker 3
+
+A LiveMaker 3 game keeps its files in a VFF archive, usually `game.dat` with
+`.001`/`.002` continuation parts split at 1 GiB. Mima reads the VFF directory
+(including LiveMaker's obfuscated filenames and offsets), decompresses the
+compiled `.lsb` LiveNovel scripts, and extracts dialogue text runs from
+`TextIns` → `TpWord` glyph bodies, `AddArray` choice literals, and visible
+caption/button/set-property strings. On Apply it patches only those script
+slots (preserving inline events, styles, and unrelated archive entries) and
+rewrites the archive once; the original archive parts are backed up first and
+Undo restores them byte-for-byte.
+
+Detached `.lpm` preview-menu XML `<Name>` values are script identifiers used by
+the system menu and are intentionally not translated, and `.gal` (GraphicsGale)
+images are not decoded/translated yet. Inline `NAMELABEL` speaker names point
+to image files and stay untouched.
 
 ## Projects and per-project settings
 
@@ -446,7 +484,13 @@ button rescans the tree. **⬇ Export** next to **Extract text** writes the
 selected decrypted/decoded image as a normal PNG/JPEG/etc. to
 `<game root>/extract/` (for MV projects rooted at `www`, the folder that holds
 the executable), preserving its relative path (for example
-`img/pictures/foo.png_` → `<game>/extract/img/pictures/foo.png`). **Extract text** uses the active AI provider's configured vision model to detect text baked into the selected image;
+`img/pictures/foo.png_` → `<game>/extract/img/pictures/foo.png`). **↻ Replace image…**
+lets you choose an edited/translated PNG/JPEG/WebP/BMP/GIF from disk and write it
+into the selected asset (loose file or inside an XP3/RPA/ASAR archive), preserving
+RPG Maker encryption/TLG format where applicable; the replacement is scaled to the
+original asset's pixel dimensions when it differs, and the original is backed up so
+**Undo** restores it byte-for-byte. The file picker starts in the matching
+`extract/` folder when it exists. **Extract text** uses the active AI provider's configured vision model to detect text baked into the selected image;
 results appear in the right-hand **Text in image** panel and as bounding boxes
 over the preview. Click a result to select
 it, then drag a rectangle on the image to redraw its box (handy for decorative

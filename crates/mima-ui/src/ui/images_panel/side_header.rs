@@ -125,7 +125,7 @@ impl AppState {
                                     .child(if image_apply_busy {
                                         "↺ Restoring…"
                                     } else {
-                                        "↺ Undo translation"
+                                        "↺ Undo changes"
                                     }),
                             );
                         } else {

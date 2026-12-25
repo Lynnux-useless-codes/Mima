@@ -274,6 +274,7 @@ impl AppState {
             target_override: entry.target_lang,
             style_override: entry.style,
             translate_plugins: entry.translate_plugins,
+            force_tyrano_replace: entry.force_tyrano_replace,
             tab: ProjectSettingsTab::General,
             name_focus: Some(name_focus),
         });
@@ -311,6 +312,7 @@ impl AppState {
             entry.source_lang = draft.source_override;
             entry.target_lang = draft.target_override;
             entry.style = draft.style_override;
+            entry.force_tyrano_replace = draft.force_tyrano_replace;
             if entry.translate_plugins != draft.translate_plugins {
                 entry.translate_plugins = draft.translate_plugins;
                 reload_path = Some(PathBuf::from(entry.path.clone()));

@@ -165,7 +165,14 @@ fn extract_tyrano_ks(
     seen: &mut HashSet<String>,
 ) {
     let mut in_script = false;
-    for (line_idx, piece) in text.split('\n').enumerate() {
+    let marker = text
+        .split('\n')
+        .position(|l| is_mima_lang_set_line(l.strip_suffix('\r').unwrap_or(l)));
+    for (raw_idx, piece) in text.split('\n').enumerate() {
+        if Some(raw_idx) == marker {
+            continue;
+        }
+        let line_idx = raw_idx - usize::from(marker.is_some_and(|m| raw_idx > m));
         let line = piece.strip_suffix('\r').unwrap_or(piece);
         let trimmed = line.trim_start();
         if !in_script {

@@ -147,6 +147,7 @@ fn engine_id_from_label(label: &str) -> EngineId {
         "Ren'Py" => EngineId::RenPy,
         "KiriKiri" => EngineId::Kirikiri,
         "TyranoScript" => EngineId::TyranoScript,
+        "LiveMaker" => EngineId::LiveMaker,
         _ => EngineId::Unsupported,
     }
 }

@@ -34,6 +34,9 @@ pub struct ProjectEntry {
     /// Also translate hardcoded strings in `js/plugins/*.js`.
     #[serde(default)]
     pub translate_plugins: bool,
+    /// TyranoScript: replace scenario text directly instead of a lang pack.
+    #[serde(default)]
+    pub force_tyrano_replace: bool,
 }
 
 // ─── Paths ───────────────────────────────────────────────────────────────

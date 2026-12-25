@@ -150,6 +150,20 @@ fn get_encryption_info(args: &Value) -> Result<Value, String> {
             "archives": [],
             "notes": ["TyranoScript projects are read from Electron app.asar or loose data/scenario .ks scripts; no archive encryption is applied."],
         })),
+        mima_core::EngineId::LiveMaker => Ok(json!({
+            "path": root_str,
+            "engine": engine.label(),
+            "encrypted": false,
+            "encryption_type": null,
+            "read_supported": true,
+            "write_supported": true,
+            "decrypt_on_read": false,
+            "reencrypt_on_write": false,
+            "script_cipher": null,
+            "details": {},
+            "archives": [],
+            "notes": ["LiveMaker projects are read from VFF game.dat archives and their compiled .lsb scripts; no protected archive encryption is used."],
+        })),
         mima_core::EngineId::Unsupported => {
             Err(format!("no supported game found under {}", root.display()))
         }
@@ -252,6 +266,7 @@ fn list_projects(args: &Value) -> Result<Value, String> {
                     "target_language": project.target_lang,
                     "style": project.style,
                     "translate_plugins": project.translate_plugins,
+                    "force_tyrano_replace": project.force_tyrano_replace,
                 })
             }
             None => json!({
@@ -272,6 +287,7 @@ fn list_projects(args: &Value) -> Result<Value, String> {
                 "target_language": project.target_lang,
                 "style": project.style,
                 "translate_plugins": project.translate_plugins,
+                "force_tyrano_replace": project.force_tyrano_replace,
             }),
         };
         rows.push(row);

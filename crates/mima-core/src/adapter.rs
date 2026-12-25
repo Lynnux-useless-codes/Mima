@@ -10,6 +10,7 @@ pub enum EngineId {
     Kirikiri,
     RenPy,
     TyranoScript,
+    LiveMaker,
     Unsupported,
 }
 
@@ -21,6 +22,7 @@ impl EngineId {
             EngineId::Kirikiri => "KiriKiri",
             EngineId::RenPy => "Ren'Py",
             EngineId::TyranoScript => "TyranoScript",
+            EngineId::LiveMaker => "LiveMaker",
             EngineId::Unsupported => "Unsupported",
         }
     }
@@ -68,6 +70,11 @@ pub fn detect_engine(root: &Path) -> EngineId {
     }
     if crate::tyrano::find_tyrano_loose(root).is_some() {
         return EngineId::TyranoScript;
+    }
+    // LiveMaker 3 games store compiled .lsb scripts in a VFF archive
+    // (usually game.dat plus 1 GiB continuation parts).
+    if crate::livemaker::detect(root) {
+        return EngineId::LiveMaker;
     }
     // Ren'Py games: `game/` holds loose .rpy/.rpyc scripts or .rpa archives,
     // and the Ren'Py runtime or a script_version marker sits beside it.
