@@ -5,8 +5,9 @@ const TYRANO_CHEATS: &[CheatDef] = &[CheatDef {
     title: "TyranoScript Cheat Panel (F8)",
     description: "Adds an in-game F8 overlay to edit TyranoScript game/system/temp variables \
                   (f, sf, tf), add numeric values, filter by variable name or value, run expressions and jump to scenario labels.",
-    note: "Press F8 in-game to open/close. Installed into index.html inside app.asar with a \
-           backup; uninstalling restores the original index.html. Restart the game after changing.",
+    note: "Press F8 in-game to open/close. Writes mima_tyrano_cheats.js next to index.html/\
+           app.asar and patches index.html in place with a backup; uninstalling restores both. \
+           Restart the game after changing.",
 }];
 
 const TYRANO_CHEAT_JS: &str = r##"/* Mima TyranoScript Cheat Panel */

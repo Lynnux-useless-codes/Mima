@@ -58,9 +58,13 @@ fn tyrano_cheat_panel_installs_and_uninstalls_cleanly() {
     let root = tyrano_temp_dir("tyrano");
     let dir = root.join("resources");
     std::fs::create_dir_all(&dir).unwrap();
-    let index = b"<html><body><script src=\"./tyrano/tyrano.js\"></script></body></html>";
+    let index = format!(
+        "<html><head><!-- {} --></head><body><script src=\"./tyrano/tyrano.js\"></script></body></html>",
+        "comment padding ".repeat(12)
+    );
+    let index_bytes = index.as_bytes();
     let original = build_asar(&[
-        ("index.html", index),
+        ("index.html", index_bytes),
         ("tyrano/tyrano.js", b"// tyrano engine"),
         ("data/scenario/first.ks", b"Hello\n"),
     ]);
@@ -76,13 +80,16 @@ fn tyrano_cheat_panel_installs_and_uninstalls_cleanly() {
     let changed =
         crate::tyrano::read_archive_entry_bytes(&root, "resources/app.asar/index.html")
             .unwrap();
+    assert_eq!(changed.len(), index_bytes.len());
     let text = String::from_utf8(changed).unwrap();
-    assert!(text.contains("<!-- MIMA_TYRANO_CHEATS_START -->"));
-    assert!(text.contains("Mima TyranoScript Cheats"));
-    assert!(text.contains("Filter key or value"));
-    assert!(text.contains("Apply all visible variable edits"));
-    assert_eq!(text.matches("<!-- MIMA_TYRANO_CHEATS_START -->").count(), 1);
+    assert!(text.contains("<!--mima-tyrano-cheats-->"));
+    assert!(text.contains("../mima_tyrano_cheats.js"));
     assert!(text.contains("./tyrano/tyrano.js"));
+    let script =
+        std::fs::read_to_string(root.join("resources/mima_tyrano_cheats.js")).unwrap();
+    assert!(script.starts_with("/* Mima TyranoScript Cheat Panel */"));
+    assert!(script.contains("Filter key or value"));
+    assert!(script.contains("Apply all visible variable edits"));
     assert_eq!(
         crate::tyrano::read_archive_entry_bytes(
             &root,
@@ -98,14 +105,15 @@ fn tyrano_cheat_panel_installs_and_uninstalls_cleanly() {
         crate::tyrano::read_archive_entry_bytes(&root, "resources/app.asar/index.html")
             .unwrap();
     let again_text = String::from_utf8(again).unwrap();
-    assert_eq!(again_text.matches("MIMA_TYRANO_CHEATS_START").count(), 1);
+    assert_eq!(again_text.matches("mima-tyrano-cheats").count(), 1);
 
     uninstall_cheat(&root, EngineId::TyranoScript, "tyrano_cheat_ui").unwrap();
     assert_eq!(
         crate::tyrano::read_archive_entry_bytes(&root, "resources/app.asar/index.html")
             .unwrap(),
-        index
+        index_bytes
     );
+    assert!(!root.join("resources/mima_tyrano_cheats.js").exists());
     assert_eq!(
         crate::tyrano::read_archive_entry_bytes(
             &root,
@@ -114,6 +122,8 @@ fn tyrano_cheat_panel_installs_and_uninstalls_cleanly() {
         .unwrap(),
         b"Hello\n"
     );
+    // The fast in-place path keeps the whole archive byte-identical.
+    assert_eq!(std::fs::read(root.join("resources/app.asar")).unwrap(), original);
     assert!(!root.join(".mima/cheats/manifest.json").exists());
     assert!(!available_cheats(&root, EngineId::TyranoScript)[0].installed);
     let _ = std::fs::remove_dir_all(&root);

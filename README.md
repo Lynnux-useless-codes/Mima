@@ -198,8 +198,9 @@ and shows installable cheats for it:
   Search/filter matches both variable names and current values (e.g. search
   `4600` to find a variable worth 4600); the search field stays focused while
   typing. Use **Apply** to commit all edited rows at once. Works for ASAR and
-  loose games; Mima injects the panel into `index.html` and backs up the
-  original for uninstall.
+  loose games; Mima writes `mima_tyrano_cheats.js` beside `index.html`/`app.asar`,
+  patches `index.html` in place with a backup (no full multi-GB archive rewrite),
+  and restores both on uninstall.
 - **KiriKiri / LiveMaker / other engines** — no generic installable cheats
   yet; the Save Editor hop still works when a supported save file is present.
 
