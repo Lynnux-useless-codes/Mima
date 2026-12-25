@@ -21,3 +21,5 @@ include!("image_apply/06_fill_opaque_rect_gradient.rs");
 include!("image_apply/07_wrap_text_lines_with.rs");
 include!("image_apply/08_draw_text.rs");
 include!("image_apply/09_tests.rs");
+include!("image_apply/10_replace_image.rs");
+include!("image_apply/10_replace_image_tests.rs");

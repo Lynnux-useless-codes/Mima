@@ -120,6 +120,9 @@
   as created so Undo removes them. Loose files are edited atomically.
 - Images under `data/bgimage`, `data/fgimage`, `data/image` inside the ASAR
   are exposed as virtual paths for preview/OCR/apply.
+- Manual **Replace image…** writes an edited image file into the selected
+  asset (loose or embedded in XP3/RPA/ASAR) with original backup/Undo support;
+  existing RPG Maker encryption and TLG flavour are preserved.
 
 ## TyranoScript
 

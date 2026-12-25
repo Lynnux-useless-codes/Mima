@@ -234,6 +234,48 @@ impl AppState {
                     })
                     .child("⬇ Export"),
             );
+            let replacing = self
+                .selected_image
+                .as_ref()
+                .map(|rel| self.image_apply_busy.as_deref() == Some(rel.as_str()))
+                .unwrap_or(false);
+            let replace_tip = "Replace this image asset with a translated/edited image file (backup kept for Undo)";
+            header = header.child(
+                gpui::div()
+                    .id("replace-image-btn")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .bg(rgb(surface_alt()))
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if replacing {
+                        rgb(text_faint())
+                    } else {
+                        rgb(text_primary())
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(border())))
+                    .on_click(cx.listener(
+                        |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                            state.replace_selected_image(cx);
+                        },
+                    ))
+                    .tooltip(move |_w, cx| {
+                        let text = replace_tip.to_string();
+                        cx.new(move |_| CheatTooltip { text }).into()
+                    })
+                    .child(if replacing {
+                        "Replacing…"
+                    } else {
+                        "↻ Replace image…"
+                    }),
+            );
         }
 
         if let Some(info) = ready_info {

@@ -79,7 +79,9 @@ pub use kirikiri::{
     Xp3ArchiveRoundtrip, Xp3EncryptionInfo, Xp3RoundtripReport,
 };
 pub use glossary::{Glossary, GlossaryEntry};
-pub use image_apply::{apply_images, apply_tyrano_and_images, ImageApplyReport};
+pub use image_apply::{
+    apply_images, apply_tyrano_and_images, replace_image_asset, ImageApplyReport,
+};
 pub use livemaker::{apply_livemaker, extract_livemaker};
 pub use lock::{translation_lock_active, translation_lock_path, TranslationLock};
 pub use model::{GameString, StringTable};
