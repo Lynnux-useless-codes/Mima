@@ -15,6 +15,7 @@ impl AppState {
             || self.new_project_dialog.is_some()
             || self.project_settings.is_some()
             || self.area_rename.is_some()
+            || self.image_text_edit.is_some()
             || self.text_style_edit.is_some()
             || self.save_browser.is_some()
             || self.pending_save_load.is_some()
