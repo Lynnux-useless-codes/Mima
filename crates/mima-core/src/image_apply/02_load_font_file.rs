@@ -28,6 +28,8 @@ fn font_supports_cjk(font: &LoadedFont) -> bool {
 fn load_named_game_font(root: &Path, name: &str) -> Option<LoadedFont> {
     let raw = if crate::renpy::split_archive_path(name).is_some() {
         crate::renpy::read_archive_entry_bytes(root, name).ok()
+    } else if crate::artemis::split_artemis_path(name).is_some() {
+        crate::artemis::read_archive_entry_bytes(root, name).ok()
     } else {
         let path = Path::new(name);
         let safe = !path.is_absolute()

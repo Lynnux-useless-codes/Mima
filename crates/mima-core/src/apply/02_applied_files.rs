@@ -13,6 +13,30 @@ pub fn applied_files(backup_dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Restore several embedded archive entries in one archive rewrite and remove
+/// their temporary backup copies afterwards.
+fn restore_embedded_batch(
+    root: &Path,
+    label: &str,
+    restores: &[(String, Vec<u8>, PathBuf)],
+    apply: impl FnOnce(&Path, &[(String, Vec<u8>)]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if restores.is_empty() {
+        return Ok(());
+    }
+    let batch: Vec<(String, Vec<u8>)> = restores
+        .iter()
+        .map(|(key, bytes, _)| (key.clone(), bytes.clone()))
+        .collect();
+    if let Err(e) = apply(root, &batch) {
+        return Err(e.context(format!("cannot restore {label} embedded files")));
+    }
+    for (_, _, src) in restores {
+        let _ = std::fs::remove_file(src);
+    }
+    Ok(())
+}
+
 fn restore_manifest_file(
     root: &Path,
     data: Option<&Path>,
@@ -64,6 +88,16 @@ fn restore_manifest_file(
             }
             let bytes = std::fs::read(&src)?;
             crate::tyrano::replace_archive_entry_bytes(root, extra, &bytes)?;
+            let _ = std::fs::remove_file(&src);
+            return Ok(());
+        }
+        if crate::artemis::split_artemis_path(extra).is_some() {
+            let src = backup_dir.join("embedded").join(extra);
+            if !src.is_file() {
+                anyhow::bail!("backup file is missing: {}", src.display());
+            }
+            let bytes = std::fs::read(&src)?;
+            crate::artemis::replace_archive_entry_bytes(root, extra, &bytes)?;
             let _ = std::fs::remove_file(&src);
             return Ok(());
         }

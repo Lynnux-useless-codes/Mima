@@ -2,7 +2,7 @@
 mod tests {
     use super::*;
 
-    fn temp_root(name: &str) -> PathBuf {
+    pub(super) fn temp_root(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "mima-artemis-{name}-{}-{}",
             std::process::id(),
@@ -13,7 +13,7 @@ mod tests {
         dir
     }
 
-    fn build_pf8(files: &[(&str, &[u8])], encrypted: bool) -> Vec<u8> {
+    pub(super) fn build_pf8(files: &[(&str, &[u8])], encrypted: bool) -> Vec<u8> {
         let trailer = [0xAA, 0, 0, 0, 0x55, 0, 0, 0];
         let records_len: usize = 4 + files.iter().map(|(n, _)| 4 + n.len() + 12).sum::<usize>();
         let index_len = records_len + trailer.len();

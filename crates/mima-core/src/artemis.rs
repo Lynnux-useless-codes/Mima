@@ -20,4 +20,6 @@ include!("artemis/02_lua.rs");
 include!("artemis/03_scripts.rs");
 include!("artemis/04_extract.rs");
 include!("artemis/05_apply.rs");
+include!("artemis/07_images.rs");
 include!("artemis/06_tests.rs");
+include!("artemis/08_image_tests.rs");

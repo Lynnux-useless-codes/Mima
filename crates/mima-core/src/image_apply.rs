@@ -13,6 +13,7 @@ use crate::font::FontFace;
 use skrifa::outline::OutlinePen;
 
 include!("image_apply/01_imageapplyreport.rs");
+include!("image_apply/02a_font_list.rs");
 include!("image_apply/02_load_font_file.rs");
 include!("image_apply/03_infer_style.rs");
 include!("image_apply/04_transparent_ring_rgb.rs");

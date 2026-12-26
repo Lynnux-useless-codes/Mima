@@ -48,7 +48,7 @@ extractor and applier for strings and images:
 | KiriKiri | one or more `.xp3` archives at the game root | `.ks` KAG scripts and image entries inside `.xp3` archives (plus loose `.ks` files) |
 | TyranoScript | `resources/app.asar` (or `app.asar`) containing `data/scenario/*.ks`, or loose `data/scenario/*.ks` | `.ks` scenarios (ASAR or loose), UI `text=`/`jname=` attributes, `[eval]`/`[iscript]` strings, `tyrano/lang.js` engine/UI messages; images under `data/bgimage`, `data/fgimage`, `data/image`; defaults to a `data/others/lang/mima.json` language pack when the engine supports `lang_set` |
 | LiveMaker 3 | root VFF archive (`game.dat`, optional `.001` continuation parts) containing `.lsb` scripts | compiled `.lsb` LiveNovel `TpWord` dialogue, `AddArray` choices, visible caption/button/set-property text; detached `.lpm` menu XML and `.gal` images are left untouched |
-| Artemis Engine | root PF8 archives (`*.pfs`, split continuation parts `*.pfs.000`, `.001`, ...) | `.ast` dialogue/choices/speaker names, `list_windows*.tbl` UI labels/help and visible `system/**/*.lua` messages; label citations, images and audio are left untouched |
+| Artemis Engine | root PF8 archives (`*.pfs`, split continuation parts `*.pfs.000`, `.001`, ...) | `.ast` dialogue/choices/speaker names, `list_windows*.tbl` UI labels/help and visible `system/**/*.lua` messages; PF8/continuation PNG assets exposed to the Images tab for preview/OCR/image-text apply/manual replace, plus embedded game fonts; audio is left untouched |
 
 Translations are always applied explicitly: each touched file or archive entry
 is backed up first so **Undo** can restore it. The sections below describe how
@@ -376,6 +376,13 @@ original archive parts are backed up first, so Undo restores them
 byte-for-byte. Keep the `.pfs` file and all `.pfs.000`/`.001` continuation
 parts together; the original `.iso` is not needed once the game folder has
 been extracted.
+
+Images inside PF8 and continuation archives are exposed as virtual paths
+(`<game>.pfs/image/...`, `<game>.pfs.000/image/...`) in the Images tab for
+preview, OCR, image-text Apply and **↻ Replace image…**. Embedded game fonts
+are also available to the image renderer. Image replacements are batched into
+one rewrite per archive and Undo restores originals byte-for-byte; audio
+entries are left untouched.
 
 ## Projects and per-project settings
 

@@ -215,6 +215,15 @@ pub fn scan_image_assets(root: &Path) -> Vec<ImageAsset> {
             });
         }
     }
+    // Artemis Engine stores images in PF8 archives (and split continuation
+    // parts) exposed as `archive.pfs/image/...` virtual paths.
+    for (rel_path, size) in crate::artemis::scan_pf8_image_entries(root) {
+        assets.push(ImageAsset {
+            rel_path,
+            size,
+            encrypted: false,
+        });
+    }
     let game_root = root.join("game");
     if game_root.is_dir() {
         fn scan_renpy_loose(dir: &Path, root: &Path, out: &mut Vec<ImageAsset>) {
@@ -290,6 +299,14 @@ pub fn read_image_source(
     }
     if let Some((archive_rel, _)) = crate::tyrano::split_tyrano_path(rel_path) {
         let bytes = crate::tyrano::read_archive_entry_bytes(root, rel_path)?;
+        let mtime = std::fs::metadata(root.join(archive_rel))
+            .and_then(|m| m.modified())
+            .ok();
+        let size = bytes.len() as u64;
+        return Ok((bytes, mtime, size));
+    }
+    if let Some((archive_rel, _)) = crate::artemis::split_artemis_path(rel_path) {
+        let bytes = crate::artemis::read_archive_entry_bytes(root, rel_path)?;
         let mtime = std::fs::metadata(root.join(archive_rel))
             .and_then(|m| m.modified())
             .ok();

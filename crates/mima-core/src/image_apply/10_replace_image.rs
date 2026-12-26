@@ -42,7 +42,8 @@ pub fn replace_image_asset(
     }
     let embedded = crate::kirikiri::split_xp3_path(rel_path).is_some()
         || crate::renpy::split_archive_path(rel_path).is_some()
-        || crate::tyrano::split_tyrano_path(rel_path).is_some();
+        || crate::tyrano::split_tyrano_path(rel_path).is_some()
+        || crate::artemis::split_artemis_path(rel_path).is_some();
     let live_path = root.join(rel_path);
     if !embedded && !live_path.is_file() {
         anyhow::bail!("image not found: {}", live_path.display());
@@ -114,8 +115,10 @@ pub fn replace_image_asset(
             crate::kirikiri::replace_archive_entry_bytes(root, rel_path, &output_bytes)?;
         } else if crate::renpy::split_archive_path(rel_path).is_some() {
             crate::renpy::replace_archive_entry_bytes(root, rel_path, &output_bytes)?;
-        } else {
+        } else if crate::tyrano::split_tyrano_path(rel_path).is_some() {
             crate::tyrano::replace_archive_entry_bytes(root, rel_path, &output_bytes)?;
+        } else {
+            crate::artemis::replace_archive_entry_bytes(root, rel_path, &output_bytes)?;
         }
     } else {
         crate::apply::backup_root_file(root, &live_path, backup_dir)?;

@@ -188,6 +188,12 @@ inside the ASAR for preview, OCR, and Apply.
   CRLF layout and unrelated bytes intact. Archive parts are backed up as one
   manifest unit before the atomic temp-file rewrite, so generic Undo restores
   originals byte-exactly.
+- PF8 image entries are exposed as virtual paths (`<archive.pfs>/image/...`)
+  to the Images browser, preview/OCR, image-text Apply, and manual Replace
+  image. Replacements across the same archive are batched into one PF8
+  rewrite; Undo batches embedded restores and skips entries already restored
+  by a whole-archive backup. Embedded fonts in PF8 archives are included in
+  the image renderer's game font list. Audio entries are left untouched.
 
 ## Images (`images.rs`, `image_apply.rs`, `ocr.rs`)
 
