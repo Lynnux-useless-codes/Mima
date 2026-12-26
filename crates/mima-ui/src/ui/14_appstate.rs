@@ -168,6 +168,8 @@ struct AppState {
     image_frame_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     /// Selected OCR result for the current image (click a result to select).
     selected_ocr_item: Option<usize>,
+    /// Selected check/hide area for the current image: `(is_check, index)`.
+    selected_image_area: Option<(bool, usize)>,
     image_box_drag: Option<ImageBoxDrag>,
     /// Save Editor: loaded JSON save, its editable rows, and filters.
     save_path: Option<String>,

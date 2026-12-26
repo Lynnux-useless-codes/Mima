@@ -111,6 +111,7 @@ impl AppState {
                                                       _w,
                                                       cx| {
                                                     state.selected_ocr_item = Some(i);
+                                                state.selected_image_area = None;
                                                     state.menu = Some(ContextMenuState {
                                                         target: MenuTarget::ImageText {
                                                             rel: rel_menu.clone(),
@@ -130,6 +131,7 @@ impl AppState {
                                                   _w,
                                                   cx| {
                                                 state.selected_ocr_item = Some(i);
+                                                state.selected_image_area = None;
                                                 state.image_box_drag = None;
                                                 cx.notify();
                                             },
@@ -209,6 +211,7 @@ impl AppState {
                                                           w,
                                                           cx| {
                                                         state.selected_ocr_item = Some(i);
+                                                state.selected_image_area = None;
                                                         state.image_box_drag = None;
                                                         state.open_text_style_edit(
                                                             rel_style.clone(),

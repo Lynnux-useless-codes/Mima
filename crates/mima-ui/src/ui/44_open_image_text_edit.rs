@@ -23,6 +23,7 @@ impl AppState {
         let focus = cx.focus_handle();
         focus.focus(w);
         self.selected_ocr_item = Some(index);
+        self.selected_image_area = None;
         self.image_text_edit = Some(ImageTextEditState {
             rel_path: rel,
             index,
@@ -67,6 +68,7 @@ impl AppState {
         if updated {
             self.push_image_history(&draft.rel_path, before);
             self.selected_ocr_item = Some(draft.index);
+            self.selected_image_area = None;
             self.log(format!("Edited image text manually: {source}"));
             self.save_images_cache();
         }

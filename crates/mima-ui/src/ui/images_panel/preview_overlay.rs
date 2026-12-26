@@ -12,6 +12,7 @@ impl AppState {
                         let ai_view_for_paint =
                             self.image_show_ai_view && !exclude_masks.is_empty();
                         let selected_for_paint = self.selected_ocr_item;
+                        let selected_area_for_paint = self.selected_image_area;
                         let drag_for_paint = self.image_box_drag;
                         let tool_color_paint = tool_color;
                         let frame_bounds_cell = self.image_frame_bounds.clone();
@@ -104,6 +105,36 @@ impl AppState {
                                         border_color: accent_border,
                                         border_style: gpui::BorderStyle::default(),
                                     });
+                                }
+                                if let Some((is_check, area_idx)) = selected_area_for_paint {
+                                    let mask = if is_check {
+                                        include_for_paint.get(area_idx)
+                                    } else {
+                                        exclude_for_paint.get(area_idx)
+                                    };
+                                    if let Some(mask) = mask {
+                                        let x0 = mask.x0 / 1000.0 * bw;
+                                        let y0 = mask.y0 / 1000.0 * bh;
+                                        let x1 = mask.x1 / 1000.0 * bw;
+                                        let y1 = mask.y1 / 1000.0 * bh;
+                                        let color = if is_check { green() } else { red() };
+                                        let fill: gpui::Background =
+                                            gpui::rgba((color << 8) | 0x55).into();
+                                        w.paint_quad(gpui::PaintQuad {
+                                            bounds: gpui::Bounds::new(
+                                                bounds.origin + gpui::point(px(x0), px(y0)),
+                                                gpui::size(
+                                                    px((x1 - x0).max(3.0)),
+                                                    px((y1 - y0).max(3.0)),
+                                                ),
+                                            ),
+                                            corner_radii: gpui::Corners::default(),
+                                            background: fill,
+                                            border_widths: gpui::Edges::all(px(3.5)),
+                                            border_color: gpui::Hsla::from(rgb(color)),
+                                            border_style: gpui::BorderStyle::default(),
+                                        });
+                                    }
                                 }
                                 if let Some(drag) = drag_for_paint {
                                     let x0 = drag.start_x.min(drag.cur_x) / 1000.0 * bw;

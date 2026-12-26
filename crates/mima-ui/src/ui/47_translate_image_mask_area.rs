@@ -150,6 +150,7 @@ impl AppState {
                             }
                             if let Some(&first) = indices.first() {
                                 state.selected_ocr_item = Some(first);
+                                state.selected_image_area = None;
                             }
                             state.save_images_cache();
                             state.translate_image_text_indices(

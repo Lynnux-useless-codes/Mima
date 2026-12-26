@@ -50,6 +50,7 @@ impl AppState {
         }
         self.selected_image = Some(rel_path.clone());
         self.selected_ocr_item = None;
+        self.selected_image_area = None;
         self.image_text_edit = None;
         self.image_box_drag = None;
         self.image_pan_drag = None;

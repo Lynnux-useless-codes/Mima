@@ -51,10 +51,14 @@ impl AppState {
                 if valid {
                     let before = self.image_snapshot(&rel);
                     self.push_image_history(&rel, before);
-                    self.image_include
-                        .entry(rel)
-                        .or_default()
-                        .push(ImageMaskRegion { x0, y0, x1, y1, name: String::new() });
+                    let new_idx = {
+                        let masks = self.image_include.entry(rel).or_default();
+                        let idx = masks.len();
+                        masks.push(ImageMaskRegion { x0, y0, x1, y1, name: String::new() });
+                        idx
+                    };
+                    self.selected_image_area = Some((true, new_idx));
+                    self.selected_ocr_item = None;
                     self.log("Added check area — Re-detect to apply it");
                     self.save_images_cache();
                 }
@@ -67,7 +71,13 @@ impl AppState {
                     if let Some(regions) = self.image_text.get_mut(&rel) {
                         regions.retain(|r| !region_covered_by_mask(r, &mask));
                     }
-                    self.image_exclude.entry(rel.clone()).or_default().push(mask);
+                    let new_idx = {
+                        let masks = self.image_exclude.entry(rel.clone()).or_default();
+                        let idx = masks.len();
+                        masks.push(mask);
+                        idx
+                    };
+                    self.selected_image_area = Some((false, new_idx));
                     self.selected_ocr_item = None;
                     if self.image_show_ai_view {
                         self.refresh_ai_preview();
@@ -154,6 +164,15 @@ impl AppState {
         };
         if removed.is_some() {
             self.push_image_history(rel, before);
+            if let Some((selected_include, selected_index)) = self.selected_image_area {
+                if selected_include == include {
+                    if selected_index == idx {
+                        self.selected_image_area = None;
+                    } else if selected_index > idx {
+                        self.selected_image_area = Some((selected_include, selected_index - 1));
+                    }
+                }
+            }
             if !include && self.image_show_ai_view {
                 self.refresh_ai_preview();
             }
@@ -232,6 +251,7 @@ impl AppState {
             self.selected_ocr_item = snapshot
                 .selected_ocr_item
                 .filter(|&index| index < region_count);
+            self.selected_image_area = None;
             self.image_box_drag = None;
             if self.image_show_ai_view {
                 self.refresh_ai_preview();

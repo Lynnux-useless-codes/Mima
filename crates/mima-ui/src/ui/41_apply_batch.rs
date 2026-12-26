@@ -233,6 +233,7 @@ impl AppState {
         self.text_style_edit = None;
         self.rotation_slider_dragging = false;
         self.selected_ocr_item = None;
+        self.selected_image_area = None;
         self.image_box_drag = None;
         self.image_pan_drag = None;
         self.image_zoom = 1.0;

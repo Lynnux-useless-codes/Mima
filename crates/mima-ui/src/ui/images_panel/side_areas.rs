@@ -34,6 +34,7 @@ impl AppState {
                             } else {
                                 mask.name.clone()
                             };
+                            let is_selected = self.selected_image_area == Some((true, i));
                             elements.push((gpui::div()
                                     .id(("inc-area", i))
                                     .flex()
@@ -41,8 +42,15 @@ impl AppState {
                                     .gap_2()
                                     .px_4()
                                     .py_2()
+                                    .bg(if is_selected {
+                                        rgb(surface_alt())
+                                    } else {
+                                        rgb(surface())
+                                    })
                                     .border_b_1()
                                     .border_color(rgb(border_soft()))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(surface_alt())))
                                     .on_mouse_down(
                                         gpui::MouseButton::Right,
                                         cx.listener(
@@ -50,6 +58,9 @@ impl AppState {
                                                   ev: &gpui::MouseDownEvent,
                                                   _w,
                                                   cx| {
+                                                state.selected_image_area = Some((true, i));
+                                                state.selected_ocr_item = None;
+                                                state.image_box_drag = None;
                                                 state.menu = Some(ContextMenuState {
                                                     target: MenuTarget::ImageArea {
                                                         rel: rel_ctx.clone(),
@@ -64,6 +75,17 @@ impl AppState {
                                             },
                                         ),
                                     )
+                                    .on_click(cx.listener(
+                                        move |state: &mut Self,
+                                              _ev: &gpui::ClickEvent,
+                                              _w,
+                                              cx| {
+                                            state.selected_image_area = Some((true, i));
+                                            state.selected_ocr_item = None;
+                                            state.image_box_drag = None;
+                                            cx.notify();
+                                        },
+                                    ))
                                     .child(
                                         gpui::div()
                                             .w_2()
@@ -138,6 +160,7 @@ impl AppState {
                             } else {
                                 mask.name.clone()
                             };
+                            let is_selected = self.selected_image_area == Some((false, i));
                             elements.push((gpui::div()
                                     .id(("exc-area", i))
                                     .flex()
@@ -145,8 +168,15 @@ impl AppState {
                                     .gap_2()
                                     .px_4()
                                     .py_2()
+                                    .bg(if is_selected {
+                                        rgb(surface_alt())
+                                    } else {
+                                        rgb(surface())
+                                    })
                                     .border_b_1()
                                     .border_color(rgb(border_soft()))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(surface_alt())))
                                     .on_mouse_down(
                                         gpui::MouseButton::Right,
                                         cx.listener(
@@ -154,6 +184,9 @@ impl AppState {
                                                   ev: &gpui::MouseDownEvent,
                                                   _w,
                                                   cx| {
+                                                state.selected_image_area = Some((false, i));
+                                                state.selected_ocr_item = None;
+                                                state.image_box_drag = None;
                                                 state.menu = Some(ContextMenuState {
                                                     target: MenuTarget::ImageArea {
                                                         rel: rel_ctx.clone(),
@@ -168,6 +201,17 @@ impl AppState {
                                             },
                                         ),
                                     )
+                                    .on_click(cx.listener(
+                                        move |state: &mut Self,
+                                              _ev: &gpui::ClickEvent,
+                                              _w,
+                                              cx| {
+                                            state.selected_image_area = Some((false, i));
+                                            state.selected_ocr_item = None;
+                                            state.image_box_drag = None;
+                                            cx.notify();
+                                        },
+                                    ))
                                     .child(
                                         gpui::div()
                                             .w_2()

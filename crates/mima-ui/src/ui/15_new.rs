@@ -149,6 +149,7 @@ impl AppState {
             image_stage_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             image_frame_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             selected_ocr_item: None,
+            selected_image_area: None,
             image_box_drag: None,
             save_path: None,
             save_loaded: None,

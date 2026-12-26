@@ -306,6 +306,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                 state.text_style_edit = None;
                 state.rotation_slider_dragging = false;
                 state.selected_ocr_item = None;
+                state.selected_image_area = None;
                 state.image_box_drag = None;
                 state.image_tool = ImageTool::Box;
                 if let Some(images_path) = state.images_cache_path(&project_id) {
