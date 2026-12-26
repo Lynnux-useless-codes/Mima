@@ -15,6 +15,8 @@ pub fn keep_tokens_for_key(engine: &str, key: &str, source: &str) -> Vec<String>
         crate::kirikiri::keep_tokens(source)
     } else if lower.contains("kirikiri") {
         crate::kirikiri::keep_tokens(source)
+    } else if lower.contains("artemis") {
+        crate::artemis::keep_tokens(source)
     } else if lower.contains("livemaker") || lower.contains("live maker") {
         Vec::new()
     } else {
@@ -26,7 +28,8 @@ pub fn keep_tokens_for_key(engine: &str, key: &str, source: &str) -> Vec<String>
 /// contain the previous string set are treated as stale.
 // v15: TyranoScript `tyrano/lang.js` engine/UI messages are extracted.
 // v16: LiveMaker 3 VFF/LSB dialogue, choices, and UI literals are extracted.
-const CACHE_VERSION: u32 = 16;
+// v17: Artemis PF8 `.ast`/`.tbl`/`.lua` dialogue, choices, names and UI text.
+const CACHE_VERSION: u32 = 17;
 
 /// Header line of a cache file.
 #[derive(serde::Serialize, serde::Deserialize)]

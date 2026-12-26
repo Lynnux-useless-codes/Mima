@@ -28,7 +28,7 @@ impl AppState {
                 if raw.trim().is_empty() {
                     continue;
                 }
-                let text = if engine == EngineId::Kirikiri {
+                let text = if engine == EngineId::Kirikiri || engine == EngineId::Artemis {
                     mima_core::guard::enforce(&s.source, &s.keep, &raw).text
                 } else if engine == EngineId::TyranoScript {
                     let guarded =
@@ -123,6 +123,12 @@ impl AppState {
                             )
                         } else if engine == EngineId::LiveMaker {
                             mima_core::apply_livemaker(
+                                &root,
+                                &translations,
+                                &backup_dir,
+                            )
+                        } else if engine == EngineId::Artemis {
+                            mima_core::apply_artemis(
                                 &root,
                                 &translations,
                                 &backup_dir,

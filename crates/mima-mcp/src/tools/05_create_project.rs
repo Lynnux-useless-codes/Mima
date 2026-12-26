@@ -10,7 +10,7 @@ fn create_project(args: &Value) -> Result<Value, String> {
         return Err(format!(
             "no supported game found under {} (looked for RPG Maker data/System.json, \
              KiriKiri *.xp3 archives, Ren'Py game/ scripts, TyranoScript app.asar / data/scenario/*.ks, \
-             or LiveMaker game.dat VFF archives)",
+             LiveMaker game.dat VFF archives, or Artemis PF8 *.pfs archives)",
             root.display()
         ));
     }

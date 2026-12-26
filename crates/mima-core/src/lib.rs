@@ -3,6 +3,7 @@
 pub mod adapter;
 pub mod analytics;
 pub mod apply;
+pub mod artemis;
 pub mod cache;
 pub mod cheats;
 pub mod demo;
@@ -52,10 +53,11 @@ pub use apply::{
     undo_rpgm, ApplyReport, UndoFileReport, UndoReport,
 };
 pub use cache::{
-    cache_fresh, cache_fresh_kirikiri, cache_fresh_livemaker, cache_fresh_renpy,
-    cache_fresh_tyrano, cache_key, keep_tokens_for, keep_tokens_for_key, load_cache,
-    merge_previous, save_cache,
+    cache_fresh, cache_fresh_artemis, cache_fresh_kirikiri, cache_fresh_livemaker,
+    cache_fresh_renpy, cache_fresh_tyrano, cache_key, keep_tokens_for, keep_tokens_for_key,
+    load_cache, merge_previous, save_cache,
 };
+pub use artemis::{apply_artemis, extract_artemis};
 pub use extract::{extract_rpgm, extract_rpgm_opts, group_by_file, ExtractOptions};
 pub use renpy::{apply_renpy, extract_renpy};
 pub use tyrano::{

@@ -164,6 +164,26 @@ fn get_encryption_info(args: &Value) -> Result<Value, String> {
             "archives": [],
             "notes": ["LiveMaker projects are read from VFF game.dat archives and their compiled .lsb scripts; no protected archive encryption is used."],
         })),
+        mima_core::EngineId::Artemis => Ok(json!({
+            "path": root_str,
+            "engine": engine.label(),
+            "encrypted": true,
+            "encryption_type": "Artemis PF8 XOR",
+            "read_supported": true,
+            "write_supported": true,
+            "decrypt_on_read": true,
+            "reencrypt_on_write": true,
+            "script_cipher": null,
+            "details": {
+                "scheme": "PF8 per-entry XOR with SHA-1 of the directory block",
+                "split_archives": true,
+            },
+            "archives": [],
+            "notes": [
+                "Artemis PF8 `.pfs` archives (and `.pfs.000`/continuation parts) are decrypted with each archive's directory-derived key.",
+                "Apply re-encrypts modified entries and re-keys untouched entries when the directory offsets change."
+            ],
+        })),
         mima_core::EngineId::Unsupported => {
             Err(format!("no supported game found under {}", root.display()))
         }

@@ -31,9 +31,11 @@ pub fn start_extraction(root: PathBuf, entry: ProjectEntry) -> Result<(), String
                         .map_err(|e| format!("extraction failed: {e}"))?,
                     mima_core::EngineId::LiveMaker => mima_core::extract_livemaker(&root)
                         .map_err(|e| format!("extraction failed: {e}"))?,
+                    mima_core::EngineId::Artemis => mima_core::extract_artemis(&root)
+                        .map_err(|e| format!("extraction failed: {e}"))?,
                     mima_core::EngineId::Unsupported => {
                         return Err(format!(
-                            "no supported game found under {} (RPG Maker data/System.json, KiriKiri *.xp3, Ren'Py game/ scripts, TyranoScript app.asar / data/scenario/*.ks, or LiveMaker game.dat VFF)",
+                            "no supported game found under {} (RPG Maker data/System.json, KiriKiri *.xp3, Ren'Py game/ scripts, TyranoScript app.asar / data/scenario/*.ks, LiveMaker game.dat VFF, or Artemis PF8 *.pfs)",
                             root.display()
                         ));
                     }

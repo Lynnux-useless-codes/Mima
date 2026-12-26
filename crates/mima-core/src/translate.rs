@@ -10,3 +10,4 @@ include!("translate/01_translateitem.rs");
 include!("translate/02_provider_denial_reason.rs");
 include!("translate/03_translate_batch.rs");
 include!("translate/04_tests.rs");
+include!("translate/05_artemis_prompt.rs");

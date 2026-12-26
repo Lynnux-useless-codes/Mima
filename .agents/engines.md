@@ -164,6 +164,31 @@ inside the ASAR for preview, OCR, and Apply.
 - Deliberately out of scope initially: `.lpm` preview-menu XML `<Name>` labels
   (script identifiers tied to system-menu code) and `.gal` images.
 
+## Artemis Engine (`artemis/`)
+
+- Detection: a root PF8 archive (`pf8`/`pf6` magic, e.g. `game.pfs` and split
+  continuation parts `game.pfs.000`, `.pfs.001`, ...).
+- PF8 v8 payloads XOR each byte with `SHA1(directory)[i % 20]`, where the
+  directory block is the count + records + trailing table; `pf6` is unencrypted.
+  Apply rebuilds the directory (same names/order/trailer), computes the new
+  key, streams untouched entries with `old_key[i % 20] ^ new_key[i % 20]`,
+  writes modified entries encrypted with the new key, and preserves
+  unreferenced gaps between entries and trailing data.
+- `.ast` files are Lua table literals: dialogue under `text.[n].ja` (including
+  `[[long strings]]`), choices under `text.[n].select.ja`, speaker names under
+  `text.[n].name.name`. Commands, character ids (`ch=`, `act=`, `disp=`) and
+  resource paths are not translated. Repeated speaker names are extracted once
+  per game; Apply resolves the canonical token's current value and replaces
+  all matching speaker-name tokens, so re-Apply after editing works.
+- `list_windows*.tbl` extracts Japanese value strings while skipping
+  `["..."]` table keys used as identifiers. `.lua` extracts Japanese display
+  strings while skipping `[...]` table indices and `==`/`~=` comparison values.
+  Bracketed placeholders (`[num]`, `[name]`, ...) are guard keep-tokens.
+- Script edits are spliced into string literals by lexer-token ordinal, leaving
+  CRLF layout and unrelated bytes intact. Archive parts are backed up as one
+  manifest unit before the atomic temp-file rewrite, so generic Undo restores
+  originals byte-exactly.
+
 ## Images (`images.rs`, `image_apply.rs`, `ocr.rs`)
 
 - `images.rs` scans engine image roots, handles RPG Maker encrypted suffixes

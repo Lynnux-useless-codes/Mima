@@ -139,6 +139,13 @@ fn ensure_prompt_files() {
                 mima_core::translate::DEFAULT_LIVEMAKER_PROMPT,
             );
         }
+        let artemis = dir.join("artemis.txt");
+        if !artemis.exists() {
+            let _ = std::fs::write(
+                &artemis,
+                mima_core::translate::DEFAULT_ARTEMIS_PROMPT,
+            );
+        }
         let image = dir.join("image_text.txt");
         if !image.exists() {
             let _ = std::fs::write(
@@ -164,6 +171,7 @@ fn load_prompt_template(engine: EngineId) -> Option<String> {
         EngineId::RenPy => "renpy.txt",
         EngineId::TyranoScript => "tyrano.txt",
         EngineId::LiveMaker => "livemaker.txt",
+        EngineId::Artemis => "artemis.txt",
         EngineId::Unsupported => "generic.txt",
     };
     prompts_dir()
@@ -186,6 +194,9 @@ fn prune_unsupported(table: &mut mima_core::StringTable) {
             || file.contains(".xp3/")
             || file.ends_with(".ks")
             || (file.ends_with(".lsb") && (file.contains(".dat/") || file.contains(".exe/")))
+            || (file.ends_with(".ast")
+                || (file.ends_with(".tbl") && file.contains("list_windows"))
+                || (file.ends_with(".lua") && file.contains("system/")))
             || (file.starts_with("renpy/") && file.ends_with(".rpy"))
     });
 }

@@ -1,6 +1,6 @@
 # Mima
 
-**Mima** is a local game-translation suite for **RPGMaker MV/MZ**, **Ren'Py**, **KiriKiri**, **TyranoScript**, and **LiveMaker 3** games. It pairs a desktop app (`mima`) with an MCP server (`mima-mcp`) so AI clients can inspect projects and run translations too.
+**Mima** is a local game-translation suite for **RPGMaker MV/MZ**, **Ren'Py**, **KiriKiri**, **TyranoScript**, **LiveMaker 3**, and **Artemis Engine** games. It pairs a desktop app (`mima`) with an MCP server (`mima-mcp`) so AI clients can inspect projects and run translations too.
 
 - **Strings** — extract dialogue and UI text, translate it with the active AI provider (local Ollama, OpenCode including cloud models, or Claude via the Anthropic API) using project style/glossary prompts, preserve engine control codes and tags, then apply or undo changes.
 - **Images** — browse game assets, detect baked-in text with a vision model, translate and overlay it, and write changes back to loose files or archives.
@@ -48,6 +48,7 @@ extractor and applier for strings and images:
 | KiriKiri | one or more `.xp3` archives at the game root | `.ks` KAG scripts and image entries inside `.xp3` archives (plus loose `.ks` files) |
 | TyranoScript | `resources/app.asar` (or `app.asar`) containing `data/scenario/*.ks`, or loose `data/scenario/*.ks` | `.ks` scenarios (ASAR or loose), UI `text=`/`jname=` attributes, `[eval]`/`[iscript]` strings, `tyrano/lang.js` engine/UI messages; images under `data/bgimage`, `data/fgimage`, `data/image`; defaults to a `data/others/lang/mima.json` language pack when the engine supports `lang_set` |
 | LiveMaker 3 | root VFF archive (`game.dat`, optional `.001` continuation parts) containing `.lsb` scripts | compiled `.lsb` LiveNovel `TpWord` dialogue, `AddArray` choices, visible caption/button/set-property text; detached `.lpm` menu XML and `.gal` images are left untouched |
+| Artemis Engine | root PF8 archives (`*.pfs`, split continuation parts `*.pfs.000`, `.001`, ...) | `.ast` dialogue/choices/speaker names, `list_windows*.tbl` UI labels/help and visible `system/**/*.lua` messages; label citations, images and audio are left untouched |
 
 Translations are always applied explicitly: each touched file or archive entry
 is backed up first so **Undo** can restore it. The sections below describe how
@@ -355,6 +356,26 @@ Detached `.lpm` preview-menu XML `<Name>` values are script identifiers used by
 the system menu and are intentionally not translated, and `.gal` (GraphicsGale)
 images are not decoded/translated yet. Inline `NAMELABEL` speaker names point
 to image files and stay untouched.
+
+### Artemis Engine
+
+Artemis games keep scripts and assets in PF8 archives named `<game>.pfs`,
+optionally split into independent continuation files `<game>.pfs.000`, `.001`,
+and so on. Mima reads each PF8 directory, decrypts entries with the SHA-1 of
+that directory (the per-file XOR key), and extracts `.ast` dialogue, choices
+and deduplicated speaker names, `system/table/list_windows*.tbl` UI labels and
+help, and visible system messages in `.lua` scripts. Table keys and comparison
+tokens used by game logic are left untouched.
+
+On Apply, script edits are spliced into the original string literals while
+preserving CRLF layout, unreferenced gaps, directory trailers and unrelated
+archive entries. Because changing a script size changes the directory and
+therefore the XOR key, Mima computes the new key and re-encrypts every entry in
+the rewritten archive (streaming untouched entries with the key delta). The
+original archive parts are backed up first, so Undo restores them
+byte-for-byte. Keep the `.pfs` file and all `.pfs.000`/`.001` continuation
+parts together; the original `.iso` is not needed once the game folder has
+been extracted.
 
 ## Projects and per-project settings
 

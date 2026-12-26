@@ -13,3 +13,4 @@ include!("cache/01_keep_tokens_for.rs");
 include!("cache/02_plugin_file.rs");
 include!("cache/03_fresh_tyrano.rs");
 include!("cache/04_fresh_livemaker.rs");
+include!("cache/05_fresh_artemis.rs");

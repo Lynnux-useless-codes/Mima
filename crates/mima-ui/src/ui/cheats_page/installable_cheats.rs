@@ -15,6 +15,7 @@ impl AppState {
                 EngineId::Kirikiri => "KiriKiri has no generic installable cheats yet. Use the Save Editor hop if this folder contains a KSD/KDT save.",
                 EngineId::TyranoScript => "TyranoScript has no generic installable cheats yet. Use the Save Editor hop if this folder contains a Tyrano save.",
                 EngineId::LiveMaker => "LiveMaker has no generic installable cheats yet. Use the Save Editor hop if this folder contains a LiveMaker save.",
+                EngineId::Artemis => "Artemis has no generic installable cheats yet. Use the Save Editor hop if this folder contains an Artemis save.",
                 _ => "Mima didn't recognize an engine with installable cheats in this folder. Games made with RPG Maker MV/MZ or Ren'Py show engine cheats here; the Save Editor still works for supported save files.",
             };
             children.push(

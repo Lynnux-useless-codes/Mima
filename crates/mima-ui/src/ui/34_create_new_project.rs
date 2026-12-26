@@ -17,7 +17,7 @@ impl AppState {
         if engine_id == EngineId::Unsupported {
             self.toast(
                 ToastKind::Error,
-                "No supported game found in that folder (RPG Maker MV/MZ, KiriKiri, Ren'Py, TyranoScript or LiveMaker)",
+                "No supported game found in that folder (RPG Maker MV/MZ, KiriKiri, Ren'Py, TyranoScript, LiveMaker or Artemis)",
                 cx,
             );
             return;

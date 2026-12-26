@@ -11,6 +11,7 @@ pub enum EngineId {
     RenPy,
     TyranoScript,
     LiveMaker,
+    Artemis,
     Unsupported,
 }
 
@@ -23,6 +24,7 @@ impl EngineId {
             EngineId::RenPy => "Ren'Py",
             EngineId::TyranoScript => "TyranoScript",
             EngineId::LiveMaker => "LiveMaker",
+            EngineId::Artemis => "Artemis",
             EngineId::Unsupported => "Unsupported",
         }
     }
@@ -75,6 +77,11 @@ pub fn detect_engine(root: &Path) -> EngineId {
     // (usually game.dat plus 1 GiB continuation parts).
     if crate::livemaker::detect(root) {
         return EngineId::LiveMaker;
+    }
+    // Artemis Engine games store resources in PF8 `.pfs` archives (possibly
+    // split into `.pfs.000`, `.pfs.001`, ... continuation files).
+    if crate::artemis::detect(root) {
+        return EngineId::Artemis;
     }
     // Ren'Py games: `game/` holds loose .rpy/.rpyc scripts or .rpa archives,
     // and the Ren'Py runtime or a script_version marker sits beside it.

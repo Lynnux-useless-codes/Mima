@@ -165,6 +165,7 @@ pub fn default_prompt(engine: crate::adapter::EngineId) -> &'static str {
         EngineId::RenPy => DEFAULT_RENPY_PROMPT,
         EngineId::TyranoScript => DEFAULT_TYRANO_PROMPT,
         EngineId::LiveMaker => DEFAULT_LIVEMAKER_PROMPT,
+        EngineId::Artemis => DEFAULT_ARTEMIS_PROMPT,
         EngineId::Unsupported => DEFAULT_GENERIC_PROMPT,
     }
 }

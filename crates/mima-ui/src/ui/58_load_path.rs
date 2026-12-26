@@ -35,7 +35,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
             eprintln!("[mima] load: engine {:?}", engine);
             if engine == EngineId::Unsupported {
                 return Err(anyhow::anyhow!(
-                    "no supported game found in {} (RPG Maker MV/MZ data/System.json, KiriKiri *.xp3, Ren'Py game/ scripts, TyranoScript resources/app.asar / data/scenario/*.ks, or LiveMaker game.dat VFF)",
+                    "no supported game found in {} (RPG Maker MV/MZ data/System.json, KiriKiri *.xp3, Ren'Py game/ scripts, TyranoScript resources/app.asar / data/scenario/*.ks, LiveMaker game.dat VFF, or Artemis PF8 *.pfs)",
                     path.display()
                 ));
             }
@@ -67,6 +67,8 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                     cache_fresh_tyrano(cache_path, &root, translate_plugins)
                 } else if engine == EngineId::LiveMaker {
                     cache_fresh_livemaker(cache_path, &root, translate_plugins)
+                } else if engine == EngineId::Artemis {
+                    cache_fresh_artemis(cache_path, &root, translate_plugins)
                 } else {
                     cache_fresh(cache_path, &data_dir, translate_plugins)
                 }
@@ -119,6 +121,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                 EngineId::RenPy => extract_renpy(&root),
                 EngineId::TyranoScript => extract_tyrano(&root),
                 EngineId::LiveMaker => extract_livemaker(&root),
+                EngineId::Artemis => extract_artemis(&root),
                 _ => extract_rpgm_opts(
                     &root,
                     ExtractOptions {
@@ -240,6 +243,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                     "Ren'Py" => EngineId::RenPy,
                     "TyranoScript" => EngineId::TyranoScript,
                     "LiveMaker" => EngineId::LiveMaker,
+                    "Artemis" => EngineId::Artemis,
                     _ => EngineId::Unsupported,
                 };
                 state.groups = group_by_file(&table.strings);
