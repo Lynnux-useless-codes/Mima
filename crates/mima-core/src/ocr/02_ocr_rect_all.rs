@@ -46,6 +46,7 @@ fn ocr_rect_all(
                 ai_rotation: r.ai_rotation,
                         wrap: false,
                         font_size: None,
+            alignment: None,
         });
         }
     }

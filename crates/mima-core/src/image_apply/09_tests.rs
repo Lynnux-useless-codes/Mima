@@ -19,6 +19,7 @@ mod tests {
             ai_rotation: None,
             wrap: false,
             font_size: None,
+            alignment: None,
         }
     }
 

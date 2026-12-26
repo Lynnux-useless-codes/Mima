@@ -174,6 +174,8 @@ struct TextStyleEditState {
     wrap: bool,
     /// Manual maximum text size in px; empty = auto-fit.
     font_size: String,
+    /// Horizontal alignment override; None = center.
+    alignment: Option<ImageTextAlign>,
     active_field: usize,
     focus: gpui::FocusHandle,
 }

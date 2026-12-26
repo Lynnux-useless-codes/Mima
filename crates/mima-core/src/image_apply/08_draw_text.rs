@@ -22,6 +22,10 @@ fn draw_text(out: &mut image::RgbaImage, item: &Prepared, font: &LoadedFont) -> 
     let asc = face.ascender();
     let desc = face.descender();
     let rotation = effective_rotation(item.region);
+    let align = item
+        .region
+        .alignment
+        .unwrap_or(ImageTextAlign::Center);
     if item.region.wrap {
         return draw_wrapped_text(
             out, item, &face, translation, rotation, box_w, box_h, units, asc, desc,
@@ -46,9 +50,9 @@ fn draw_text(out: &mut image::RgbaImage, item: &Prepared, font: &LoadedFont) -> 
         };
         let center_x = pad as f32 + box_w / 2.0;
         let center_y = pad as f32 + box_h / 2.0;
-        let Some(path) =
-            build_centered_text_path(&face, &line, scale, asc, desc, center_x, center_y)
-        else {
+        let Some(path) = build_aligned_text_path(
+            &face, &line, scale, asc, desc, center_x, center_y, box_w, align,
+        ) else {
             return false;
         };
         paint_text_path(
@@ -79,8 +83,10 @@ fn draw_text(out: &mut image::RgbaImage, item: &Prepared, font: &LoadedFont) -> 
     let avail_h = box_h + 4.0;
     let rotate_transform = tiny_skia::Transform::from_rotate(rotation);
     let build_rotated = |scale: f32| -> Option<tiny_skia::Path> {
-        build_centered_text_path(&face, &line, scale, asc, desc, 0.0, 0.0)?
-            .transform(rotate_transform)
+        build_aligned_text_path(
+            &face, &line, scale, asc, desc, 0.0, 0.0, box_w, align,
+        )?
+        .transform(rotate_transform)
     };
     let Some(mut path) = build_rotated(scale) else {
         return false;

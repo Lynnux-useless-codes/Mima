@@ -1,3 +1,12 @@
+/// Horizontal text alignment inside the detected text box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageTextAlign {
+    Left,
+    Center,
+    Right,
+}
+
 /// One detected piece of text and its bounding box, normalized to 0..1000
 /// relative to the image width/height.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -34,6 +43,9 @@ pub struct ImageTextRegion {
     /// Optional manual text size in pixels; None = auto-fit to the box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_size: Option<f32>,
+    /// Optional horizontal alignment override; None = center.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment: Option<ImageTextAlign>,
 }
 
 fn is_false(value: &bool) -> bool {

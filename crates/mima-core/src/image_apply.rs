@@ -3,7 +3,7 @@
 //! asset so the existing Undo/Restore flow can put it back byte-for-byte.
 
 use crate::images::{self, ImageRecord};
-use crate::ocr::ImageTextRegion;
+use crate::ocr::{ImageTextAlign, ImageTextRegion};
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;

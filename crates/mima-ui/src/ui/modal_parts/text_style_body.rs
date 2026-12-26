@@ -8,6 +8,7 @@ impl AppState {
         rotation_input: gpui::Stateful<gpui::Div>,
         font_size_input: gpui::Stateful<gpui::Div>,
         wrap_enabled: bool,
+        alignment: Option<ImageTextAlign>,
         ai_fill: Option<String>,
         ai_outline: Option<String>,
         ai_rotation: Option<f32>,
@@ -34,6 +35,74 @@ impl AppState {
                     )
                     .child(fonts_row),
             )
+            .child({
+                let active_align = alignment.unwrap_or(ImageTextAlign::Center);
+                let mut row = gpui::div().flex().items_center().gap_1();
+                for (idx, (label, value)) in [
+                    ("Left", ImageTextAlign::Left),
+                    ("Center", ImageTextAlign::Center),
+                    ("Right", ImageTextAlign::Right),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let active = active_align == value;
+                    row = row.child(
+                        gpui::div()
+                            .id(("text-style-align", idx))
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .justify_center()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(if active {
+                                rgb(accent())
+                            } else {
+                                rgb(border())
+                            })
+                            .bg(if active {
+                                rgb(accent())
+                            } else {
+                                rgb(surface_alt())
+                            })
+                            .text_xs()
+                            .font_weight(if active {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                rgb(cta_text())
+                            } else {
+                                rgb(text_primary())
+                            })
+                            .hover(|s| s.bg(rgb(border())))
+                            .on_click(cx.listener(
+                                move |state: &mut Self, _ev: &gpui::ClickEvent, w, cx| {
+                                    if let Some(draft) = state.text_style_edit.as_mut() {
+                                        draft.alignment = Some(value);
+                                        draft.focus.focus(w);
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .child(label),
+                    );
+                }
+                gpui::div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        gpui::div()
+                            .text_sm()
+                            .text_color(rgb(text_secondary()))
+                            .child("Alignment"),
+                    )
+                    .child(row)
+            })
             .child(
                 gpui::div()
                     .flex()

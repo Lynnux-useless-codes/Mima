@@ -80,6 +80,7 @@ mod tests {
             ai_rotation: None,
                     wrap: false,
                     font_size: None,
+            alignment: None,
         };
         let mut regions = vec![
             mk("オークの", 395.0, 218.0, 604.0, 337.0),
@@ -134,6 +135,7 @@ mod tests {
             ai_rotation: None,
                     wrap: false,
                     font_size: None,
+            alignment: None,
         }];
         let refined = pixel_refine(&img, regions.remove(0));
         assert_eq!(refined.pixel_rect(200, 100), (80, 40, 131, 56));
@@ -163,6 +165,7 @@ mod tests {
             ai_rotation: None,
                     wrap: false,
                     font_size: None,
+            alignment: None,
         }];
         let refined = pixel_refine(&img, regions.remove(0));
         assert_eq!(refined.pixel_rect(200, 100), (50, 20, 101, 36));
@@ -187,6 +190,7 @@ mod tests {
             ai_rotation: None,
                     wrap: false,
                     font_size: None,
+            alignment: None,
         };
         let mut regions = vec![original.clone()];
         let refined = pixel_refine(&img, regions.remove(0));
@@ -220,6 +224,7 @@ mod tests {
             ai_rotation: None,
                     wrap: false,
                     font_size: None,
+            alignment: None,
         };
         let matched = match_line_box(200, 100, &region, &lines).unwrap();
         assert_eq!(matched, (60, 30, 140, 44));
@@ -254,6 +259,7 @@ mod tests {
             ai_rotation: None,
                     wrap: false,
                     font_size: None,
+            alignment: None,
         };
         let outside = ImageTextRegion {
             text: "y".into(),
@@ -271,6 +277,7 @@ mod tests {
             ai_rotation: None,
                     wrap: false,
                     font_size: None,
+            alignment: None,
         };
         assert!(region_covered_by_mask(&inside, &mask));
         assert!(!region_covered_by_mask(&outside, &mask));

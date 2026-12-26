@@ -230,6 +230,7 @@ mod tests {
                     ai_rotation: Some(-8.0),
                             wrap: false,
                             font_size: None,
+            alignment: Some(crate::ocr::ImageTextAlign::Right),
         }],
             },
         ];
@@ -258,6 +259,10 @@ mod tests {
         assert_eq!(loaded[0].texts[0].ai_outline_color.as_deref(), Some("#222222"));
         assert_eq!(loaded[0].texts[0].rotation, Some(12.5));
         assert_eq!(loaded[0].texts[0].ai_rotation, Some(-8.0));
+        assert_eq!(
+            loaded[0].texts[0].alignment,
+            Some(crate::ocr::ImageTextAlign::Right)
+        );
         assert_eq!(loaded[0].exclude[0].x1, 3.0);
         assert_eq!(loaded[1].include[0].y1, 40.0);
 

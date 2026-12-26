@@ -13,6 +13,7 @@ impl AppState {
             rotation_auto,
             wrap_enabled,
             font_size,
+            alignment,
             active_field,
             focus,
             focused,
@@ -27,6 +28,7 @@ impl AppState {
                 draft.rotation_auto,
                 draft.wrap,
                 draft.font_size.clone(),
+                draft.alignment,
                 draft.active_field,
                 draft.focus.clone(),
                 draft.focus.is_focused(&*w),
@@ -171,6 +173,7 @@ impl AppState {
             rotation_input,
             font_size_input,
             wrap_enabled,
+            alignment,
             ai_fill,
             ai_outline,
             ai_rotation,
@@ -206,6 +209,7 @@ impl AppState {
                                         );
                                         draft.wrap = false;
                                         draft.font_size.clear();
+                                        draft.alignment = None;
                                         draft.focus.focus(w);
                                     }
                                     cx.notify();

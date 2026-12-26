@@ -286,6 +286,9 @@ impl AppState {
                                     if old_region.rotation.is_some() {
                                         region.rotation = old_region.rotation;
                                     }
+                                    if old_region.alignment.is_some() {
+                                        region.alignment = old_region.alignment;
+                                    }
                                     if region.ai_fill_color.is_none() {
                                         region.ai_fill_color =
                                             old_region.ai_fill_color.clone();

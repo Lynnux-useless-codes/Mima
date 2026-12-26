@@ -245,7 +245,7 @@ pub fn effective_rotation(region: &ImageTextRegion) -> f32 {
     }
 }
 
-fn build_centered_text_path(
+fn build_aligned_text_path(
     face: &FontFace,
     line: &str,
     scale: f32,
@@ -253,10 +253,17 @@ fn build_centered_text_path(
     desc: f32,
     center_x: f32,
     center_y: f32,
+    box_w: f32,
+    align: ImageTextAlign,
 ) -> Option<tiny_skia::Path> {
     let width = measure_text(face, line, scale);
     let baseline_y = center_y + (asc + desc) * scale * 0.5;
-    let mut pen_x = center_x - width / 2.0;
+    let start_x = match align {
+        ImageTextAlign::Left => center_x - box_w / 2.0,
+        ImageTextAlign::Right => center_x + box_w / 2.0 - width,
+        ImageTextAlign::Center => center_x - width / 2.0,
+    };
+    let mut pen_x = start_x;
     let mut path_builder = tiny_skia::PathBuilder::new();
     for ch in line.chars() {
         let glyph = face

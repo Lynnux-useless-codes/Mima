@@ -112,6 +112,7 @@ pub fn parse_ocr_answer(
             ai_rotation,
                     wrap: false,
                     font_size: None,
+            alignment: None,
         });
     }
     regions.sort_by(|a, b| {

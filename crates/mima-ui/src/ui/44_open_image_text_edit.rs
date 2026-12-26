@@ -112,6 +112,7 @@ impl AppState {
             rotation_auto: region.rotation.is_none(),
             wrap: region.wrap,
             font_size: region.font_size.map(format_font_size_px).unwrap_or_default(),
+            alignment: region.alignment,
             active_field: 0,
             focus,
         });
@@ -217,6 +218,7 @@ impl AppState {
                 };
                 region.wrap = draft.wrap;
                 region.font_size = font_size;
+                region.alignment = draft.alignment;
                 updated = true;
             }
         }

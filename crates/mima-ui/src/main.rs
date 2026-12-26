@@ -9,7 +9,7 @@ use gpui::{
 };
 use mima_core::glossary::{load_glossary, relevant_entries, save_glossary, Glossary, GlossaryEntry};
 use mima_core::images::{ImageAsset, ImageMaskRegion, ImagePreviewInfo, ImageRecord};
-use mima_core::ocr::{region_covered_by_mask, ImageTextRegion};
+use mima_core::ocr::{region_covered_by_mask, ImageTextAlign, ImageTextRegion};
 use mima_core::{
     cache_fresh, cache_fresh_artemis, cache_fresh_kirikiri, cache_fresh_livemaker,
     cache_fresh_renpy, cache_fresh_tyrano, cache_key, detect_engine, extract_artemis,

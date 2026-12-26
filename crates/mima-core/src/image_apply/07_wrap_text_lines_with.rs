@@ -153,7 +153,7 @@ fn wrapped_layout_metrics(
     (lines, widest, total_h)
 }
 
-fn build_centered_lines_path(
+fn build_aligned_lines_path(
     face: &FontFace,
     lines: &[String],
     scale: f32,
@@ -162,6 +162,8 @@ fn build_centered_lines_path(
     center_x: f32,
     center_y: f32,
     line_step: f32,
+    box_w: f32,
+    align: ImageTextAlign,
 ) -> Option<tiny_skia::Path> {
     let line_height = (asc - desc).max(1.0) * scale;
     let total_h =
@@ -173,7 +175,11 @@ fn build_centered_lines_path(
     for (line_index, line) in lines.iter().enumerate() {
         let baseline_y = first_baseline + line_index as f32 * line_step;
         let width = measure_text(face, line, scale);
-        let mut pen_x = center_x - width / 2.0;
+        let mut pen_x = match align {
+            ImageTextAlign::Left => center_x - box_w / 2.0,
+            ImageTextAlign::Right => center_x + box_w / 2.0 - width,
+            ImageTextAlign::Center => center_x - width / 2.0,
+        };
         for ch in line.chars() {
             let glyph = face
                 .glyph_index(ch)
@@ -217,6 +223,10 @@ fn draw_wrapped_text(
     let (x0, y0, _, _) = item.rect;
     let avail_w = box_w + 4.0;
     let avail_h = box_h + 4.0;
+    let align = item
+        .region
+        .alignment
+        .unwrap_or(ImageTextAlign::Center);
 
     if rotation.abs() < 0.01 {
         let upper = manual_font_px(item, (box_h * 1.25).max(6.0));
@@ -234,8 +244,8 @@ fn draw_wrapped_text(
         };
         let center_x = pad as f32 + box_w / 2.0;
         let center_y = pad as f32 + box_h / 2.0;
-        let Some(path) = build_centered_lines_path(
-            face, &lines, scale, asc, desc, center_x, center_y, line_step,
+        let Some(path) = build_aligned_lines_path(
+            face, &lines, scale, asc, desc, center_x, center_y, line_step, box_w, align,
         ) else {
             return false;
         };
@@ -267,8 +277,8 @@ fn draw_wrapped_text(
         let scale = font_px / units;
         let lines = wrap_lines_for_face(face, translation, scale, avail_w);
         let line_step = (asc - desc).max(1.0) * scale * 1.06;
-        let Some(base_path) = build_centered_lines_path(
-            face, &lines, scale, asc, desc, 0.0, 0.0, line_step,
+        let Some(base_path) = build_aligned_lines_path(
+            face, &lines, scale, asc, desc, 0.0, 0.0, line_step, box_w, align,
         ) else {
             break;
         };
