@@ -152,6 +152,13 @@ All translation item builders must pass these fields:
 
 ### 3. Per-project character / pronoun notes
 
+**Partially implemented:** glossary entries now have optional `gender`,
+`relations` (also accepts singular `relation` string or array), and `note`
+fields, with an Add/Edit modal in the Glossary view. `prompt_line()` renders
+metadata for the model and metadata-bearing entries are included even when the
+name is not in the current string batch. A free-form project-level notes field
+is still a possible future addition.
+
 Add a free-form "Story / Character notes" field in Project Settings →
 Translation, stored in the project entry (serde default so old projects load),
 and exposed through MCP project tools.
@@ -171,7 +178,9 @@ Nice follow-up: list names detected as speakers (Artemis already extracts a
 deduplicated speaker list) with optional gender/pronoun fields so users can fill
 them in once.
 
-Could also extend `GlossaryEntry` with optional metadata fields:
+Could also extend `GlossaryEntry` with optional metadata fields
+(implemented as optional `gender`, `relations`, and `note`; the prompt renders
+them in parentheses after `source → target`):
 
 ```rust
 pub struct GlossaryEntry {
@@ -246,8 +255,10 @@ Goal: keep character voices, names, and pronouns consistent across long games.
 
 ### Phase 1 — quick win
 
-- [ ] Add pronoun/perspective rules to all default prompts.
-- [ ] Add prompt override migration/appended core rules.
+- [x] Add pronoun/perspective rules to all default prompts.
+- [x] Add prompt override migration/appended core rules.
+- [x] Glossary metadata (`gender`, `relations`, `note`) + editor UI and prompt
+      formatting (implemented as part of character grounding).
 - [ ] Add optional `speaker`, `before`, `after` to `TranslateItem` and request
       JSON.
 - [ ] Populate neighbors from string table order in UI/MCP item builders.

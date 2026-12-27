@@ -141,6 +141,7 @@ impl AppState {
             text_file_apply_busy: false,
             text_file_error: None,
             area_rename: None,
+            glossary_edit: None,
             image_text_edit: None,
             text_style_edit: None,
             rotation_slider_dragging: false,

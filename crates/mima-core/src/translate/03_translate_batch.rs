@@ -26,10 +26,13 @@ fn glossary_block_from(entries: &[&crate::glossary::GlossaryEntry]) -> String {
         return String::new();
     }
     let mut block = String::from(
-        "\nGlossary — these terms are project-approved. Whenever a source term appears, use its target exactly as given:\n",
+        "\nGlossary — these terms are project-approved. Whenever a source term appears, use its target exactly as given. Character metadata in parentheses (gender, relations, note) is authoritative for pronouns and relationships:\n",
     );
     for entry in entries.iter().take(200) {
-        block.push_str(&format!("- {} → {}\n", entry.source, entry.target));
+        if entry.source.trim().is_empty() || entry.target.trim().is_empty() {
+            continue;
+        }
+        block.push_str(&entry.prompt_line());
     }
     block
 }

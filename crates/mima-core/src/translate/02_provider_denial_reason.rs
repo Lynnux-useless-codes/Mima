@@ -43,8 +43,11 @@ fn short_preview(text: &str, max_chars: usize) -> String {
 fn system_for_chunk(opts: &TranslateOptions, chunk: &[TranslateItem]) -> String {
     let mut relevant: Vec<&crate::glossary::GlossaryEntry> = Vec::new();
     for entry in opts.glossary {
-        if !entry.source.is_empty()
-            && chunk
+        if entry.source.trim().is_empty() || entry.target.trim().is_empty() {
+            continue;
+        }
+        if entry.has_metadata()
+            || chunk
                 .iter()
                 .any(|i| i.text.contains(entry.source.as_str()))
         {

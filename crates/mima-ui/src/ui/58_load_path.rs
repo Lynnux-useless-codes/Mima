@@ -302,6 +302,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                 state.text_file_apply_busy = false;
                 state.text_file_error = None;
                 state.area_rename = None;
+                state.glossary_edit = None;
                 state.image_text_edit = None;
                 state.text_style_edit = None;
                 state.rotation_slider_dragging = false;

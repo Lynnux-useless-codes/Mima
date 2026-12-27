@@ -56,6 +56,23 @@ impl AppState {
                 .with_priority(100),
             );
         }
+        if let Some((backdrop, panel)) = self.render_glossary_edit_modal(w, cx) {
+            root = root.child(
+                gpui::deferred(
+                    gpui::div()
+                        .id("modal-layer")
+                        .occlude()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .w_full()
+                        .h_full()
+                        .child(backdrop)
+                        .child(panel),
+                )
+                .with_priority(100),
+            );
+        }
         if let Some((backdrop, panel)) = self.render_image_text_edit_modal(w, cx) {
             root = root.child(
                 gpui::deferred(

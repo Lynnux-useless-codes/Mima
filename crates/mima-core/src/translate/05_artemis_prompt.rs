@@ -11,5 +11,6 @@ Rules:
 - If an item has "fix", your previous translation of it had that problem: correct it.
 - Answer with JSON only: {"t": {"<id>": "<translation>", ...}} with every id from the input.
 
+{{PRONOUN_RULES}}
 {{INSTRUCTION}}
 {{GLOSSARY}}"#;

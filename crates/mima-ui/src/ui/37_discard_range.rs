@@ -106,6 +106,7 @@ impl AppState {
             None => self.glossary.entries.push(GlossaryEntry {
                 source: source.clone(),
                 target: target.clone(),
+                ..Default::default()
             }),
         }
         if let Some(id) = self.current_project_id() {

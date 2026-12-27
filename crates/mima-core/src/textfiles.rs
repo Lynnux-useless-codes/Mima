@@ -195,13 +195,16 @@ Rules:\n\
     if !instruction.trim().is_empty() {
         prompt.push_str(&format!("Additional instruction: {}\n", instruction.trim()));
     }
+    prompt.push_str("\n\n");
+    prompt.push_str(crate::translate::CORE_PRONOUN_RULES);
+    prompt.push('\n');
     if !glossary.is_empty() {
         prompt.push_str(
-            "\nGlossary — use these target terms exactly when their source appears:\n",
+            "\nGlossary — use these target terms exactly when their source appears. Character metadata in parentheses (gender, relations, note) is authoritative:\n",
         );
         for entry in glossary.iter().take(200) {
             if !entry.source.is_empty() && !entry.target.is_empty() {
-                prompt.push_str(&format!("- {} → {}\n", entry.source, entry.target));
+                prompt.push_str(&entry.prompt_line());
             }
         }
     }

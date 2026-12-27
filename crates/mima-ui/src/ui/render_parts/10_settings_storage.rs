@@ -160,7 +160,7 @@ impl AppState {
                     .min_w_0()
                     .text_sm()
                     .text_color(rgb(text_faint()))
-                    .child("Edit prompts/rpgmaker.txt to customize the AI instructions.\nTokens: {{SOURCE_LANG}}, {{TARGET_LANG}}, {{INSTRUCTION}}, {{GLOSSARY}}."),
+                    .child("Edit prompts/rpgmaker.txt to customize the AI instructions.\nTokens: {{SOURCE_LANG}}, {{TARGET_LANG}}, {{PRONOUN_RULES}}, {{INSTRUCTION}}, {{GLOSSARY}}."),
             )
             .child(
                 gpui::div()

@@ -80,7 +80,18 @@ Key points:
 - Default prompts in `translate.rs`: RPG Maker, KiriKiri, Ren'Py, TyranoScript,
   LiveMaker, Artemis, generic and image-text. Prompt overrides live in `~/.config/Mima/prompts/`; user edits
   win. Preserve placeholders `{{SOURCE_LANG}}`, `{{TARGET_LANG}}`,
-  `{{INSTRUCTION}}`, `{{GLOSSARY}}`.
+  `{{PRONOUN_RULES}}`, `{{INSTRUCTION}}`, `{{GLOSSARY}}`.
+- `CORE_PRONOUN_RULES` in `translate/06_pronoun_rules.rs` is substituted for
+  `{{PRONOUN_RULES}}` and automatically appended to older prompt overrides that
+  do not contain that placeholder (unless they already include a
+  `Pronouns and perspective:` block). It prevents speaker/addressee swaps
+  (`you` ↔ `I`), invented genders (`he`/`she`), and perspective drift.
+- `GlossaryEntry` supports optional `gender`, `relations` (array, or a
+  comma-separated string via `relation` alias), and `note` fields, editable in
+  the Glossary view. Metadata-bearing entries are included in relevant prompt
+  batches even when the name is not in the current text; `prompt_line()` renders
+  them as `- source → target (gender: …; relations: …; note: …)`. Plain
+  XLibrary-style `source`/`target` entries remain compatible.
 - `guard.rs` enforces keep tokens/control codes/placeholders/tags/whitespace
   and performs safe repairs; problems are stored per string. Don't weaken guard
   rules to make tests pass.

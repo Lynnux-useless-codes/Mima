@@ -7,11 +7,27 @@
 
 use std::path::Path;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct GlossaryEntry {
     pub source: String,
     pub target: String,
+    /// Character gender/pronouns note, e.g. "female", "male", "she/her".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gender: Option<String>,
+    /// Character relations/roles, e.g. ["mother", "main character"].
+    #[serde(
+        default,
+        alias = "relation",
+        deserialize_with = "deserialize_relations",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub relations: Vec<String>,
+    /// Free-form note shown to the translation model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
+
+include!("glossary/01_metadata.rs");
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Glossary {
@@ -79,7 +95,8 @@ pub fn relevant_entries<'a>(
         .filter(|e| {
             !e.source.is_empty()
                 && !e.target.is_empty()
-                && texts.iter().any(|t| t.contains(e.source.as_str()))
+                && (e.has_metadata()
+                    || texts.iter().any(|t| t.contains(e.source.as_str())))
         })
         .collect()
 }
@@ -220,10 +237,12 @@ mod tests {
                 GlossaryEntry {
                     source: "田中さん".into(),
                     target: "Mr. Tanaka".into(),
+                    ..Default::default()
                 },
                 GlossaryEntry {
                     source: "佐藤さん".into(),
                     target: "Mr. Sato".into(),
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -246,10 +265,12 @@ mod tests {
                 GlossaryEntry {
                     source: "田中さん".into(),
                     target: "Mr. Tanaka".into(),
+                    ..Default::default()
                 },
                 GlossaryEntry {
                     source: "佐藤さん".into(),
                     target: "Mr. Sato".into(),
+                    ..Default::default()
                 },
             ],
             ..Default::default()
@@ -264,11 +285,48 @@ mod tests {
     }
 
     #[test]
+    fn metadata_roundtrips_and_formats_prompt_lines() {
+        let json = r#"{
+            "format": "mima-glossary",
+            "entries": [
+                {"source": "絢音", "target": "Ayane", "gender": "female", "relation": "love interest, main heroine", "note": "speaks softly"},
+                {"source": "祐亮", "target": "Yusuke", "gender": "male", "relations": ["teacher", "narrator"]}
+            ]
+        }"#;
+        let glossary: Glossary = serde_json::from_str(json).unwrap();
+        assert_eq!(glossary.entries[0].relations, vec!["love interest", "main heroine"]);
+        assert_eq!(glossary.entries[1].relations, vec!["teacher", "narrator"]);
+        assert_eq!(
+            glossary.entries[0].prompt_line(),
+            "- 絢音 → Ayane (gender: female; relations: love interest, main heroine; note: speaks softly)\n"
+        );
+        assert_eq!(
+            glossary.entries[1].metadata_summary(),
+            "gender: male; relations: teacher, narrator"
+        );
+        let back = serde_json::to_string(&glossary).unwrap();
+        assert!(back.contains("\"relations\":[\"teacher\",\"narrator\"]"));
+        // Plain source→target entries serialize without metadata fields.
+        let plain = GlossaryEntry {
+            source: "部屋".into(),
+            target: "Room".into(),
+            ..Default::default()
+        };
+        assert!(!plain.has_metadata());
+        assert!(!serde_json::to_string(&plain).unwrap().contains("gender"));
+        // Metadata entries stay visible even when their name is not in this batch.
+        let g = Glossary { entries: glossary.entries.clone(), ..Default::default() };
+        let rel = relevant_entries(&g, &["unrelated line"]);
+        assert_eq!(rel.len(), 2);
+    }
+
+    #[test]
     fn sync_unwraps_bracketed_name_edits() {
         let mut glossary = Glossary {
             entries: vec![GlossaryEntry {
                 source: "田中さん".into(),
                 target: "Mr. Tanaka".into(),
+                ..Default::default()
             }],
             ..Default::default()
         };

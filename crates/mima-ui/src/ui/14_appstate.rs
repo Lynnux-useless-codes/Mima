@@ -155,6 +155,7 @@ struct AppState {
     text_file_apply_busy: bool,
     text_file_error: Option<String>,
     area_rename: Option<AreaRenameState>,
+    glossary_edit: Option<GlossaryEditState>,
     image_text_edit: Option<ImageTextEditState>,
     text_style_edit: Option<TextStyleEditState>,
     rotation_slider_dragging: bool,

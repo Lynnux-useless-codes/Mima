@@ -229,6 +229,7 @@ impl AppState {
         self.image_ai_preview_path = None;
         self.image_apply_busy = None;
         self.area_rename = None;
+        self.glossary_edit = None;
         self.image_text_edit = None;
         self.text_style_edit = None;
         self.rotation_slider_dragging = false;

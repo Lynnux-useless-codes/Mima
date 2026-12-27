@@ -54,6 +54,25 @@ impl AppState {
                 )
                 .child(
                     gpui::div()
+                        .id("glossary-add-btn")
+                        .mr_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(cta_text()))
+                        .bg(rgb(cta()))
+                        .hover(|s| s.bg(rgb(cta_hover())))
+                        .on_click(cx.listener(
+                            |state: &mut Self, _ev: &gpui::ClickEvent, w, cx| {
+                                state.open_glossary_edit(None, w, cx);
+                            },
+                        ))
+                        .child("＋ Add term"),
+                )
+                .child(
+                    gpui::div()
                         .id("glossary-import-btn")
                         .px_3()
                         .py_2()
@@ -113,7 +132,7 @@ impl AppState {
                             .text_sm()
                             .text_color(rgb(text_faint()))
                             .child("Import a glossary.json (for example from an XLibrary pack), \
-                                    or edit glossary.json in the project folder."),
+                                    click Add term, or edit glossary.json in the project folder."),
                     ),
             );
         } else {
@@ -141,25 +160,42 @@ impl AppState {
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(rgb(text_faint()))
                             .child("Target"),
-                    ),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex_1()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(text_faint()))
+                            .child("Character info"),
+                    )
+                    .child(gpui::div().w_6()),
             );
 
             let entries = std::sync::Arc::new(self.glossary.entries.clone());
+            let weak = cx.entity().downgrade();
             card = card.child(
                 gpui::uniform_list(
                     "glossary-list",
                     entries.len(),
-                    move |range, _w, cx: &mut App| {
+                    move |range, _w, _cx: &mut App| {
                         let entries = entries.clone();
-                        let _ = cx;
+                        let weak = weak.clone();
                         range
                             .map(|i| {
                                 let e = &entries[i];
+                                let meta = e.metadata_summary();
+                                let meta_text = if meta.is_empty() {
+                                    "—".to_string()
+                                } else {
+                                    meta
+                                };
+                                let click_weak = weak.clone();
                                 gpui::div()
                                     .id(("gl", i))
                                     .flex()
                                     .items_center()
-                                    .h(px(32.))
+                                    .h(px(36.))
                                     .w_full()
                                     .min_w_0()
                                     .overflow_hidden()
@@ -167,7 +203,21 @@ impl AppState {
                                     .gap_4()
                                     .border_b_1()
                                     .border_color(rgb(border_soft()))
+                                    .cursor_pointer()
                                     .hover(|s| s.bg(rgb(surface_alt())))
+                                    .on_click(
+                                        move |_ev: &gpui::ClickEvent,
+                                              w: &mut gpui::Window,
+                                              cx: &mut gpui::App| {
+                                            let _ = click_weak.update(
+                                                cx,
+                                                |state: &mut AppState,
+                                                 cx: &mut gpui::Context<AppState>| {
+                                                    state.open_glossary_edit(Some(i), w, cx);
+                                                },
+                                            );
+                                        },
+                                    )
                                     .child(
                                         gpui::div()
                                             .flex_1()
@@ -194,6 +244,23 @@ impl AppState {
                                             .cjk_font_for(&e.target)
                                             .text_color(rgb(text_primary()))
                                             .child(e.target.clone()),
+                                    )
+                                    .child(
+                                        gpui::div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .cjk_font_for(&meta_text)
+                                            .text_color(rgb(text_faint()))
+                                            .child(meta_text),
+                                    )
+                                    .child(
+                                        gpui::div()
+                                            .w_6()
+                                            .text_sm()
+                                            .text_color(rgb(text_faint()))
+                                            .child("✎"),
                                     )
                             })
                             .collect()
