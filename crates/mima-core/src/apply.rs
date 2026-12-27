@@ -25,4 +25,5 @@ mod tests {
     include!("apply/tests/02_apply_then_undo_restores_originals.rs");
     include!("apply/tests/03_multiple_wrapped_messages_shift_choices_once.rs");
     include!("apply/tests/04_undo_cleanup_tests.rs");
+    include!("apply/tests/05_troops.rs");
 }

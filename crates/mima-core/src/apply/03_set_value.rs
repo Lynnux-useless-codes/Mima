@@ -71,8 +71,6 @@ fn set_value(
         let Ok(id) = parts.first().copied().unwrap_or("").parse::<u64>() else {
             return false;
         };
-        let is_common = json.is_array();
-
         if parts.len() == 2 {
             let Some(index) = name_pop_index(parts[1]) else {
                 return false;
@@ -98,7 +96,7 @@ fn set_value(
             let Some(ev) = find_event(json, id) else {
                 return false;
             };
-            let Some(list) = event_list(ev, is_common, parts[1]) else {
+            let Some(list) = event_list(ev, parts[1]) else {
                 return false;
             };
             let Some(Value::String(annotation)) = list
@@ -119,7 +117,7 @@ fn set_value(
         let Some(ev) = find_event(json, id) else {
             return false;
         };
-        let Some(list) = event_list(ev, is_common, parts[1]) else {
+        let Some(list) = event_list(ev, parts[1]) else {
             return false;
         };
         return set_command(list, command, text, layout);
@@ -224,10 +222,10 @@ fn find_event(json: &mut Value, id: u64) -> Option<&mut Value> {
         .find(|e| e.get("id").and_then(|v| v.as_u64()) == Some(id))
 }
 
-/// Command list of an event: the page list for maps, the event list for
-/// CommonEvents (where the `p0` part is ignored).
-fn event_list<'a>(ev: &'a mut Value, is_common: bool, page: &str) -> Option<&'a mut Vec<Value>> {
-    if is_common {
+/// Command list of an event: the top-level list for CommonEvents (where the
+/// `p0` part is ignored), or the selected page list for maps and Troops.
+fn event_list<'a>(ev: &'a mut Value, page: &str) -> Option<&'a mut Vec<Value>> {
+    if ev.get("list").is_some() {
         return ev.get_mut("list")?.as_array_mut();
     }
     let page = page.strip_prefix('p')?.parse::<usize>().ok()?;
@@ -238,28 +236,43 @@ fn event_list<'a>(ev: &'a mut Value, is_common: bool, page: &str) -> Option<&'a 
         .as_array_mut()
 }
 
-/// Original command lists are needed before any dialog lines are inserted.
-fn event_list_ref<'a>(json: &'a Value, event_id: u64, page: usize) -> Option<&'a [Value]> {
-    if json.is_array() {
-        json.as_array()?
-            .iter()
-            .find(|ev| ev.get("id").and_then(Value::as_u64) == Some(event_id))
-            .and_then(|ev| ev.get("list")?.as_array())
-            .map(Vec::as_slice)
+fn find_event_ref<'a>(json: &'a Value, event_id: u64) -> Option<&'a Value> {
+    let events = if let Some(array) = json.as_array() {
+        array
     } else {
-        json.get("events")?
-            .as_array()?
-            .iter()
-            .find(|ev| ev.get("id").and_then(Value::as_u64) == Some(event_id))
-            .and_then(|ev| {
-                ev.get("pages")?
-                    .as_array()?
-                    .get(page)?
-                    .get("list")?
-                    .as_array()
-            })
-            .map(Vec::as_slice)
+        json.get("events")?.as_array()?
+    };
+    events
+        .iter()
+        .find(|ev| ev.get("id").and_then(Value::as_u64) == Some(event_id))
+}
+
+fn find_event_ref_mut<'a>(json: &'a mut Value, event_id: u64) -> Option<&'a mut Value> {
+    let events = if json.is_array() {
+        json.as_array_mut()?
+    } else {
+        json.get_mut("events")?.as_array_mut()?
+    };
+    events
+        .iter_mut()
+        .find(|ev| ev.get("id").and_then(Value::as_u64) == Some(event_id))
+}
+
+/// Original command lists are needed before any dialog lines are inserted.
+/// Handles maps (`events[].pages[].list`), CommonEvents (`[].list`) and
+/// Troops (`[].pages[].list`).
+fn event_list_ref<'a>(json: &'a Value, event_id: u64, page: usize) -> Option<&'a [Value]> {
+    let event = find_event_ref(json, event_id)?;
+    if let Some(list) = event.get("list") {
+        return list.as_array().map(Vec::as_slice);
     }
+    event
+        .get("pages")?
+        .as_array()?
+        .get(page)?
+        .get("list")?
+        .as_array()
+        .map(Vec::as_slice)
 }
 
 fn event_list_mut<'a>(
@@ -267,25 +280,16 @@ fn event_list_mut<'a>(
     event_id: u64,
     page: usize,
 ) -> Option<&'a mut Vec<Value>> {
-    if json.is_array() {
-        let event = json
-            .as_array_mut()?
-            .iter_mut()
-            .find(|ev| ev.get("id").and_then(Value::as_u64) == Some(event_id))?;
-        event.get_mut("list")?.as_array_mut()
-    } else {
-        let event = json
-            .get_mut("events")?
-            .as_array_mut()?
-            .iter_mut()
-            .find(|ev| ev.get("id").and_then(Value::as_u64) == Some(event_id))?;
-        event
-            .get_mut("pages")?
-            .as_array_mut()?
-            .get_mut(page)?
-            .get_mut("list")?
-            .as_array_mut()
+    let event = find_event_ref_mut(json, event_id)?;
+    if event.get("list").is_some() {
+        return event.get_mut("list")?.as_array_mut();
     }
+    event
+        .get_mut("pages")?
+        .as_array_mut()?
+        .get_mut(page)?
+        .get_mut("list")?
+        .as_array_mut()
 }
 
 /// Original source text by cache key. Used to recover command indices after
