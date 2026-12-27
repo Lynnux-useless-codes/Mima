@@ -227,6 +227,7 @@ mod tests {
             origin,
             keep: Vec::new(),
             problems: Vec::new(),
+            speaker: None,
         }
     }
 

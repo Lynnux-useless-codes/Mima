@@ -122,6 +122,7 @@ fn push_tyrano_string(
     seen: &mut HashSet<String>,
     key: String,
     source: String,
+    speaker: Option<String>,
 ) {
     if source.trim().is_empty() || source.len() < 2 || !seen.insert(key.clone()) {
         return;
@@ -134,6 +135,7 @@ fn push_tyrano_string(
         origin: Origin::None,
         keep,
         problems: Vec::new(),
+        speaker,
     });
 }
 
@@ -165,6 +167,7 @@ fn extract_tyrano_ks(
     seen: &mut HashSet<String>,
 ) {
     let mut in_script = false;
+    let mut pending_speaker: Option<String> = None;
     let marker = text
         .split('\n')
         .position(|l| is_mima_lang_set_line(l.strip_suffix('\r').unwrap_or(l)));
@@ -178,6 +181,7 @@ fn extract_tyrano_ks(
         if !in_script {
             if crate::kirikiri::is_script_boundary(trimmed, "iscript") {
                 in_script = true;
+                pending_speaker = None;
                 continue;
             }
         } else {
@@ -188,10 +192,16 @@ fn extract_tyrano_ks(
             extract_tyrano_js_line(label, line_idx, line, out, seen);
             continue;
         }
+        if trimmed.starts_with('#') {
+            let name = trimmed.trim_start_matches('#').trim();
+            if !name.is_empty() && !name.starts_with('[') && !name.starts_with("//") {
+                pending_speaker = Some(name.to_string());
+            }
+            continue;
+        }
         if trimmed.is_empty()
             || trimmed.starts_with(';')
             || trimmed.starts_with('*')
-            || trimmed.starts_with('#')
             || trimmed.starts_with("//")
         {
             continue;
@@ -211,6 +221,7 @@ fn extract_tyrano_ks(
                 seen,
                 format!("{label}#L{line_idx}"),
                 source,
+                pending_speaker.take(),
             );
         }
     }
@@ -264,6 +275,7 @@ fn extract_tyrano_tag_text(
                                 seen,
                                 format!("{label}#L{line_idx}:expr:{tag_ordinal}:{lit_idx}"),
                                 value,
+                                None,
                             );
                         }
                     }
@@ -287,6 +299,7 @@ fn extract_tyrano_tag_text(
                                     seen,
                                     format!("{label}#L{line_idx}:text:{ord}"),
                                     value,
+                                    None,
                                 );
                             }
                         }
@@ -304,6 +317,7 @@ fn extract_tyrano_tag_text(
                                     seen,
                                     format!("{label}#L{line_idx}:jname:{ord}"),
                                     value,
+                                    None,
                                 );
                             }
                         }
@@ -321,6 +335,7 @@ fn extract_tyrano_tag_text(
                                     seen,
                                     format!("{label}#L{line_idx}:val:{ord}"),
                                     value,
+                                    None,
                                 );
                             }
                         }
@@ -333,67 +348,5 @@ fn extract_tyrano_tag_text(
             }
         }
         pos += ch.len_utf8();
-    }
-}
-
-fn strip_js_line_comment(line: &str) -> &str {
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let ch = line[i..].chars().next().unwrap();
-        let len = ch.len_utf8();
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
-            }
-        } else if ch == '"' || ch == '\'' || ch == '`' {
-            quote = Some(ch);
-        } else if ch == '/' && bytes.get(i + 1) == Some(&b'/') {
-            return &line[..i];
-        }
-        i += len;
-    }
-    line
-}
-
-fn extract_tyrano_js_line(
-    label: &str,
-    line_idx: usize,
-    line: &str,
-    out: &mut Vec<GameString>,
-    seen: &mut HashSet<String>,
-) {
-    let trimmed = line.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with("//")
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with('*')
-        || trimmed.contains("console.")
-        || trimmed.starts_with("throw ")
-    {
-        return;
-    }
-    let code = strip_js_line_comment(line);
-    for (lit_idx, lit) in crate::kirikiri::scan_tjs_literals(code).into_iter().enumerate() {
-        if !extractable_text(&lit.value) {
-            continue;
-        }
-        let value = lit
-            .value
-            .replace("\r\n", " ")
-            .replace('\n', " ")
-            .replace('\r', " ");
-        push_tyrano_string(
-            out,
-            seen,
-            format!("{label}#L{line_idx}:js:{lit_idx}"),
-            value,
-        );
     }
 }

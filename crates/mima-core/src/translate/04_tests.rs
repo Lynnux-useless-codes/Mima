@@ -152,8 +152,7 @@ mod tests {
             .map(|(i, text)| TranslateItem {
                 id: i.to_string(),
                 text: text.to_string(),
-                keep: Vec::new(),
-                fix: Vec::new(),
+                ..Default::default()
             })
             .collect();
         let control = TranslateControl::new();

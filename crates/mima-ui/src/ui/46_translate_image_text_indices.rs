@@ -35,11 +35,13 @@ impl AppState {
         }
         let items: Vec<TranslateItem> = indices
             .iter()
-            .map(|&i| TranslateItem {
-                id: i.to_string(),
-                text: regions[i].text.clone(),
-                keep: Vec::new(),
-                fix: Vec::new(),
+            .map(|&i| {
+                mima_core::translate::context_only_item(
+                    i.to_string(),
+                    regions[i].text.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                )
             })
             .collect();
         let expected_sources: HashMap<usize, String> = indices

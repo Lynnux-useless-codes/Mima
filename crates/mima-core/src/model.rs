@@ -18,6 +18,9 @@ pub struct GameString {
     pub keep: Vec<String>,
     /// Problem flags for the UI (control-codes, empty, refusal, too-long).
     pub problems: Vec<String>,
+    /// Speaker display name for dialogue lines when the extractor knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
 }
 
 /// Where a translation came from.

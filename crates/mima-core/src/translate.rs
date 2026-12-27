@@ -13,3 +13,4 @@ include!("translate/04_tests.rs");
 include!("translate/05_artemis_prompt.rs");
 include!("translate/05_image_prompt.rs");
 include!("translate/06_pronoun_rules.rs");
+include!("translate/07_context.rs");

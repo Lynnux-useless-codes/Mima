@@ -119,6 +119,7 @@ fn push_string(out: &mut Vec<GameString>, key: String, source: String) {
         origin: Origin::None,
         keep: Vec::new(),
         problems: Vec::new(),
+        speaker: None,
     });
 }
 

@@ -1,6 +1,11 @@
 // Extraction of Artemis dialogue, choices, speaker names, and UI literals.
 
-fn push_string(out: &mut Vec<GameString>, key: String, source: String) {
+fn push_string(
+    out: &mut Vec<GameString>,
+    key: String,
+    source: String,
+    speaker: Option<String>,
+) {
     let keep = crate::artemis::keep_tokens(&source);
     out.push(GameString {
         key,
@@ -9,6 +14,7 @@ fn push_string(out: &mut Vec<GameString>, key: String, source: String) {
         origin: Origin::None,
         keep,
         problems: Vec::new(),
+        speaker,
     });
 }
 
@@ -69,13 +75,14 @@ pub fn extract_artemis(root: &Path) -> Result<StringTable> {
                         }
                     };
                     processed += 1;
-                    for ord in scan.dialogue {
-                        if let Some(s) = lex.strings.get(ord) {
+                    for dialogue in scan.dialogue {
+                        if let Some(s) = lex.strings.get(dialogue.ord) {
                             if has_japanese(&s.value) {
                                 push_string(
                                     &mut strings,
-                                    format!("{label}#s:{ord}"),
+                                    format!("{label}#s:{}", dialogue.ord),
                                     s.value.clone(),
+                                    dialogue.speaker,
                                 );
                             }
                         }
@@ -101,6 +108,7 @@ pub fn extract_artemis(root: &Path) -> Result<StringTable> {
                                 &mut strings,
                                 format!("{label}#s:{ord}"),
                                 s.value.clone(),
+                                None,
                             );
                         }
                     }
@@ -113,6 +121,7 @@ pub fn extract_artemis(root: &Path) -> Result<StringTable> {
                                 &mut strings,
                                 format!("{label}#s:{ord}"),
                                 s.value.clone(),
+                                None,
                             );
                         }
                     }
@@ -128,7 +137,7 @@ pub fn extract_artemis(root: &Path) -> Result<StringTable> {
         );
     }
     for (key, source) in unique_names {
-        push_string(&mut strings, key, source);
+        push_string(&mut strings, key, source, None);
     }
     Ok(StringTable {
         game_name: root

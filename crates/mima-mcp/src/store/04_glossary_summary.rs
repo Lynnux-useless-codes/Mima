@@ -73,6 +73,7 @@ mod tests {
                     origin: Origin::None,
                     keep: Vec::new(),
                     problems: Vec::new(),
+                    speaker: None,
                 })
                 .collect(),
             ..Default::default()

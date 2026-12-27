@@ -29,7 +29,8 @@ pub fn keep_tokens_for_key(engine: &str, key: &str, source: &str) -> Vec<String>
 // v15: TyranoScript `tyrano/lang.js` engine/UI messages are extracted.
 // v16: LiveMaker 3 VFF/LSB dialogue, choices, and UI literals are extracted.
 // v17: Artemis PF8 `.ast`/`.tbl`/`.lua` dialogue, choices, names and UI text.
-const CACHE_VERSION: u32 = 17;
+// v18: GameString speaker metadata (Artemis `.ast` speakers, Tyrano `#` lines).
+const CACHE_VERSION: u32 = 18;
 
 /// Header line of a cache file.
 #[derive(serde::Serialize, serde::Deserialize)]

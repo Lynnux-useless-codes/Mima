@@ -103,21 +103,7 @@ pub fn start(
         }
     }
 
-    let mut items = Vec::new();
-    for index in indices {
-        let Some(string) = table.strings.get(index) else {
-            continue;
-        };
-        if string.source.trim().is_empty() {
-            continue;
-        }
-        items.push(TranslateItem {
-            id: index.to_string(),
-            text: string.source.clone(),
-            keep: string.keep.clone(),
-            fix: string.problems.clone(),
-        });
-    }
+    let items = mima_core::translate::translate_items_for_indices(table, &indices);
 
     if items.is_empty() {
         return Ok(json!({

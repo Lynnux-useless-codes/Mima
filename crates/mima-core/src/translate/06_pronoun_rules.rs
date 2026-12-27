@@ -5,7 +5,8 @@ pub const CORE_PRONOUN_RULES: &str = r#"Pronouns and perspective:
 - Japanese often omits subjects and pronouns. Do not guess a subject pronoun just to fill English grammar; add one only when the target language needs it, using the speaker and context.
 - Do not invent a gender for a character. Only use "he/him" or "she/her" when the speaker, context, character notes, or glossary establish it. If gender is unknown, repeat the character's name, use neutral wording ("they"), or rephrase instead of guessing.
 - Keep narration perspective consistent: first-person narration stays first-person ("I"), and quoted dialogue belongs to the speaker, not the narrator. Never turn one character's first-person line into "you" or another character's line.
-- Character notes in the glossary are authoritative: gender, relations (for example mother, teacher, main character), and notes tell you the character's pronouns and relationships. Keep pronouns consistent with those notes across every line."#;
+- Character notes in the glossary are authoritative: gender, relations (for example mother, teacher, main character), and notes tell you the character's pronouns and relationships. Keep pronouns consistent with those notes across every line.
+- Some items include "speaker" (who is talking) and "before"/"after" (neighboring source lines for context). Use them only to resolve who is speaking and who is addressed; translate only "text". Never translate speaker/before/after or add them to your answer."#;
 
 #[cfg(test)]
 mod pronoun_rules_tests {

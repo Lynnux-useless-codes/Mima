@@ -1,4 +1,4 @@
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 pub struct TranslateItem {
     pub id: String,
     pub text: String,
@@ -6,6 +6,15 @@ pub struct TranslateItem {
     /// Problems from a previous attempt; the model is told to fix them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fix: Vec<String>,
+    /// Speaker display name for dialogue lines, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+    /// Previous source line(s) in the same file, for pronoun/context hints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
+    /// Following source line(s) in the same file, for pronoun/context hints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
 }
 
 /// How many strings go into one request.

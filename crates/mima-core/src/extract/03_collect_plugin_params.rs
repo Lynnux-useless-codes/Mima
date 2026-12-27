@@ -52,6 +52,7 @@ fn collect_plugin_params(root: &Path, strings: &mut Vec<GameString>) {
             origin: Origin::None,
             keep,
             problems: Vec::new(),
+            speaker: None,
         });
     }
 
@@ -208,6 +209,7 @@ fn push_string(strings: &mut Vec<GameString>, key: String, source: String) {
         origin: Origin::None,
         keep,
         problems: Vec::new(),
+        speaker: None,
     });
 }
 

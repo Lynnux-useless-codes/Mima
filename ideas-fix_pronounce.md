@@ -259,17 +259,23 @@ Goal: keep character voices, names, and pronouns consistent across long games.
 - [x] Add prompt override migration/appended core rules.
 - [x] Glossary metadata (`gender`, `relations`, `note`) + editor UI and prompt
       formatting (implemented as part of character grounding).
-- [ ] Add optional `speaker`, `before`, `after` to `TranslateItem` and request
+- [x] Add optional `speaker`, `before`, `after` to `TranslateItem` and request
       JSON.
-- [ ] Populate neighbors from string table order in UI/MCP item builders.
-- [ ] Specifically attach speaker names for Artemis `.ast` dialogue.
-- [ ] Add tests for serialization and batch splitting preserving context.
+- [x] Populate neighbors from string table order in UI/MCP item builders.
+- [x] Specifically attach speaker names for Artemis `.ast` dialogue (and Tyrano
+      `#` speaker lines).
+- [x] Add tests for serialization and batch splitting preserving context.
+
+Note: neighbor context (`before`/`after`) is engine-agnostic and works for every
+engine from string-table order. Explicit `speaker` extraction starts with
+Artemis `.ast` and Tyrano `#` lines; other engines fall back to neighbor context
+until engine-specific speaker extraction is added.
 
 ### Phase 2 — stronger grounding
 
 - [ ] Add per-project character/pronoun notes field + UI + MCP + prompt
       injection.
-- [ ] Store optional speaker metadata in `GameString` / cache (with
+- [x] Store optional speaker metadata in `GameString` / cache (with
       `CACHE_VERSION` bump and backward-compatible merge).
 - [ ] Add speaker extraction for other engines where practical.
 - [ ] Add explicit-pronoun suspect checks as `problems` flags.

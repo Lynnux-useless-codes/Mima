@@ -231,6 +231,7 @@ fn harvest_generic(
                     origin: Origin::None,
                     keep,
                     problems: Vec::new(),
+                    speaker: None,
                 });
             }
         }

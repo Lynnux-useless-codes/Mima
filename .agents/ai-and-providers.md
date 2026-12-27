@@ -86,6 +86,11 @@ Key points:
   do not contain that placeholder (unless they already include a
   `Pronouns and perspective:` block). It prevents speaker/addressee swaps
   (`you` ↔ `I`), invented genders (`he`/`she`), and perspective drift.
+- `TranslateItem` may carry `speaker`, `before`, and `after` context fields;
+  `translate_items_for_indices` builds them from table order (one same-file
+  neighbor each side, clipped) for every engine. Artemis `.ast` and Tyrano `#`
+  speaker lines populate `GameString.speaker`; other engines currently rely on
+  neighbor context. Cache schema version 18 includes speaker metadata.
 - `GlossaryEntry` supports optional `gender`, `relations` (array, or a
   comma-separated string via `relation` alias), and `note` fields, editable in
   the Glossary view. Metadata-bearing entries are included in relevant prompt

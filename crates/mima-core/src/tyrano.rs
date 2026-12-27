@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 include!("tyrano/01_asar.rs");
 include!("tyrano/01_asar_add.rs");
 include!("tyrano/02_extract.rs");
+include!("tyrano/02_extract_js.rs");
 include!("tyrano/02_lang.rs");
 include!("tyrano/03_attr_edit.rs");
 include!("tyrano/03_apply.rs");

@@ -170,6 +170,18 @@ mod tests {
         assert!(!sources.contains(&"停止"));
         assert!(!sources.contains(&"adv reset"));
         assert!(sources.contains(&"キーは翻訳しない"));
+        let hello = table
+            .strings
+            .iter()
+            .find(|s| s.source == "「こんにちは」")
+            .unwrap();
+        assert_eq!(hello.speaker.as_deref(), Some("絢音"));
+        let choice = table
+            .strings
+            .iter()
+            .find(|s| s.source == "はい")
+            .unwrap();
+        assert_eq!(choice.speaker, None);
 
         let name_key = source_key(&table, "絢音");
         let second_name_key = source_key(&table, "祐亮");

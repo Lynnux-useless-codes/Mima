@@ -173,6 +173,7 @@ mod tests {
             },
             keep: Vec::new(),
             problems: Vec::new(),
+            speaker: None,
         }
     }
 

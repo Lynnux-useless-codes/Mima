@@ -165,6 +165,7 @@ impl ExtractCtx {
             origin: Origin::None,
             keep: keep_tokens(what),
             problems: Vec::new(),
+            speaker: None,
         });
     }
 
@@ -186,6 +187,7 @@ impl ExtractCtx {
             origin: Origin::None,
             keep: keep_tokens(old),
             problems: Vec::new(),
+            speaker: None,
         });
     }
 }

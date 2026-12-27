@@ -76,6 +76,7 @@ mod tests {
             "f.hello = \"テスト\";\n",
             "console.error(\"エラーは必須\");\n",
             "[endscript]\n",
+            "#主人公\n",
             "こんにちは、[emb exp=\"f.name\"]さん。[r][p]\n",
         );
         write_game_asar(
@@ -110,6 +111,7 @@ mod tests {
             .unwrap();
         assert!(dialogue.keep.iter().any(|k| k == "[emb exp=\"f.name\"]"));
         assert!(dialogue.keep.iter().any(|k| k == "[r]"));
+        assert_eq!(dialogue.speaker.as_deref(), Some("主人公"));
         let assets = crate::images::scan_image_assets(&root);
         assert!(assets.iter().any(|a| a.rel_path == "resources/app.asar/data/bgimage/bg.png"));
 

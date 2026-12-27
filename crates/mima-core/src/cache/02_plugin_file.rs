@@ -56,6 +56,7 @@ mod tests {
             origin: crate::model::Origin::None,
             keep: Vec::new(),
             problems: Vec::new(),
+            speaker: None,
         }
     }
 

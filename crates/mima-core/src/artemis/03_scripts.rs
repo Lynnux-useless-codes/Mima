@@ -5,8 +5,13 @@
 // - `.lua` system scripts: visible Japanese strings, skipping comparisons
 //   and table indices that are internal identifiers.
 
+pub(crate) struct AstDialogue {
+    pub(crate) ord: usize,
+    pub(crate) speaker: Option<String>,
+}
+
 pub(crate) struct AstScan {
-    pub(crate) dialogue: Vec<usize>,
+    pub(crate) dialogue: Vec<AstDialogue>,
     pub(crate) names: Vec<usize>,
 }
 
@@ -196,10 +201,38 @@ pub(crate) fn scan_ast(src: &str) -> Result<AstScan> {
         let Node::Table(fields) = &entry.value else {
             continue;
         };
+        let speaker = fields
+            .iter()
+            .find(|f| f.key.as_deref() == Some("name"))
+            .and_then(|f| find_field(&f.value, "name"))
+            .and_then(|node| match node {
+                Node::Str(ord) => lex.strings.get(*ord).map(|s| s.value.clone()),
+                _ => None,
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         for field in fields {
             match field.key.as_deref() {
-                Some("ja") => collect_strings(&field.value, &mut scan.dialogue),
-                Some("select") => collect_named_ja(&field.value, &mut scan.dialogue),
+                Some("ja") => {
+                    let mut ords = Vec::new();
+                    collect_strings(&field.value, &mut ords);
+                    for ord in ords {
+                        scan.dialogue.push(AstDialogue {
+                            ord,
+                            speaker: speaker.clone(),
+                        });
+                    }
+                }
+                Some("select") => {
+                    let mut ords = Vec::new();
+                    collect_named_ja(&field.value, &mut ords);
+                    for ord in ords {
+                        scan.dialogue.push(AstDialogue {
+                            ord,
+                            speaker: speaker.clone(),
+                        });
+                    }
+                }
                 Some("name") => {
                     if let Some(Node::Str(ord)) = find_field(&field.value, "name") {
                         scan.names.push(*ord);
@@ -209,8 +242,8 @@ pub(crate) fn scan_ast(src: &str) -> Result<AstScan> {
             }
         }
     }
-    scan.dialogue.sort_unstable();
-    scan.dialogue.dedup();
+    scan.dialogue.sort_by_key(|d| d.ord);
+    scan.dialogue.dedup_by_key(|d| d.ord);
     scan.names.sort_unstable();
     scan.names.dedup();
     Ok(scan)

@@ -97,7 +97,7 @@ pub(crate) fn extract_tyrano_lang(
             continue;
         }
         let key = format!("{label}#lang:{}", path.join(":"));
-        push_tyrano_string(out, seen, key, source);
+        push_tyrano_string(out, seen, key, source, None);
     }
 }
 

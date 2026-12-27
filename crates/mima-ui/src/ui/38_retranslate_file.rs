@@ -30,16 +30,8 @@ impl AppState {
             return;
         }
         let Some(table) = self.table.as_ref() else { return };
-        let items: Vec<TranslateItem> = indices
-            .iter()
-            .filter(|&&i| i < table.strings.len())
-            .map(|&i| TranslateItem {
-                id: i.to_string(),
-                text: table.strings[i].source.clone(),
-                keep: table.strings[i].keep.clone(),
-                fix: table.strings[i].problems.clone(),
-            })
-            .collect();
+        let items: Vec<TranslateItem> =
+            mima_core::translate::translate_items_for_indices(table, &indices);
 
         if items.is_empty() {
             self.log("Nothing to translate");
