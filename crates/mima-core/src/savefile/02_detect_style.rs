@@ -102,6 +102,9 @@ fn load_save_bytes_impl(
     if es3_hint || crate::es3_save::looks_like_es3_bytes(bytes) {
         return crate::es3_save::load_save(bytes);
     }
+    if crate::unreal_save::is_unreal_save(bytes) {
+        return crate::unreal_save::load_save(bytes);
+    }
     let text = std::str::from_utf8(bytes)
         .map_err(|e| format!("not valid UTF-8 JSON: {e}"))?;
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -294,6 +297,7 @@ pub fn serialize_loaded_save(
         SaveFormat::OpenBor(meta) => crate::openbor_save::serialize(meta, root),
         SaveFormat::DotNet(meta) => crate::nrbf::serialize(meta, root),
         SaveFormat::Es3(meta) => crate::es3_save::serialize(meta, root),
+        SaveFormat::Unreal(meta) => crate::unreal_save::serialize(root, meta),
     }
 }
 
@@ -332,7 +336,11 @@ pub fn write_loaded_save_file(
     format: &SaveFormat,
 ) -> Result<(), String> {
     let bytes = serialize_loaded_save(root, style, format)?;
-    write_bytes_with_backup(path, &bytes)
+    write_bytes_with_backup(path, &bytes)?;
+    if matches!(format, SaveFormat::Unreal(_)) {
+        crate::unreal_save::write_hash_file(path, &bytes)?;
+    }
+    Ok(())
 }
 
 /// Write a JSON save back to disk, keeping a `.bak` copy of the previous file.

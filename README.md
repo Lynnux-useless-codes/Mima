@@ -623,7 +623,7 @@ MCP endpoint: `http://127.0.0.1:11205/mcp` (health check: `/health`).
 | `translation_cancel` | Stop after the in-flight batch; completed strings stay saved. |
 | `get_encryption_info` | Inspect a project/game path for KiriKiri Protected XP3 or RPG Maker asset encryption: type, per-archive protected counts/cipher mode, and read/write support. `list_projects`/`get_project` also include a compact `encryption_info` summary. |
 | `verify_encryption_roundtrip` | Read-only KiriKiri Protected XP3 verification: decrypt and re-encrypt every protected entry in memory, checking payload, ciphertext, Adler-32 and zlib round-trip without touching disk (optional `archive`). |
-| `load_save` | Load one direct save file (not a folder) into the session: JSON/SAV, KiriKiri, RPG Maker MV, Ren'Py, OpenBOR, Unity `.NET` BinaryFormatter, or Easy Save 3 `.es3`/`.txt`. Returns format, field counts, types, top-level keys, and pending state. |
+| `load_save` | Load one direct save file (not a folder) into the session: JSON/SAV, KiriKiri, RPG Maker MV, Ren'Py, OpenBOR, Unity `.NET` BinaryFormatter, Easy Save 3 `.es3`/`.txt`, or Unreal EasyMultiSave `.sav` slots. Returns format, field counts, types, top-level keys, and pending state. |
 | `get_save_info` | Summary for a direct save file (loading it if needed): format, field/kind counts, top-level keys, and staged pending changes. |
 | `list_save_fields` | Paginated/searchable editable save fields with exact `path`, `kind`, `value`, and normalized `template` (filter by `query` and/or `kind`). |
 | `get_save_field` | One save field by exact path, including deterministic field context/examples and saved notes/explanations from `saves.jsonl`. |

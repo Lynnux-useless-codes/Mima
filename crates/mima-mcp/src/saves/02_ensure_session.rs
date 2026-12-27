@@ -27,6 +27,7 @@ fn format_name(format: &SaveFormat) -> &'static str {
         SaveFormat::OpenBor(_) => "OpenBOR save",
         SaveFormat::DotNet(_) => ".NET BinaryFormatter (Unity) save",
         SaveFormat::Es3(_) => "Easy Save 3 save",
+        SaveFormat::Unreal(_) => "Unreal Engine save",
     }
 }
 

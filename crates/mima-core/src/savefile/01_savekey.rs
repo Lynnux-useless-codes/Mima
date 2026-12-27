@@ -62,6 +62,8 @@ pub enum SaveFormat {
     DotNet(NrbfSaveMeta),
     /// Easy Save 3 (`.es3`) JSON / GZip / AES save.
     Es3(Es3SaveMeta),
+    /// Unreal Engine EasyMultiSave compressed `.sav` property stream.
+    Unreal(UnrealSaveMeta),
 }
 
 /// A parsed save file: the JSON-like tree plus its flattened editable entries.
