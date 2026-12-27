@@ -5,6 +5,8 @@
 use anyhow::{anyhow, Context, Result};
 use std::path::{Component, Path};
 
+include!("textfiles/01_shiftjis.rs");
+
 #[derive(Clone, Debug)]
 pub struct TextFileEntry {
     pub rel_path: String,
@@ -60,35 +62,29 @@ fn decode_text_document(bytes: &[u8]) -> TextDocument {
     }
 }
 
-fn encode_text_document(text: &str, encoding: TextEncoding) -> Result<Vec<u8>> {
+fn encode_text_document(text: &str, encoding: TextEncoding) -> Result<(Vec<u8>, Vec<char>)> {
     match encoding {
-        TextEncoding::Utf8 => Ok(text.as_bytes().to_vec()),
+        TextEncoding::Utf8 => Ok((text.as_bytes().to_vec(), Vec::new())),
         TextEncoding::Utf8Bom => {
             let mut out = vec![0xEF, 0xBB, 0xBF];
             out.extend_from_slice(text.as_bytes());
-            Ok(out)
+            Ok((out, Vec::new()))
         }
         TextEncoding::Utf16Le => {
             let mut out = vec![0xFF, 0xFE];
             for unit in text.encode_utf16() {
                 out.extend_from_slice(&unit.to_le_bytes());
             }
-            Ok(out)
+            Ok((out, Vec::new()))
         }
         TextEncoding::Utf16Be => {
             let mut out = vec![0xFE, 0xFF];
             for unit in text.encode_utf16() {
                 out.extend_from_slice(&unit.to_be_bytes());
             }
-            Ok(out)
+            Ok((out, Vec::new()))
         }
-        TextEncoding::ShiftJis => {
-            let (encoded, _, had_errors) = encoding_rs::SHIFT_JIS.encode(text);
-            if had_errors {
-                anyhow::bail!("translation contains characters that Shift_JIS cannot encode");
-            }
-            Ok(encoded.into_owned())
-        }
+        TextEncoding::ShiftJis => Ok(encode_shift_jis(text)),
     }
 }
 
@@ -239,19 +235,18 @@ pub fn write_text_file_translation(
     rel_path: &str,
     translated: &str,
     backup_dir: &Path,
-) -> Result<usize> {
+) -> Result<TextFileWriteResult> {
     validate_rel(rel_path)?;
     let live = root.join(rel_path);
     if !live.is_file() {
         anyhow::bail!("missing text file {}", live.display());
     }
     let backup = backup_dir.join("files").join(rel_path);
-    let original_bytes = if backup.is_file() {
+    let has_backup = backup.is_file();
+    let original_bytes = if has_backup {
         std::fs::read(&backup)?
     } else {
-        let bytes = std::fs::read(&live)?;
-        crate::apply::backup_root_file(root, &live, backup_dir)?;
-        bytes
+        std::fs::read(&live)?
     };
     let original = decode_text_document(&original_bytes);
     let normalized = translated.replace("\r\n", "\n").replace('\r', "\n");
@@ -263,7 +258,10 @@ pub fn write_text_file_translation(
     if original.crlf {
         out_text = out_text.replace('\n', "\r\n");
     }
-    let output = encode_text_document(&out_text, original.encoding)?;
+    let (output, replaced_chars) = encode_text_document(&out_text, original.encoding)?;
+    if !has_backup {
+        crate::apply::backup_root_file(root, &live, backup_dir)?;
+    }
     let tmp = live.with_file_name(format!(
         "{}.mima-tmp",
         live.file_name()
@@ -275,7 +273,10 @@ pub fn write_text_file_translation(
     std::fs::rename(&tmp, &live)
         .map_err(|e| anyhow!("cannot replace {}: {e}", live.display()))?;
     crate::apply::save_manifest(backup_dir, &[format!("root:{rel_path}")])?;
-    Ok(output.len())
+    Ok(TextFileWriteResult {
+        bytes: output.len(),
+        replaced_chars,
+    })
 }
 
 #[cfg(test)]
@@ -315,14 +316,15 @@ mod tests {
         let cleaned =
             clean_translated_text_document(&original, "```\nTitle\n  Readme\n```");
         assert_eq!(cleaned, "Title\n  Readme\n");
-        let bytes = write_text_file_translation(
+        let result = write_text_file_translation(
             &root,
             "説明書き.txt",
             &cleaned,
             &backup,
         )
         .unwrap();
-        assert!(bytes > 0);
+        assert!(result.bytes > 0);
+        assert!(result.replaced_chars.is_empty());
         let written = std::fs::read(root.join("説明書き.txt")).unwrap();
         assert_eq!(String::from_utf8(written).unwrap(), "Title\r\n  Readme\r\n");
         assert!(crate::apply::applied_files(&backup)
@@ -348,6 +350,31 @@ mod tests {
         let written = std::fs::read(root.join("readme.txt")).unwrap();
         let (decoded, _, _) = encoding_rs::SHIFT_JIS.decode(&written);
         assert_eq!(decoded, "Readme\r\n");
+        crate::apply::undo_file_rpgm(&root, &backup, "root:readme.txt").unwrap();
+        assert_eq!(std::fs::read(root.join("readme.txt")).unwrap(), encoded.to_vec());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+
+    #[test]
+    fn maps_unencodable_punctuation_and_accents_for_shift_jis() {
+        let root = temp_dir("sjis-fallback");
+        let backup = temp_dir("sjis-fallback-backup");
+        let (encoded, _, _) = encoding_rs::SHIFT_JIS.encode("説明書き\r\n");
+        std::fs::write(root.join("readme.txt"), &encoded).unwrap();
+
+        let translation = "Title — “quoted” café • item ✓ ✗ © ™ ❤\r\n";
+        let result =
+            write_text_file_translation(&root, "readme.txt", translation, &backup)
+                .unwrap();
+        assert_eq!(result.replaced_chars, vec!['❤']);
+        let written = std::fs::read(root.join("readme.txt")).unwrap();
+        let (decoded, _, had_errors) = encoding_rs::SHIFT_JIS.decode(&written);
+        assert!(!had_errors);
+        assert_eq!(
+            decoded,
+            "Title - “quoted” cafe ・ item √ × (C) (TM) ?\r\n"
+        );
         crate::apply::undo_file_rpgm(&root, &backup, "root:readme.txt").unwrap();
         assert_eq!(std::fs::read(root.join("readme.txt")).unwrap(), encoded.to_vec());
         let _ = std::fs::remove_dir_all(&root);

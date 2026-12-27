@@ -262,17 +262,35 @@ impl AppState {
                 let _ = this.update(&mut cx, |state: &mut Self, cx| {
                     state.text_file_apply_busy = false;
                     match result {
-                        Ok(bytes) => {
+                        Ok(outcome) => {
                             state.translations_applied =
                                 mima_core::is_applied(&backup_check);
                             state.log(format!(
-                                "Applied text file {rel} ({bytes} bytes written)"
+                                "Applied text file {rel} ({} bytes written)",
+                                outcome.bytes
                             ));
-                            state.toast(
-                                ToastKind::Info,
-                                format!("Applied {rel} — Undo restores the original"),
-                                cx,
-                            );
+                            let mut message =
+                                format!("Applied {rel} — Undo restores the original");
+                            if !outcome.replaced_chars.is_empty() {
+                                let listed: Vec<String> = outcome
+                                    .replaced_chars
+                                    .iter()
+                                    .take(8)
+                                    .map(|c| format!("{c} (U+{:04X})", *c as u32))
+                                    .collect();
+                                let extra = if outcome.replaced_chars.len() > 8 {
+                                    "…"
+                                } else {
+                                    ""
+                                };
+                                let note = format!(
+                                    "Shift_JIS replaced unsupported character(s) with '?': {}{extra}",
+                                    listed.join(", ")
+                                );
+                                state.log(format!("Text file {rel}: {note}"));
+                                message = format!("Applied {rel} — {note}");
+                            }
+                            state.toast(ToastKind::Info, message, cx);
                         }
                         Err(e) => {
                             state.log(format!("Text file apply failed: {e}"));
