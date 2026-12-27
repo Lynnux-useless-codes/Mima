@@ -228,6 +228,7 @@ impl AppState {
         self.image_translate_loading.clear();
         self.image_ai_preview_path = None;
         self.image_apply_busy = None;
+        self.pronoun_review_running = false;
         self.area_rename = None;
         self.glossary_edit = None;
         self.image_text_edit = None;

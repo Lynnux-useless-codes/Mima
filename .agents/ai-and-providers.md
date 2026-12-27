@@ -91,6 +91,15 @@ Key points:
   neighbor each side, clipped) for every engine. Artemis `.ast` and Tyrano `#`
   speaker lines populate `GameString.speaker`; other engines currently rely on
   neighbor context. Cache schema version 18 includes speaker metadata.
+- `translate/08_review.rs` adds deterministic pronoun/person/gender suspect
+  flags, `pronoun_suspect_indices`, and a context-aware `review_pronoun_items`
+  QA pass (operation `pronoun_review`). The Translation header shows
+  **Pronoun QA · N** to review machine-translated suspects; individual lines
+  have a context-menu **Check pronouns/perspective** action. Batching prefers
+  same-file scene boundaries when reasonable.
+- The Glossary view lists detected **Dialogue characters** (from
+  `GameString.speaker`) as clickable chips that open the glossary editor
+  prefilled for adding gender/relations/notes.
 - `GlossaryEntry` supports optional `gender`, `relations` (array, or a
   comma-separated string via `relation` alias), and `note` fields, editable in
   the Glossary view. Metadata-bearing entries are included in relevant prompt

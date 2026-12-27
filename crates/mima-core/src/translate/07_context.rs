@@ -1,4 +1,5 @@
 use crate::model::{GameString, StringTable};
+use std::collections::HashSet;
 
 const MAX_CONTEXT_CHARS: usize = 160;
 
@@ -76,9 +77,30 @@ pub fn translate_items_for_indices(
                 .map(str::to_string),
             before,
             after,
+            group: Some(file.to_string()),
         });
     }
     items
+}
+
+/// Collect distinct speaker display names from extracted dialogue strings,
+/// in first-seen order.
+pub fn collect_speakers(table: &StringTable) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for string in &table.strings {
+        if let Some(speaker) = string
+            .speaker
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if seen.insert(speaker.to_string()) {
+                out.push(speaker.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Lightweight source-only context for non-table translation (e.g. image

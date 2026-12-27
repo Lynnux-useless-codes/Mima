@@ -278,14 +278,14 @@ until engine-specific speaker extraction is added.
 - [x] Store optional speaker metadata in `GameString` / cache (with
       `CACHE_VERSION` bump and backward-compatible merge).
 - [ ] Add speaker extraction for other engines where practical.
-- [ ] Add explicit-pronoun suspect checks as `problems` flags.
+- [x] Add explicit-pronoun suspect checks as `problems` flags.
 
 ### Phase 3 — polish
 
-- [ ] Optional context-aware review pass for flagged lines.
-- [ ] Character list / gender/pronoun editor in project settings or glossary.
-- [ ] Scene-aware chunk boundaries.
-- [ ] Review UI for suspect lines.
+- [x] Optional context-aware review pass for flagged lines.
+- [x] Character list / gender/pronoun editor in project settings or glossary.
+- [x] Scene-aware chunk boundaries.
+- [x] Review UI for suspect lines.
 
 ## Tests / evaluation
 

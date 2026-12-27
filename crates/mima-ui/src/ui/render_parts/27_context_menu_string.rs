@@ -54,6 +54,21 @@ impl AppState {
             ),
         ));
         panel = panel.child(menu_item(
+            ("menu", 7),
+            "Check pronouns/perspective",
+            has_translation,
+            cx.listener(
+                move |state: &mut Self,
+                      _ev: &gpui::ClickEvent,
+                      _w,
+                      cx| {
+                    state.menu = None;
+                    state.review_pronoun_string(idx, cx);
+                    cx.notify();
+                },
+            ),
+        ));
+        panel = panel.child(menu_item(
             ("menu", 1),
             "✎ Edit translation",
             true,

@@ -301,6 +301,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                 state.text_file_translate_loading = false;
                 state.text_file_apply_busy = false;
                 state.text_file_error = None;
+                state.pronoun_review_running = false;
                 state.area_rename = None;
                 state.glossary_edit = None;
                 state.image_text_edit = None;

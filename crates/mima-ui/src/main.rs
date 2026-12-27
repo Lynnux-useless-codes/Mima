@@ -96,6 +96,8 @@ include!("ui/61_render.rs");
 include!("ui/64_textfiles.rs");
 include!("ui/65_render_textfiles_sidebar.rs");
 include!("ui/66_glossary_edit.rs");
+include!("ui/67_pronoun_review.rs");
+include!("ui/68_glossary_characters.rs");
 include!("ui/65_render_textfiles_panel.rs");
 include!("ui/62_mimaassets.rs");
 include!("ui/63_save_browser_tests.rs");

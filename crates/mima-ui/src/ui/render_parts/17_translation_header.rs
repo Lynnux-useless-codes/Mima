@@ -140,6 +140,43 @@ impl AppState {
                 .child(format!("Glossary · {}", self.glossary.entries.len())),
         );
 
+        let suspect_count = self.pronoun_suspect_count();
+        let review_running = self.pronoun_review_running;
+        header = header.child(
+            gpui::div()
+                .id("pronoun-review-btn")
+                .flex()
+                .items_center()
+                .gap_2()
+                .mr_2()
+                .h(px(36.))
+                .px_3()
+                .bg(rgb(surface_alt()))
+                .rounded_md()
+                .text_sm()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(if review_running {
+                    rgb(text_faint())
+                } else if suspect_count > 0 {
+                    rgb(yellow())
+                } else {
+                    rgb(text_primary())
+                })
+                .hover(|s| s.bg(rgb(border())))
+                .on_click(cx.listener(
+                    |state: &mut Self, _ev: &gpui::ClickEvent, _w, cx| {
+                        state.review_pronoun_suspects(cx);
+                    },
+                ))
+                .child(if review_running {
+                    "Reviewing pronouns…".to_string()
+                } else if suspect_count > 0 {
+                    format!("Pronoun QA · {suspect_count}")
+                } else {
+                    "Pronoun QA".to_string()
+                }),
+        );
+
         header = header.child(
             gpui::div()
                 .id("project-settings-btn")

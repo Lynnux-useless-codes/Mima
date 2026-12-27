@@ -10,8 +10,9 @@ pub fn translate_batch(
     on_batch: &mut dyn FnMut(BatchOutcome),
 ) -> anyhow::Result<()> {
     let batch_size = batch_size.max(1);
-    let batches: Vec<&[TranslateItem]> = items.chunks(batch_size).collect();
-    for chunk in batches {
+    let ranges = batch_ranges(items, batch_size);
+    for (start, end) in ranges {
+        let chunk = &items[start..end];
         process_chunk(opts, chunk, control, on_batch)?;
         if control.is_cancelled() {
             break;
@@ -19,6 +20,32 @@ pub fn translate_batch(
     }
     eprintln!("[mima] finished translating {} items", items.len());
     Ok(())
+}
+
+/// Split items into batches, preferring a nearby file/scene boundary
+/// (`group`) instead of cutting through the middle of a long conversation when
+/// a reasonably sized boundary exists in the second half of the window.
+fn batch_ranges(items: &[TranslateItem], batch_size: usize) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    while start < items.len() {
+        let end_limit = (start + batch_size).min(items.len());
+        let mut end = end_limit;
+        if batch_size >= 2 {
+            let min_size = (batch_size / 2).max(1);
+            if end - start > min_size {
+                for i in (start + min_size..end).rev() {
+                    if items[i].group.is_some() && items[i].group != items[i - 1].group {
+                        end = i;
+                        break;
+                    }
+                }
+            }
+        }
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
 }
 
 fn glossary_block_from(entries: &[&crate::glossary::GlossaryEntry]) -> String {

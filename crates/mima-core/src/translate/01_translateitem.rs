@@ -15,6 +15,9 @@ pub struct TranslateItem {
     /// Following source line(s) in the same file, for pronoun/context hints.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
+    /// Internal batching group (file label); not sent to the model.
+    #[serde(skip)]
+    pub group: Option<String>,
 }
 
 /// How many strings go into one request.

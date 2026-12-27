@@ -34,6 +34,7 @@ impl AppState {
             selected_file: None,
             selected_string: None,
             ai_running: false,
+            pronoun_review_running: false,
             ai_done: 0,
             ai_total: 0,
             ai_denied: Vec::new(),

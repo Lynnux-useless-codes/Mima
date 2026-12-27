@@ -9,6 +9,7 @@ struct AppState {
     selected_file: Option<String>,
     selected_string: Option<usize>,
     ai_running: bool,
+    pronoun_review_running: bool,
     ai_done: usize,
     ai_total: usize,
     /// Source previews of strings refused/denied by the provider in this run.

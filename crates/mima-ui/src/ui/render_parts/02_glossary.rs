@@ -272,6 +272,9 @@ impl AppState {
             );
         }
 
+        if let Some(character_card) = self.render_glossary_characters_card(cx) {
+            view = view.child(character_card);
+        }
         view = view.child(card);
         view
     }

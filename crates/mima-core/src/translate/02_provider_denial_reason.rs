@@ -207,6 +207,16 @@ fn apply_translations_to_chunk(
                 guarded.text =
                     crate::tyrano::preserve_layout_spacing(&item.text, &guarded.text);
             }
+            if let Some(reason) = pronoun_suspect(
+                &item.text,
+                &guarded.text,
+                item.speaker.as_deref(),
+                opts.glossary,
+            ) {
+                if !guarded.problems.iter().any(|p| p.starts_with("possible ")) {
+                    guarded.problems.push(reason);
+                }
+            }
             results.push(TranslationResult {
                 id: item.id.clone(),
                 text: guarded.text,

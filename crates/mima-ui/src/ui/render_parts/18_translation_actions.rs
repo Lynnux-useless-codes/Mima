@@ -6,6 +6,7 @@ impl AppState {
     ) -> gpui::Div {
         // Translate split button: main action + options menu
         if !self.ai_running
+            && !self.pronoun_review_running
             && self.mcp_job.is_none()
             && !self.external_translation_running()
         {
@@ -75,6 +76,23 @@ impl AppState {
                                 ),
                             )
                             .child("▾"),
+                    ),
+            );
+        } else if self.pronoun_review_running {
+            header = header.child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        gpui::div()
+                            .px_3()
+                            .py_2()
+                            .bg(rgb(surface_alt()))
+                            .rounded_md()
+                            .text_sm()
+                            .text_color(rgb(text_secondary()))
+                            .child("Pronoun review running…"),
                     ),
             );
         } else if let Some(job) = self.mcp_job.clone() {
