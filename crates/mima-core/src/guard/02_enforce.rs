@@ -3,6 +3,11 @@ pub fn enforce(source: &str, keep: &[String], translation: &str) -> Guarded {
     let mut text = translation.to_string();
     let mut problems = Vec::new();
 
+    if let Some(repaired) = repair_colon_markup(source, &text) {
+        text = repaired;
+        problems.push("colon markup mismatch -> repaired".into());
+    }
+
     // KiriKiri/KAG: bracket tags are real commands (`[ハート]`, `[r]`,
     // `[pcms]`). Models sometimes translate or drop them, which crashes the
     // engine at runtime; restore the source tag sequence mechanically.

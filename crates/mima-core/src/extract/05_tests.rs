@@ -43,6 +43,7 @@ mod tests {
             &root,
             ExtractOptions {
                 translate_plugins: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -320,4 +321,63 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn extraction_reads_backup_originals_when_game_is_applied() {
+        let root = temp_root("backup-originals");
+        let backup = temp_root("backup-originals-bak");
+        write_data(
+            &root,
+            "System.json",
+            &serde_json::json!({"gameTitle": "翻訳済み"}),
+        );
+        write_data(
+            &root,
+            "Map001.json",
+            &serde_json::json!({
+                "events": [{
+                    "id": 1,
+                    "pages": [{"list": [
+                        {"code": 401, "parameters": ["翻訳済みせりふ"]}
+                    ]}]
+                }]
+            }),
+        );
+        let orig_data = backup.join("data");
+        std::fs::create_dir_all(&orig_data).unwrap();
+        std::fs::write(
+            orig_data.join("System.json"),
+            serde_json::to_vec(&serde_json::json!({"gameTitle": "げーむ"})).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            orig_data.join("Map001.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "events": [{
+                    "id": 1,
+                    "pages": [{"list": [
+                        {"code": 401, "parameters": ["元のせりふ"]}
+                    ]}]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let table = extract_rpgm_opts(
+            &root,
+            ExtractOptions {
+                translate_plugins: false,
+                backup_dir: Some(backup.clone()),
+            },
+        )
+        .unwrap();
+        let sources: Vec<&str> = table.strings.iter().map(|s| s.source.as_str()).collect();
+        assert!(sources.contains(&"元のせりふ"), "{sources:?}");
+        assert!(sources.contains(&"げーむ"), "{sources:?}");
+        assert!(!sources.contains(&"翻訳済みせりふ"), "{sources:?}");
+        assert!(!sources.contains(&"翻訳済み"), "{sources:?}");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+
 }

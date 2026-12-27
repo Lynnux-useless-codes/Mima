@@ -126,6 +126,11 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                     &root,
                     ExtractOptions {
                         translate_plugins,
+                        backup_dir: backup_dir_for(
+                            &id,
+                            Some(&root_str),
+                            cache_location,
+                        ),
                     },
                 ),
             };
@@ -134,6 +139,7 @@ async fn load_path(this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp, pa
                     if let Some(prev) = previous.take() {
                         merge_previous(&mut table, &prev);
                     }
+                    mima_core::cleanup_table(&mut table);
                     if let Some(cache_path) = &cache {
                         if let Err(e) = save_cache(cache_path, &table, translate_plugins) {
                             eprintln!("[mima] load: cache save failed: {e}");

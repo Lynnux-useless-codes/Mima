@@ -107,10 +107,12 @@ fn request_chunk(
             }
         }
     }
+    let colon_maps = encode_request_markup(&mut request_items);
+    let system = with_markup_note(system, &colon_maps);
     let items_json = serde_json::to_string(&request_items)?;
     let reply = match opts
         .ai
-        .chat_text_reply(system, &items_json, 0.3, 4000, opts.think)
+        .chat_text_reply(&system, &items_json, 0.3, 4000, opts.think)
     {
         Ok(reply) => reply,
         Err(e) => {
@@ -137,6 +139,7 @@ fn request_chunk(
     let content = reply.text;
     match parse_answer(&content) {
         Ok(mut translations) => {
+            restore_response_markup(chunk, &mut translations, &colon_maps);
             if matches!(opts.engine, crate::adapter::EngineId::TyranoScript) {
                 for item in chunk {
                     if let Some(tr) = translations.get_mut(&item.id) {

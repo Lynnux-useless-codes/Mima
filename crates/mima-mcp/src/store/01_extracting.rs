@@ -119,6 +119,19 @@ fn cache_dir_for(project: &ProjectEntry, location: CacheLocation) -> Option<Path
     }
 }
 
+pub fn backup_dir_for(project: &ProjectEntry) -> Option<PathBuf> {
+    let location = cache_location();
+    for loc in [location, location.other()] {
+        if let Some(dir) = cache_dir_for(project, loc) {
+            let backup = dir.join("backup");
+            if backup.exists() {
+                return Some(backup);
+            }
+        }
+    }
+    cache_dir_for(project, location).map(|dir| dir.join("backup"))
+}
+
 fn cache_path_for(project: &ProjectEntry, location: CacheLocation) -> Option<PathBuf> {
     Some(cache_dir_for(project, location)?.join("strings.jsonl"))
 }

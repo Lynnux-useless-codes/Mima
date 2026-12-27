@@ -16,3 +16,4 @@ include!("translate/06_pronoun_rules.rs");
 include!("translate/07_context.rs");
 include!("translate/08_review.rs");
 include!("translate/09_review_tests.rs");
+include!("translate/10_colon_markup.rs");

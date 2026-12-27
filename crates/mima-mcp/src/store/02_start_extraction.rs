@@ -43,6 +43,7 @@ pub fn start_extraction(root: PathBuf, entry: ProjectEntry) -> Result<(), String
                         &root,
                         mima_core::ExtractOptions {
                             translate_plugins: entry.translate_plugins,
+                            backup_dir: backup_dir_for(&entry),
                         },
                     )
                     .map_err(|e| format!("extraction failed: {e}"))?,
@@ -50,6 +51,7 @@ pub fn start_extraction(root: PathBuf, entry: ProjectEntry) -> Result<(), String
                 if let Some(prev) = previous {
                     mima_core::merge_previous(&mut table, &prev);
                 }
+                mima_core::cleanup_table(&mut table);
                 mima_core::save_cache(&cache, &table, entry.translate_plugins)
                     .map_err(|e| format!("cannot write cache {}: {e}", cache.display()))?;
                 let translated = table

@@ -295,6 +295,7 @@ pub fn load_cache(cache: &Path) -> anyhow::Result<StringTable> {
         s.keep = keep_tokens_for_key(&engine, &s.key, &s.source);
         table.strings.push(s);
     }
+    cleanup_table(&mut table);
     Ok(table)
 }
 

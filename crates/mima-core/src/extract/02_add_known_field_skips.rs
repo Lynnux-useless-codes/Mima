@@ -37,7 +37,11 @@ fn add_known_field_skips(fname: &str, json: &Value, skips: &mut Vec<String>) {
 }
 
 /// Collect `bookshelf/**.txt` line by line (library / lore books).
-fn collect_bookshelf(root: &Path, strings: &mut Vec<GameString>) {
+fn collect_bookshelf(
+    root: &Path,
+    backup_dir: Option<&Path>,
+    strings: &mut Vec<GameString>,
+) {
     let shelf = root.join("bookshelf");
     if !shelf.is_dir() {
         return;
@@ -63,13 +67,14 @@ fn collect_bookshelf(root: &Path, strings: &mut Vec<GameString>) {
     files.sort();
 
     for path in files {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
         let rel = path
             .strip_prefix(root)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let source_path = original_root_path(root, backup_dir, &rel);
+        let Ok(text) = std::fs::read_to_string(&source_path) else {
+            continue;
+        };
         for (i, line) in text.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() || !has_cjk(trimmed) {

@@ -1,8 +1,11 @@
 /// Options that affect which sources are extracted.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ExtractOptions {
     /// Also scan hardcoded string literals in `js/plugins/**/*.js`.
     pub translate_plugins: bool,
+    /// Apply backup dir; when present, originals are read from it so an
+    /// applied (translated) game does not pollute the string table.
+    pub backup_dir: Option<PathBuf>,
 }
 
 /// Extract all translatable strings from a RPGM MV/MZ game.
@@ -30,7 +33,8 @@ pub fn extract_rpgm_opts(root: &Path, options: ExtractOptions) -> anyhow::Result
 
     for path in &entries {
         let fname = path.file_name().unwrap().to_string_lossy().to_string();
-        let raw = std::fs::read_to_string(path)?;
+        let source_path = original_data_path(root, options.backup_dir.as_deref(), &fname);
+        let raw = std::fs::read_to_string(&source_path)?;
         let json: Value = match serde_json::from_str(&raw) {
             Ok(v) => v,
             Err(_) => continue,
@@ -83,16 +87,17 @@ pub fn extract_rpgm_opts(root: &Path, options: ExtractOptions) -> anyhow::Result
         }
     }
 
+    let backup = options.backup_dir.as_deref();
     // Plugin parameters (in-game text stored in js/plugins.js).
-    collect_plugin_params(root, &mut strings);
+    collect_plugin_params(root, backup, &mut strings);
 
     // Hardcoded strings inside plugin scripts (opt-in).
     if options.translate_plugins {
-        collect_plugin_literals(root, &mut strings);
+        collect_plugin_literals(root, backup, &mut strings);
     }
 
     // Plain-text bookshelf / library documents, one string per line.
-    collect_bookshelf(root, &mut strings);
+    collect_bookshelf(root, backup, &mut strings);
 
 
     Ok(StringTable {

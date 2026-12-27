@@ -1,7 +1,11 @@
 /// Collect translatable strings from plugin parameters in `js/plugins.js`.
-fn collect_plugin_params(root: &Path, strings: &mut Vec<GameString>) {
+fn collect_plugin_params(
+    root: &Path,
+    backup_dir: Option<&Path>,
+    strings: &mut Vec<GameString>,
+) {
     let resources = resource_stems(root);
-    let path = root.join("js").join("plugins.js");
+    let path = original_root_path(root, backup_dir, "js/plugins.js");
     let Ok(text) = std::fs::read_to_string(&path) else {
         return;
     };
@@ -170,13 +174,19 @@ fn collect_plugin_js_files(dir: &Path) -> Vec<(String, PathBuf)> {
 /// Keys are `js/plugins/<relative-file>#<byte-offset>` so applying can reopen
 /// the exact literal. Comments and regex text are skipped; template literals
 /// are included with their `${...}` expressions preserved as keep tokens.
-fn collect_plugin_literals(root: &Path, strings: &mut Vec<GameString>) {
+fn collect_plugin_literals(
+    root: &Path,
+    backup_dir: Option<&Path>,
+    strings: &mut Vec<GameString>,
+) {
     let dir = root.join("js").join("plugins");
     if !dir.is_dir() {
         return;
     }
-    for (rel, path) in collect_plugin_js_files(&dir) {
-        let Ok(text) = std::fs::read_to_string(&path) else {
+    for (rel, _path) in collect_plugin_js_files(&dir) {
+        let source_path =
+            original_root_path(root, backup_dir, &format!("js/plugins/{rel}"));
+        let Ok(text) = std::fs::read_to_string(&source_path) else {
             continue;
         };
         for literal in crate::jsstr::literals(&text) {

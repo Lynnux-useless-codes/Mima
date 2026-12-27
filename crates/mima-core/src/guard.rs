@@ -13,3 +13,4 @@ use std::collections::HashMap;
 
 include!("guard/01_guarded.rs");
 include!("guard/02_enforce.rs");
+include!("guard/03_colon_markup.rs");

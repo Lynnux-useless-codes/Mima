@@ -12,3 +12,4 @@ include!("extract/02_add_known_field_skips.rs");
 include!("extract/03_collect_plugin_params.rs");
 include!("extract/04_extract_troops.rs");
 include!("extract/05_tests.rs");
+include!("extract/06_originals.rs");
