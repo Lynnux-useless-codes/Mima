@@ -74,6 +74,7 @@ fn apply_tyrano_line_updates(
                 let insert_pos =
                     crate::kirikiri::message_start(&fixed).unwrap_or(start);
                 new_content = fit.apply_to_line(fixed, insert_pos);
+                escape_tyrano_line_start(&mut new_content);
                 changed = true;
             } else {
                 for ((attr_name, ordinal), value) in &update.attrs {
@@ -117,6 +118,27 @@ fn apply_tyrano_line_updates(
         return Ok(bytes.to_vec());
     }
     Ok(crate::kirikiri::encode_script(&out_text, encoding, &bom))
+}
+
+/// TyranoScript trims each scenario line before dispatching on its first
+/// character (`*` label, `#` speaker name, `@` tag, `;` comment, `/*`/`*/`
+/// block-comment markers). A translation may begin with one of those characters
+/// (for example `*Click.*` for a sound effect), which would turn visible text
+/// into a label/comment and stall the scene on an empty message window. The
+/// parser strips one leading `_` from ordinary text lines, so prefix `_` right
+/// before the first non-whitespace character to keep it rendered as text.
+fn escape_tyrano_line_start(line: &mut String) {
+    let Some((idx, ch)) = line
+        .char_indices()
+        .find(|(_, ch)| !ch.is_whitespace() && *ch != '\u{feff}')
+    else {
+        return;
+    };
+    let trimmed = &line[idx..];
+    let dangerous = matches!(ch, '*' | '#' | '@' | ';') || trimmed == "/*" || trimmed == "*/";
+    if dangerous {
+        line.insert(idx, '_');
+    }
 }
 
 fn write_tyrano_atomic(path: &Path, bytes: &[u8]) -> Result<()> {

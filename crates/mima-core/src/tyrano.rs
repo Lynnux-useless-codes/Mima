@@ -31,6 +31,7 @@ include!("tyrano/11_legacy_spaces.rs");
 include!("tyrano/11_legacy_space_tests.rs");
 include!("tyrano/12_button_fit_tests.rs");
 include!("tyrano/13_ui_fragment_tests.rs");
+include!("tyrano/14_line_prefix_tests.rs");
 include!("tyrano/04_tests.rs");
 include!("tyrano/06_lang_tests.rs");
 include!("tyrano/09_lang_pack_tests.rs");
